@@ -25,7 +25,7 @@ jobs:
       - name: Evaluate standard CTC sequence likelihood on the same human cases
         run: |
           python - <<'PY'
-          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error,concurrent.futures
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
           from collections import Counter,defaultdict
           from pathlib import Path
           import numpy as np
@@ -284,15 +284,19 @@ jobs:
           stats=defaultdict(Counter)
           runtimes=[]
           stages=Counter()
+          wave_pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+          assert re.fullmatch(wave_pattern,"WAVE/SPEAKER0001/000001.WAV")
+          assert not re.fullmatch(wave_pattern,"../WAVE/SPEAKER0001/000001.WAV")
+          assert not re.fullmatch(wave_pattern,"WAVE/SPEAKER0001/000001xWAV")
           with tempfile.TemporaryDirectory() as tmp:
               # Keep a small local temporary cache; no audio artifacts are uploaded.
               # First verify download of all selected WAVs separately from inference.
               audio_cache={}
               for fam,group,uid,spk,wi,pi,expected,alternative,actual in chosen:
                   raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
-                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+\\.[Ww][Aa][Vv]",raw):
+                  if not re.fullmatch(wave_pattern,raw):
                       raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
-                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+\\.[Ww][Aa][Vv]",raw):
+                  if not re.fullmatch(wave_pattern,raw):
                       stages["invalid_path"]+=1; continue
                   try:
                       audio_cache[uid]=get(raw)
@@ -309,9 +313,9 @@ jobs:
                   c["selected"]+=1
                   rec=scores[uid]
                   raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
-                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+\.[Ww][Aa][Vv]",raw):
+                  if not re.fullmatch(wave_pattern,raw):
                       raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
-                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+\.[Ww][Aa][Vv]",raw):
+                  if not re.fullmatch(wave_pattern,raw):
                       c["unsupported"]+=1; continue
                   stage="reference_mapping"
                   try:
