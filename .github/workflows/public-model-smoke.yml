@@ -1,0 +1,76 @@
+name: Public model smoke tests
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-model-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-model-smoke
+  cancel-in-progress: true
+jobs:
+  tts:
+    name: Kokoro CPU smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ONNX_PROVIDER: CPUExecutionProvider
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'kokoro-onnx==0.6.1' soundfile
+      - name: Fetch and verify public model
+        run: |
+          base=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1
+          curl --fail --location --retry 3 "$base/kokoro-v1.0.int8.onnx" -o model.onnx
+          curl --fail --location --retry 3 "$base/voices-v1.0.bin" -o voices.bin
+          echo 'ae315a79b623f244700e4afb9246c46a26066782e049ba174bf3ba433970ee9c  model.onnx' | sha256sum -c -
+          echo 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d  voices.bin' | sha256sum -c -
+      - name: Generate a synthetic public test phrase
+        run: |
+          python - <<'PY'
+          import time, json, numpy as np
+          from kokoro_onnx import Kokoro
+          t = time.perf_counter()
+          engine = Kokoro("model.onnx", "voices.bin")
+          load = time.perf_counter()-t
+          t = time.perf_counter()
+          audio, sr = engine.create("The quick brown fox jumps over the lazy dog.", voice="af_heart", speed=1.0, lang="en-us")
+          elapsed = time.perf_counter()-t
+          audio = np.asarray(audio)
+          assert audio.size and np.isfinite(audio).all() and np.max(np.abs(audio)) > 0 and sr > 0
+          duration = audio.size/sr
+          print(json.dumps(dict(test="synthetic smoke only", load_seconds=load, generation_seconds=elapsed, duration_seconds=duration, real_time_factor=elapsed/duration)))
+          PY
+  assessment:
+    name: Pronunciada CPU smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'pronunciada==1.1.7'
+      - name: Check published assessment API with synthetic speech
+        run: |
+          espeak-ng -v en-us -w smoke.wav "The quick brown fox jumps over the lazy dog."
+          python - <<'PY'
+          import time, json, math
+          import pronunciada
+          t = time.perf_counter()
+          result = pronunciada.score("smoke.wav", "The quick brown fox jumps over the lazy dog.", lang="en")
+          coaching = result.coaching()
+          assert result.words and math.isfinite(float(result.prob))
+          print(json.dumps(dict(test="synthetic API smoke only; not learner accuracy", elapsed_seconds=time.perf_counter()-t, word_count=len(result.words), coaching_count=len(coaching))))
+          PY
