@@ -1,0 +1,102 @@
+name: Public raw vowel formant measurement audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-raw-vowel-formants.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-raw-vowel-formants
+  cancel-in-progress: true
+jobs:
+  formants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public audio and analysis libraries
+        run: python -m pip install 'praat-parselmouth==0.4.6' 'numpy==2.2.6' 'scikit-learn==1.6.1' soundfile
+      - name: Measure raw public vowel recordings and cross-microphone repeatability
+        run: |
+          python - <<'PY'
+          import io,zipfile,urllib.request,json,hashlib,re,statistics
+          from collections import Counter
+          import numpy as np
+          import soundfile as sf
+          import parselmouth
+          from sklearn.pipeline import make_pipeline
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.model_selection import LeaveOneGroupOut
+          # Koshy (2020), North-South class vowels, University of Warwick.
+          # https://wrap.warwick.ac.uk/id/eprint/138368/ CC BY 4.0.
+          # Both accent labels are legitimate English variants, NOT errors.
+          url="https://wrap.warwick.ac.uk/id/eprint/138368/3/vowels.zip"
+          req=urllib.request.Request(url,headers={"User-Agent":"Public-Model-Audit/1.0"})
+          with urllib.request.urlopen(req,timeout=60) as r:
+              raw=r.read(20_000_001)
+          assert len(raw)<=20_000_000
+          rows={}
+          failures=Counter()
+          expected={(p,w,a,i,m) for p in range(1,5) for w in ("class","grass","last","fast","pass") for a in ("n","s") for i in range(1,6) for m in ("mic","dict")}
+          seen=set()
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              for name in z.namelist():
+                  if not name.lower().endswith(".wav"): continue
+                  match=re.fullmatch(r"p([1-4])-(class|grass|last|fast|pass)-([ns])-([1-5])-(mic|dict)[.]wav",name.rsplit("/",1)[-1].lower())
+                  if not match: raise RuntimeError("Unexpected WAV member")
+                  p,w,a,i,m=match.groups()
+                  key=(int(p),w,a,int(i),m)
+                  assert key in expected and key not in seen
+                  seen.add(key)
+                  try:
+                      x,sr=sf.read(io.BytesIO(z.read(name)),dtype="float64")
+                      assert sr==16000 and x.ndim==1 and x.size and np.isfinite(x).all()
+                      sound=parselmouth.Sound(x,sampling_frequency=sr)
+                      duration=float(sound.duration)
+                      # Fixed parameters chosen before test; no per-speaker identity features.
+                      f=sound.to_formant_burg(time_step=0.01,max_number_of_formants=5,maximum_formant=5500,window_length=0.025,pre_emphasis_from=50)
+                      t=np.linspace(duration*.3,duration*.7,9)+sound.xmin
+                      vals=np.array([[f.get_value_at_time(k,float(ti)) for k in (1,2,3)] for ti in t])
+                      valid=np.isfinite(vals).all(axis=1)&(vals[:,0]>0)&(vals[:,0]<vals[:,1])&(vals[:,1]<vals[:,2])
+                      if valid.sum()<5:
+                          failures["insufficient_formant_frames"]+=1; continue
+                      f1,f2,f3=np.median(vals[valid],axis=0)
+                      rows[key]=np.array([duration,f1,f2,f3])
+                  except Exception as e:
+                      failures[type(e).__name__]+=1
+          assert seen==expected
+          print("RAW_AUDIT",json.dumps(dict(source=url,sha256=hashlib.sha256(raw).hexdigest(),total=len(seen),usable=len(rows),failures=dict(failures),speakers=4,paired_recordings=200)),flush=True)
+          if not rows: raise RuntimeError("No usable recordings")
+          paired=[]
+          for key in sorted(rows):
+              if key[-1]!="mic": continue
+              other=(*key[:-1],"dict")
+              if other in rows: paired.append(np.abs(rows[key]-rows[other]))
+          if paired:
+              print("MIC_AGREEMENT",json.dumps(dict(n=len(paired),median_absolute_difference=np.median(paired,axis=0).tolist(),units=["seconds","Hz","Hz","Hz"])),flush=True)
+          # Both microphones recorded each event simultaneously. Use only
+          # training mic in each fold, test held-out speaker on each mic.
+          for features in ((0,),(1,2),(1,2,3),(0,1,2,3)):
+              idx=list(features)
+              for trainmic,testmic in (("mic","mic"),("mic","dict"),("dict","mic"),("dict","dict")):
+                  correct=total=0
+                  for speaker in range(1,5):
+                      tr=[k for k in sorted(rows) if k[0]!=speaker and k[-1]==trainmic]
+                      te=[k for k in sorted(rows) if k[0]==speaker and k[-1]==testmic]
+                      if not tr or not te or len({k[2] for k in tr})!=2: continue
+                      X=np.array([rows[k][idx] for k in tr])
+                      y=np.array([k[2] for k in tr])
+                      T=np.array([rows[k][idx] for k in te])
+                      gold=np.array([k[2] for k in te])
+                      model=make_pipeline(StandardScaler(),LogisticRegression(C=1,max_iter=1000))
+                      model.fit(X,y)
+                      pred=model.predict(T)
+                      correct+=int((pred==gold).sum())
+                      total+=len(te)
+                  print("RAW_VOWEL_BENCH",json.dumps(dict(features=[["duration","F1","F2","F3"][j] for j in idx],training_mic=trainmic,test_mic=testmic,heldout_correct=correct,heldout_total=total,accuracy=correct/total if total else None)),flush=True)
+          print("LIMITATION","Four adult speakers performing two valid accent variants, isolated manually segmented vowels, not learner errors. Simultaneous recordings paired, held-out speaker folds. No independent corpus validation, no raw sentence segmentation, no model export, no per-person output.")
+          PY
