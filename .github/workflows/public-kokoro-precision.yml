@@ -1,0 +1,89 @@
+name: Public Kokoro precision comparison
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-kokoro-precision.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-kokoro-precision
+  cancel-in-progress: true
+jobs:
+  tts:
+    name: INT8 vs FP16 vs FP32 CPU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONNX_PROVIDER: CPUExecutionProvider
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'kokoro-onnx==0.6.1' soundfile
+      - name: Fetch and verify public model
+        run: |
+          base=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1
+          curl --fail --location --retry 3 "$base/kokoro-v1.0.int8.onnx" -o model.onnx
+          curl --fail --location --retry 3 "$base/voices-v1.0.bin" -o voices.bin
+          echo 'ae315a79b623f244700e4afb9246c46a26066782e049ba174bf3ba433970ee9c  model.onnx' | sha256sum -c -
+          echo 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d  voices.bin' | sha256sum -c -
+      - name: Download alternative official model exports
+        run: |
+          base=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1
+          curl -fL --retry 3 "$base/kokoro-v1.0.fp16.onnx" -o fp16.onnx
+          curl -fL --retry 3 "$base/kokoro-v1.0.onnx" -o fp32.onnx
+          sha256sum model.onnx fp16.onnx fp32.onnx voices.bin
+      - name: Compare native CPU generation on fixed phrases
+        run: |
+          python - <<'PY'
+          import gc,json,time,statistics,os
+          import numpy as np
+          import onnxruntime as ort
+          from kokoro_onnx import Kokoro
+          texts=["Hello!","Try reading this sentence aloud.","Today we will learn five new English words."]
+          voices=[("af_nicole","en-us"),("bf_emma","en-gb")]
+          successes=0
+          for name,path in [("int8","model.onnx"),("fp16","fp16.onnx"),("fp32","fp32.onnx")]:
+              try:
+                  opt=ort.SessionOptions()
+                  opt.intra_op_num_threads=4
+                  opt.inter_op_num_threads=1
+                  opt.add_session_config_entry("session.intra_op.allow_spinning","0")
+                  t=time.perf_counter()
+                  session=ort.InferenceSession(path,sess_options=opt,providers=["CPUExecutionProvider"])
+                  engine=Kokoro.from_session(session,"voices.bin")
+                  load=time.perf_counter()-t
+                  for voice,lang in voices:
+                      engine.create("Warm up.",voice=voice,speed=1.0,lang=lang)
+                      runs=[]
+                      for rep in range(2):
+                          parts=[]
+                          for text in texts:
+                              t=time.perf_counter()
+                              audio,sr=engine.create(text,voice=voice,speed=1.0,lang=lang)
+                              elapsed=time.perf_counter()-t
+                              x=np.asarray(audio,dtype=np.float64).reshape(-1)
+                              assert sr==24000 and x.size>100 and np.isfinite(x).all() and np.mean(x*x)>1e-7
+                              parts.append(dict(seconds=elapsed,duration=x.size/sr,peak=float(np.max(np.abs(x))),clip=float(np.mean(np.abs(x)>=.98)),rms=float(np.sqrt(np.mean(x*x)))))
+                          end=0; arrival=0; gap=0
+                          for i,v in enumerate(parts):
+                              arrival+=v["seconds"]
+                              if i: gap+=max(0,arrival-end)
+                              end=max(arrival,end)+v["duration"]
+                          runs.append(dict(first=parts[0]["seconds"],rtf=sum(v["seconds"] for v in parts)/sum(v["duration"] for v in parts),gap=gap,peak=max(v["peak"] for v in parts),clip=max(v["clip"] for v in parts),rms_min=min(v["rms"] for v in parts)))
+                      print("PRECISION_RESULT",json.dumps(dict(model=name,voice=voice,bytes=os.path.getsize(path),load=load,first=statistics.median(v["first"] for v in runs),rtf=statistics.median(v["rtf"] for v in runs),gap=statistics.median(v["gap"] for v in runs),gap_free=sum(v["gap"]<.01 for v in runs),max_clip=max(v["clip"] for v in runs),min_rms=min(v["rms_min"] for v in runs))),flush=True)
+                  successes+=1
+                  del engine,session
+                  gc.collect()
+              except Exception as e:
+                  print("PRECISION_UNSUPPORTED",json.dumps(dict(model=name,error=type(e).__name__,message=str(e)[:300])),flush=True)
+                  if name=="int8": raise
+          assert successes>=2, "No usable alternative model"
+          print("LIMITATION","Official exports, not necessarily identical graph; simulated playback, numerical audio checks only. No Android quality or latency claim.")
+          PY
