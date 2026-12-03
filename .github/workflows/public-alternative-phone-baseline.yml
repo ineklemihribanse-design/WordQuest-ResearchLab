@@ -145,7 +145,7 @@ jobs:
           # Published Apache-2.0 Q4 export of vitouphy/wav2vec2-xls-r-300m-timit-phoneme.
           # Generic greedy CTC + minimum edit distance audit; no proprietary scoring.
           model_id="kita0811/eigo-phoneme-lite"
-          revision=HfApi().model_info(model_id).sha
+          revision="64127cf26a0e7a731bd2db09e01eb2dded33a7ab"
           root=Path(snapshot_download(model_id,revision=revision,allow_patterns=["onnx/model_q4.onnx","tokenizer.json","config.json","README.md"]))
           # CTC decoding needs only the exported token-to-ID table, not the
           # tokenizer engine. Read the original mapping, never invent IDs.
@@ -175,6 +175,7 @@ jobs:
           print("VOCAB_CHECK",json.dumps(dict(base_revision=base_rev,named_ids=len(id_to_token),exported_ids=sorted(set(vocab.values())),blank=blank,logit_channels=44,unmapped_output_ids=[42,43])),flush=True)
           model=root/"onnx/model_q4.onnx"
           with model.open("rb") as f: checksum=hashlib.file_digest(f,"sha256").hexdigest()
+          assert checksum=="f151e16df4b8fa10650c03eb8908a3a0dddc8936171be23adce72f5ef059fb0e"
           print("MODEL_INFO",json.dumps(dict(model=model_id,revision=revision,sha256=checksum,bytes=model.stat().st_size)),flush=True)
           opts=ort.SessionOptions()
           opts.intra_op_num_threads=4
@@ -187,6 +188,13 @@ jobs:
           special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
           available={phon(id_to_token.get(i)) for i in range(44) if id_to_token.get(i) is not None and id_to_token.get(i) not in special}
           canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
+          # TIMIT 39-class folding: AH/AX, AO/AA, ZH/SH.
+          # Model labels class AH as schwa. Only surrounding reference phones
+          # are folded; human target and observed labels remain exact.
+          context=dict(canonical,AH="ə",AX="ə",AO="ɑ",ZH="ʃ")
+          assert all(phon(context[k]) in available for k in ("AH","AX","AO","ZH"))
+          exclusions=Counter()
+          context_changes=Counter()
           def decode(x,sr):
               if x.ndim==2: x=x.mean(axis=1)
               if sr!=16000:
@@ -254,11 +262,25 @@ jobs:
                   try:
                       phones=[norm(p) for w in rec["words"] for p in w["phones"]]
                       k=sum(len(w["phones"]) for w in rec["words"][:wi])+pi
-                      if any(p not in canonical for p in phones): c["unsupported"]+=1; continue
-                      ref=[phon(canonical[p]) for p in phones]
-                      # Unknown context symbols make alignment unreliable; never substitute fabricated labels.
-                      if any(p not in available for p in ref) or ref[k]!=phon(expected) or (actual is not None and phon(actual) not in available):
-                          c["unsupported"]+=1; continue
+                      missing={p for p in phones if p not in context}
+                      if missing:
+                          c["unsupported"]+=1
+                          exclusions["unmapped_reference"]+=1
+                          for p in missing: exclusions["unmapped_ARPA:"+p]+=1
+                          continue
+                      ref=[phon(context[p]) if i!=k else phon(canonical[p]) for i,p in enumerate(phones)]
+                      if ref[k]!=phon(expected) or ref[k] not in available:
+                          c["unsupported"]+=1; exclusions["target_not_supported"]+=1; continue
+                      if actual is not None and phon(actual) not in available:
+                          c["unsupported"]+=1; exclusions["actual_not_supported"]+=1; continue
+                      missing=set(ref)-available
+                      if missing:
+                          c["unsupported"]+=1
+                          exclusions["unmapped_context"]+=1
+                          for p in missing: exclusions["context_IPA:"+p]+=1
+                          continue
+                      for i,p in enumerate(phones):
+                          if i!=k and canonical.get(p)!=context[p]: context_changes[p]+=1
                       path.write_bytes(get(raw))
                       x,sr=sf.read(path,dtype="float32")
                       t=time.perf_counter()
@@ -267,6 +289,7 @@ jobs:
                       if out is None:
                           c["unsupported"]+=1
                           c["unknown_output"]+=1
+                          exclusions["unknown_output"]+=1
                           continue
                       opts=possible_at(ref,out,k)
                       c["scored"]+=1
@@ -294,6 +317,7 @@ jobs:
                   assert c["scored"]==sum(c[k] for k in keys)
                   print("ALT_PHONE",json.dumps(dict(family=fam,group=group,counts=dict(c))),flush=True)
                   total.update(c)
-          print("ALT_SUMMARY",json.dumps(dict(counts=dict(total),median_inference_seconds=float(np.median(runtimes)) if runtimes else None,limitations="Same 95 cases, annotated target position, corpus canonical reference used only after audio-only CTC inference. Strict vocabulary and tied edit alignment rejection. No verified human timing, training independence, or deployment claims.")),flush=True)
+          print("COVERAGE_AUDIT",json.dumps(dict(exclusions=dict(exclusions),context_folds=dict(context_changes))),flush=True)
+          print("ALT_SUMMARY",json.dumps(dict(counts=dict(total),median_inference_seconds=float(np.median(runtimes)) if runtimes else None,limitations="Same 95 cases, annotated target position, corpus canonical reference used only after audio-only CTC inference. TIMIT context-only folding; exact target/actual labels and tied edit alignment rejection. Retrospective coverage repair on the same cases. No verified human timing, training independence, or deployment claims.")),flush=True)
           if not total["scored"] or total["failed"]: raise RuntimeError("Alternative model audit incomplete")
           PY
