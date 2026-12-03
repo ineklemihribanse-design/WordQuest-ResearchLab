@@ -1,0 +1,134 @@
+name: Public human speech pilot
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-human-pilot.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-human-pilot
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install published scorer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'pronunciada==1.1.7' numpy
+      - name: Adult-only public corpus word-level pilot
+        run: |
+          python - <<'PY'
+          import hashlib,json,math,os,re,subprocess,tempfile,time,urllib.request
+          from collections import Counter
+          from pathlib import Path
+          import numpy as np
+          from pronunciada import Scorer
+          # Zhang et al., Interspeech 2021. OpenSLR SLR101, CC BY 4.0.
+          # Only aggregate results are printed. No participant data or audio artifacts.
+          repo="https://github.com/jimbozhang/speechocean762.git"
+          rev=subprocess.check_output(["git","ls-remote",repo,"refs/heads/main"],text=True).split()[0]
+          assert re.fullmatch(r"[0-9a-f]{40}",rev)
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          def get(path):
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(base+path,timeout=60) as r:
+                          return r.read()
+                  except Exception:
+                      if attempt==2: raise RuntimeError("Public corpus download failed") from None
+                      time.sleep(2**attempt)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          speakers=mapping("test/utt2spk")
+          ages=mapping("test/spk2age")
+          wavepaths=mapping("test/wav.scp")
+          # Human word accuracy: 10 perfect; <=3 severe/indistinct; intermediate excluded.
+          # Fixed exploratory model threshold before running, never tune on this pilot.
+          threshold=0.8
+          candidates=[]
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in wavepaths or spk not in ages: continue
+              try: adult=float(ages[spk])>=18
+              except ValueError: continue
+              if not adult: continue
+              rec=scores[uid]
+              words=rec.get("words",[])
+              if not words or any(not isinstance(w.get("accuracy"),(int,float)) for w in words): continue
+              severe=any(w["accuracy"]<=3 for w in words)
+              clean=all(w["accuracy"]==10 for w in words)
+              if not severe and not clean: continue
+              candidates.append((hashlib.sha256(("public-pilot-v1:"+uid).encode()).hexdigest(),uid,spk,"severe" if severe else "clean"))
+          candidates.sort()
+          chosen=[]
+          used=set()
+          texts=set()
+          groups=Counter()
+          # Distinct speaker and sentence across the entire sample.
+          for group in ("severe","clean"):
+              for _,uid,spk,g in candidates:
+                  text=scores[uid]["text"].strip().casefold()
+                  if g!=group or spk in used or text in texts: continue
+                  chosen.append((uid,spk,g))
+                  used.add(spk); texts.add(text); groups[g]+=1
+                  if groups[g]>=20: break
+          print("PILOT_SELECTION",json.dumps(dict(source_revision=rev,adult_speakers=len(used),groups=dict(groups),eligible_candidates=len(candidates),license="CC BY 4.0",threshold=threshold)),flush=True)
+          if not chosen: raise RuntimeError("No eligible adult pilot records")
+          scorer=Scorer("en")
+          c=Counter()
+          human=[]; predicted=[]
+          norm=lambda s: re.sub(r"[^a-z']","",str(s).casefold())
+          with tempfile.TemporaryDirectory() as tmp:
+              path=Path(tmp)/"sample.wav"
+              for uid,spk,group in chosen:
+                  rec=scores[uid]
+                  w=rec["words"]
+                  gold=[float(x["accuracy"]) for x in w]
+                  c["selected"]+=1
+                  c["selected_severe_words"]+=sum(x<=3 for x in gold)
+                  c["selected_perfect_words"]+=sum(x==10 for x in gold)
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  # Kaldi paths may be relative to the test directory.
+                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+\.[Ww][Aa][Vv]",raw):
+                      raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+\.[Ww][Aa][Vv]",raw):
+                      c["unsupported"]+=1; continue
+                  try:
+                      data=get(raw)
+                      if data[:4]!=b"RIFF" or data[8:12]!=b"WAVE": raise ValueError("not WAV")
+                      path.write_bytes(data)
+                      result=scorer.score(str(path),rec["text"])
+                      actual=list(result.words)
+                      if len(actual)!=len(w) or any(norm(a.text)!=norm(b["text"]) for a,b in zip(actual,w)):
+                          c["unsupported"]+=1; continue
+                      probs=[float(a.prob) for a in actual]
+                      if not all(math.isfinite(p) and 0<=p<=1 for p in probs):
+                          c["unsupported"]+=1; continue
+                      c["scored"]+=1
+                      for label,p in zip(gold,probs):
+                          alert=p<threshold
+                          human.append(label); predicted.append(p)
+                          if label<=3:
+                              c["severe"]+=1; c["detected" if alert else "missed"]+=1
+                          elif label==10:
+                              c["perfect"]+=1; c["false_alert" if alert else "no_false_alert"]+=1
+                          else: c["intermediate_excluded"]+=1
+                  except Exception:
+                      c["runtime_failed"]+=1
+                  finally:
+                      path.unlink(missing_ok=True)
+          assert c["selected"]==c["scored"]+c["unsupported"]+c["runtime_failed"]
+          assert c["severe"]==c["detected"]+c["missed"]
+          assert c["perfect"]==c["false_alert"]+c["no_false_alert"]
+          corr=float(np.corrcoef(human,predicted)[0,1]) if len(human)>1 and np.std(human)>0 and np.std(predicted)>0 else None
+          print("HUMAN_PILOT",json.dumps(dict(counts=dict(c),word_score_pearson=corr,limitations="Adult Mandarin-L1 selected pilot; word-level only; prior model training overlap unknown; unsupported not silently counted as correct; not phoneme diagnosis or deployment approval.")),flush=True)
+          if not c["scored"]: raise RuntimeError("No actual human audio scored")
+          if c["runtime_failed"]: raise RuntimeError("Incomplete pilot: inspect aggregate failure counts")
+          PY
