@@ -1,0 +1,232 @@
+name: Public playback and held-out speech checks
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-playback-heldout.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-playback-heldout
+  cancel-in-progress: true
+jobs:
+  tts:
+    name: Kokoro playback buffer simulation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONNX_PROVIDER: CPUExecutionProvider
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'kokoro-onnx==0.6.1' soundfile
+      - name: Fetch and verify public model
+        run: |
+          base=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1
+          curl --fail --location --retry 3 "$base/kokoro-v1.0.int8.onnx" -o model.onnx
+          curl --fail --location --retry 3 "$base/voices-v1.0.bin" -o voices.bin
+          echo 'ae315a79b623f244700e4afb9246c46a26066782e049ba174bf3ba433970ee9c  model.onnx' | sha256sum -c -
+          echo 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d  voices.bin' | sha256sum -c -
+      - name: Compare buffering policies on identical generated audio
+        run: |
+          python - <<'PY'
+          import time,json,statistics,re
+          import numpy as np
+          import onnxruntime as ort
+          from kokoro_onnx import Kokoro
+          opts=ort.SessionOptions()
+          opts.intra_op_num_threads=4
+          opts.inter_op_num_threads=1
+          opts.execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL
+          engine=Kokoro.from_session(ort.InferenceSession("model.onnx",sess_options=opts,providers=["CPUExecutionProvider"]),"voices.bin")
+          texts=["Welcome! Let us practise a new sentence today. Listen carefully before you repeat it.",
+                 "Great work. You are making progress. Try reading the next sentence at your own pace.",
+                 "Good afternoon. Today we will learn five useful words. Then we can use them in a conversation."]
+          def playback(chunks,delay):
+              start=chunks[0][0]+delay
+              end=start
+              gap=0.0
+              for available,duration in chunks:
+                  gap+=max(0.0,available-end)
+                  end=max(available,end)+duration
+              return start,gap,end
+          # Offline lower bound is diagnostic, not an implementable predictor.
+          rows=[]
+          for voice,lang in (("af_nicole","en-us"),("bf_emma","en-gb")):
+              engine.create("Hello.",voice=voice,speed=1.0,lang=lang)
+              for i,text in enumerate(texts):
+                  parts=re.split(r"(?<=[.!?])\s+",text)
+                  assert " ".join(parts)==text and len(parts)==3
+                  for rep in range(2):
+                      started=time.perf_counter()
+                      chunks=[]
+                      for part in parts:
+                          audio,sr=engine.create(part,voice=voice,speed=1.0,lang=lang)
+                          x=np.asarray(audio)
+                          assert x.size and np.isfinite(x).all() and np.max(np.abs(x))>0 and sr>0
+                          chunks.append((time.perf_counter()-started,x.size/sr))
+                      elapsed=time.perf_counter()-started
+                      floor=max(0.0,max(a-chunks[0][0]-sum(d for _,d in chunks[:j]) for j,(a,_) in enumerate(chunks)))
+                      policies=[("immediate",0.0),("buffer_0.5s",0.5),("buffer_1s",1.0),("buffer_2s",2.0),("two_chunks",chunks[1][0]-chunks[0][0]),("offline_bound",floor)]
+                      for mode,delay in policies:
+                          first,gap,end=playback(chunks,delay)
+                          rows.append(dict(voice=voice,mode=mode,startup=first,gap=gap,completion=end,rtf=elapsed/sum(d for _,d in chunks)))
+              for mode in ("immediate","buffer_0.5s","buffer_1s","buffer_2s","two_chunks","offline_bound"):
+                  r=[x for x in rows if x["voice"]==voice and x["mode"]==mode]
+                  print("BUFFER",json.dumps(dict(voice=voice,mode=mode,n=len(r),gap_free=sum(x["gap"]<0.01 for x in r),**{k:statistics.median(x[k] for x in r) for k in ("startup","gap","completion","rtf")})),flush=True)
+          print("LIMITATION","Playback simulation, not live device playback. Offline bound uses future information; never deploy as-is. No listening quality evaluation.")
+          PY
+  heldout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install published scorer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'pronunciada==1.1.7' numpy
+      - name: Disjoint adult pilot with fixed threshold comparisons
+        run: |
+          python - <<'PY'
+          import hashlib,json,math,os,re,subprocess,tempfile,time,urllib.request
+          from collections import Counter
+          from pathlib import Path
+          import numpy as np
+          from pronunciada import Scorer
+          # Zhang et al., Interspeech 2021. OpenSLR SLR101, CC BY 4.0.
+          # Only aggregate results are printed. No participant data or audio artifacts.
+          repo="https://github.com/jimbozhang/speechocean762.git"
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          assert re.fullmatch(r"[0-9a-f]{40}",rev)
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          def get(path):
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(base+path,timeout=60) as r:
+                          return r.read()
+                  except Exception:
+                      if attempt==2: raise RuntimeError("Public corpus download failed") from None
+                      time.sleep(2**attempt)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          speakers=mapping("test/utt2spk")
+          ages=mapping("test/spk2age")
+          wavepaths=mapping("test/wav.scp")
+          # Human word accuracy: 10 perfect; <=3 severe/indistinct; intermediate excluded.
+          # Fixed exploratory model threshold before running, never tune on this pilot.
+          threshold=0.8
+          thresholds=(0.6,0.7,0.75,0.8)
+          candidates=[]
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in wavepaths or spk not in ages: continue
+              try: adult=float(ages[spk])>=18
+              except ValueError: continue
+              if not adult: continue
+              rec=scores[uid]
+              words=rec.get("words",[])
+              if not words or any(not isinstance(w.get("accuracy"),(int,float)) for w in words): continue
+              severe=any(w["accuracy"]<=3 for w in words)
+              clean=all(w["accuracy"]==10 for w in words)
+              if not severe and not clean: continue
+              candidates.append((hashlib.sha256(("public-pilot-v1:"+uid).encode()).hexdigest(),uid,spk,"severe" if severe else "clean"))
+          candidates.sort()
+          chosen=[]
+          used=set()
+          texts=set()
+          groups=Counter()
+          # Distinct speaker and sentence across the entire sample.
+          for group in ("severe","clean"):
+              for _,uid,spk,g in candidates:
+                  text=scores[uid]["text"].strip().casefold()
+                  if g!=group or spk in used or text in texts: continue
+                  chosen.append((uid,spk,g))
+                  used.add(spk); texts.add(text); groups[g]+=1
+                  if groups[g]>=20: break
+          if len(chosen)!=40 or len(used)!=40 or len(texts)!=40: raise RuntimeError("Original pilot selection cannot be reconstructed")
+          old_speakers=set(used)
+          old_texts=set(texts)
+          old_ids={u for u,_,_ in chosen}
+          # New test speakers and normalized sentences must not overlap the original pilot.
+          chosen=[]
+          groups=Counter()
+          candidates.sort(key=lambda x:hashlib.sha256(("public-heldout-v2:"+x[1]).encode()).hexdigest())
+          for group in ("severe","clean"):
+              for _,uid,spk,g in candidates:
+                  sentence=scores[uid]["text"].strip().casefold()
+                  if g!=group or spk in used or sentence in texts or uid in old_ids: continue
+                  chosen.append((uid,spk,g))
+                  used.add(spk); texts.add(sentence); groups[g]+=1
+                  if groups[g]>=20: break
+          assert not ({s for _,s,_ in chosen}&old_speakers)
+          assert not ({scores[u]["text"].strip().casefold() for u,_,_ in chosen}&old_texts)
+          print("HELDOUT_SELECTION",json.dumps(dict(original_excluded=len(old_ids),new_speakers=len(chosen),groups=dict(groups),source_revision=rev,thresholds=thresholds)),flush=True)
+          print("PILOT_SELECTION",json.dumps(dict(source_revision=rev,adult_speakers=len(chosen),groups=dict(groups),eligible_candidates=len(candidates),license="CC BY 4.0",threshold=threshold)),flush=True)
+          if not chosen: raise RuntimeError("No eligible adult pilot records")
+          scorer=Scorer("en")
+          c=Counter()
+          human=[]; predicted=[]
+          norm=lambda s: re.sub(r"[^a-z']","",str(s).casefold())
+          with tempfile.TemporaryDirectory() as tmp:
+              path=Path(tmp)/"sample.wav"
+              for uid,spk,group in chosen:
+                  rec=scores[uid]
+                  w=rec["words"]
+                  gold=[float(x["accuracy"]) for x in w]
+                  c["selected"]+=1
+                  c["selected_severe_words"]+=sum(x<=3 for x in gold)
+                  c["selected_perfect_words"]+=sum(x==10 for x in gold)
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  # Kaldi paths may be relative to the test directory.
+                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+\.[Ww][Aa][Vv]",raw):
+                      raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+\.[Ww][Aa][Vv]",raw):
+                      c["unsupported"]+=1; continue
+                  try:
+                      data=get(raw)
+                      if data[:4]!=b"RIFF" or data[8:12]!=b"WAVE": raise ValueError("not WAV")
+                      path.write_bytes(data)
+                      result=scorer.score(str(path),rec["text"])
+                      actual=list(result.words)
+                      if len(actual)!=len(w) or any(norm(a.text)!=norm(b["text"]) for a,b in zip(actual,w)):
+                          c["unsupported"]+=1; continue
+                      probs=[float(a.prob) for a in actual]
+                      if not all(math.isfinite(p) and 0<=p<=1 for p in probs):
+                          c["unsupported"]+=1; continue
+                      c["scored"]+=1
+                      for label,p in zip(gold,probs):
+                          alert=p<threshold
+                          human.append(label); predicted.append(p)
+                          if label<=3:
+                              c["severe"]+=1; c["detected" if alert else "missed"]+=1
+                          elif label==10:
+                              c["perfect"]+=1; c["false_alert" if alert else "no_false_alert"]+=1
+                          else: c["intermediate_excluded"]+=1
+                  except Exception:
+                      c["runtime_failed"]+=1
+                  finally:
+                      path.unlink(missing_ok=True)
+          assert c["selected"]==c["scored"]+c["unsupported"]+c["runtime_failed"]
+          assert c["severe"]==c["detected"]+c["missed"]
+          assert c["perfect"]==c["false_alert"]+c["no_false_alert"]
+          corr=float(np.corrcoef(human,predicted)[0,1]) if len(human)>1 and np.std(human)>0 and np.std(predicted)>0 else None
+          for th in thresholds:
+              severe=[p for y,p in zip(human,predicted) if y<=3]
+              perfect=[p for y,p in zip(human,predicted) if y==10]
+              detected=sum(p<th for p in severe)
+              false=sum(p<th for p in perfect)
+              print("THRESHOLD",json.dumps(dict(threshold=th,severe=len(severe),detected=detected,missed=len(severe)-detected,perfect=len(perfect),false_alert=false,unsupported_sentences=c["unsupported"],failed_sentences=c["runtime_failed"])),flush=True)
+          print("HUMAN_PILOT",json.dumps(dict(counts=dict(c),word_score_pearson=corr,limitations="Adult Mandarin-L1 selected pilot; word-level only; prior model training overlap unknown; unsupported not silently counted as correct; not phoneme diagnosis or deployment approval.")),flush=True)
+          if not c["scored"]: raise RuntimeError("No actual human audio scored")
+          if not c["severe"] or not c["perfect"]: raise RuntimeError("Insufficient labeled examples for comparison")
+          if c["runtime_failed"]: raise RuntimeError("Incomplete pilot: inspect aggregate failure counts")
+          PY
