@@ -166,12 +166,12 @@ jobs:
           # The gold actual phone is used only after the published methods return.
           if len(chosen)!=95: raise RuntimeError("Previous 95-case selection changed")
           # Original public TIMIT model, same target vocabulary and fixed corpus.
-          # Use safetensors only; no pickle execution or remote custom code.
+          # Prefer safetensors; legacy public checkpoint uses restricted weights-only loading.
           base_id="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
           base_rev="bef918530717a49a4c5cf20bc4e364e885cb6a5b"
           info=HfApi().model_info(base_id,revision=base_rev)
           assert info.sha==base_rev
-          root=Path(snapshot_download(base_id,revision=base_rev,allow_patterns=["config.json","model.safetensors","vocab.json","preprocessor_config.json"]))
+          root=Path(snapshot_download(base_id,revision=base_rev,allow_patterns=["config.json","model.safetensors","pytorch_model.bin","vocab.json","preprocessor_config.json"]))
           source=json.loads((root/"vocab.json").read_text())
           assert set(source.values())==set(range(42)) and source["[PAD]"]==41
           id_to_token={v:k for k,v in source.items()}
@@ -179,10 +179,21 @@ jobs:
           cfg=json.loads((root/"config.json").read_text())
           assert cfg["vocab_size"]==44
           weights=root/"model.safetensors"
+          if not weights.is_file(): weights=root/"pytorch_model.bin"
+          assert weights.is_file(), "Pinned checkpoint missing"
           with weights.open("rb") as f: checksum=hashlib.file_digest(f,"sha256").hexdigest()
           print("MODEL_INFO",json.dumps(dict(model=base_id,revision=base_rev,sha256=checksum,bytes=weights.stat().st_size)),flush=True)
           t=time.perf_counter()
-          model=Wav2Vec2ForCTC.from_pretrained(str(root),local_files_only=True,use_safetensors=True).eval()
+          if weights.suffix==".safetensors":
+              model=Wav2Vec2ForCTC.from_pretrained(str(root),local_files_only=True,use_safetensors=True).eval()
+          else:
+              from transformers import Wav2Vec2Config
+              state=torch.load(weights,map_location="cpu",weights_only=True)
+              model=Wav2Vec2ForCTC(Wav2Vec2Config.from_pretrained(str(root),local_files_only=True))
+              # Older weight normalization names are handled by Transformers load hooks.
+              missing,unexpected=model.load_state_dict(state,strict=False)
+              assert not missing and not unexpected, (missing,unexpected)
+              model.eval()
           print("MODEL_LOAD",json.dumps(dict(seconds=time.perf_counter()-t)),flush=True)
           def phon(x):
               return str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
