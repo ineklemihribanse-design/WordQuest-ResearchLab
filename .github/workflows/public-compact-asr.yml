@@ -1,0 +1,148 @@
+name: Public compact streaming English ASR benchmark
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-compact-asr.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-compact-asr
+  cancel-in-progress: true
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned speech runtime
+        run: python -m pip install 'sherpa-onnx==2.0.3' numpy scipy soundfile huggingface_hub
+      - name: Benchmark public 20M Zipformer on adult learner recordings
+        env:
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          python - <<'PY'
+          import hashlib,json,math,re,time,urllib.request,urllib.error,io,statistics,gc
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download
+          import sherpa_onnx
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=30) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          speakers=mapping("test/utt2spk")
+          ages=mapping("test/spk2age")
+          wavepaths=mapping("test/wav.scp")
+          repo="csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17"
+          revision="d42f2d9f7ca24806fb667456a18a9f1b60f70d16"
+          assert HfApi().model_info(repo,revision=revision).sha==revision
+          names=["encoder-epoch-99-avg-1.int8.onnx","decoder-epoch-99-avg-1.onnx","joiner-epoch-99-avg-1.int8.onnx","tokens.txt"]
+          root=Path(snapshot_download(repo,revision=revision,allow_patterns=names))
+          total=0
+          for name in names:
+              p=root/name
+              with p.open("rb") as f: h=hashlib.file_digest(f,"sha256").hexdigest()
+              total+=p.stat().st_size
+              print("ASR_ASSET",json.dumps(dict(name=name,bytes=p.stat().st_size,sha256=h)),flush=True)
+          print("ASR_TOTAL_BYTES",total,flush=True)
+          def words(s):return re.findall(r"[a-z]+(?:'[a-z]+)?",str(s).lower())
+          def distance(a,b):
+              prev=list(range(len(b)+1))
+              for i,x in enumerate(a,1):
+                  curr=[i]
+                  for j,y in enumerate(b,1):curr.append(min(curr[-1]+1,prev[j]+1,prev[j-1]+(x!=y)))
+                  prev=curr
+              return prev[-1]
+          assert distance(["a","b"],["a","c"])==1 and distance([],["x"])==1
+          # Fixed selection independent of model outputs: one utterance per adult speaker,
+          # and no repeated reference sentence. Corpus is Mandarin-L1 learners.
+          picked=[];seen_speakers=set();seen_text=set()
+          for uid in sorted(speakers,key=lambda u:hashlib.sha256(("compact-asr-v1:"+u).encode()).hexdigest()):
+              spk=speakers[uid]
+              if uid not in scores or uid not in wavepaths or spk not in ages or spk in seen_speakers:continue
+              try:adult=float(ages[spk])>=18
+              except ValueError:continue
+              if not adult:continue
+              ref=words(" ".join(w["text"] for w in scores[uid].get("words",[])))
+              if not 3<=len(ref)<=18 or tuple(ref) in seen_text:continue
+              raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+              pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+              if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+              if not re.fullmatch(pattern,raw):continue
+              picked.append((raw,ref));seen_speakers.add(spk);seen_text.add(tuple(ref))
+              if len(picked)==40:break
+          assert len(picked)==40
+          fixtures=[]
+          for raw,ref in picked:
+              x,sr=sf.read(io.BytesIO(get(raw)),dtype="float32")
+              if x.ndim==2:x=x.mean(axis=1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g)
+              assert x.size>0 and np.isfinite(x).all()
+              fixtures.append((x.astype(np.float32),ref))
+          for threads in (2,4):
+              start=time.perf_counter()
+              recognizer=sherpa_onnx.OnlineRecognizer.from_transducer(encoder=str(root/names[0]),decoder=str(root/names[1]),joiner=str(root/names[2]),tokens=str(root/names[3]),num_threads=threads,sample_rate=16000,feature_dim=80,decoding_method="greedy_search",provider="cpu",enable_endpoint_detection=False)
+              load=time.perf_counter()-start
+              print("ASR_LOAD",json.dumps(dict(threads=threads,seconds=load)),flush=True)
+              def recognize(x):
+                  stream=recognizer.create_stream()
+                  t0=time.perf_counter();first=None;chunk_times=[]
+                  for i in range(0,len(x),1600):
+                      t=time.perf_counter();stream.accept_waveform(16000,x[i:i+1600])
+                      while recognizer.is_ready(stream):recognizer.decode_stream(stream)
+                      partial=recognizer.get_result(stream)
+                      if partial.strip() and first is None:first=min(i+1600,len(x))/16000
+                      chunk_times.append(time.perf_counter()-t)
+                  t=time.perf_counter()
+                  stream.accept_waveform(16000,np.zeros(8000,dtype=np.float32));stream.input_finished()
+                  while recognizer.is_ready(stream):recognizer.decode_stream(stream)
+                  result=recognizer.get_result(stream)
+                  return result,time.perf_counter()-t0,first,time.perf_counter()-t,max(chunk_times,default=0.)
+              recognize(fixtures[0][0])
+              edits=0;ref_count=0;exact=0;rtfs=[];firsts=[];tails=[];worst=[];empty=0
+              for x,ref in fixtures:
+                  result,cpu,first,tail,chunk=recognize(x)
+                  hyp=words(result);edits+=distance(ref,hyp);ref_count+=len(ref);exact+=int(ref==hyp);empty+=int(not hyp)
+                  rtfs.append(cpu/(len(x)/16000));tails.append(tail);worst.append(chunk)
+                  if first is not None:firsts.append(first)
+              silence=recognize(np.zeros(32000,dtype=np.float32))[0]
+              print("ASR_RESULT",json.dumps(dict(threads=threads,utterances=len(fixtures),word_errors=edits,reference_words=ref_count,wer=edits/ref_count,exact_sentences=exact,empty=empty,median_rtf=statistics.median(rtfs),max_rtf=max(rtfs),median_first_partial_audio_seconds=statistics.median(firsts) if firsts else None,median_finalization_cpu_seconds=statistics.median(tails),max_chunk_cpu_seconds=max(worst),silence_empty=not bool(words(silence)))),flush=True)
+              del recognizer;gc.collect()
+          print("LIMITATION","CPU replay of 100 ms chunks without wall-clock pacing. First partial measured in audio time; not live device latency. Word error rate measures transcription, not phoneme accuracy. Selected 40 speakers, no private recordings or individual transcripts.")
+          PY
