@@ -1,0 +1,127 @@
+name: Public model benchmark
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-model-benchmark.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-model-benchmark
+  cancel-in-progress: true
+jobs:
+  tts:
+    name: Kokoro CPU thread benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONNX_PROVIDER: CPUExecutionProvider
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'kokoro-onnx==0.6.1' soundfile
+      - name: Fetch and verify public model
+        run: |
+          base=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1
+          curl --fail --location --retry 3 "$base/kokoro-v1.0.int8.onnx" -o model.onnx
+          curl --fail --location --retry 3 "$base/voices-v1.0.bin" -o voices.bin
+          echo 'ae315a79b623f244700e4afb9246c46a26066782e049ba174bf3ba433970ee9c  model.onnx' | sha256sum -c -
+          echo 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d  voices.bin' | sha256sum -c -
+      - name: Compare CPU settings on identical public phrases
+        run: |
+          python - <<'PY'
+          import asyncio, json, time, statistics, gc, os, importlib.metadata as md
+          import numpy as np
+          import onnxruntime as ort
+          from kokoro_onnx import Kokoro
+          texts = [
+              "The quick brown fox jumps over the lazy dog.",
+              "The weather is pleasant today. We can walk through the park and enjoy the sunshine."
+          ]
+          rows = []
+          print(json.dumps({"cpu_count":os.cpu_count(),"onnxruntime":md.version("onnxruntime"),"kokoro_onnx":md.version("kokoro-onnx")}))
+          for threads in (1,2,4):
+              opts = ort.SessionOptions()
+              opts.intra_op_num_threads=threads
+              opts.inter_op_num_threads=1
+              opts.execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL
+              started=time.perf_counter()
+              session=ort.InferenceSession("model.onnx",sess_options=opts,providers=["CPUExecutionProvider"])
+              engine=Kokoro.from_session(session,"voices.bin")
+              load=time.perf_counter()-started
+              for voice,lang in (("af_nicole","en-us"),("bf_emma","en-gb")):
+                  for index,phrase in enumerate(texts):
+                      for rep in range(2):
+                          started=time.perf_counter()
+                          audio,sr=engine.create(phrase,voice=voice,speed=1.0,lang=lang)
+                          elapsed=time.perf_counter()-started
+                          audio=np.asarray(audio)
+                          assert audio.size and np.isfinite(audio).all() and np.max(np.abs(audio))>0 and sr>0
+                          row=dict(threads=threads,voice=voice,phrase=index,repeat=rep,seconds=elapsed,duration=audio.size/sr,rtf=elapsed/(audio.size/sr))
+                          rows.append(row)
+                  if hasattr(engine,"create_stream"):
+                      async def stream():
+                          started=time.perf_counter()
+                          first=None
+                          total=0.0
+                          count=0
+                          async for audio,sr in engine.create_stream(texts[1],voice=voice,speed=1.0,lang=lang):
+                              audio=np.asarray(audio)
+                              assert np.isfinite(audio).all() and sr>0
+                              if audio.size:
+                                  if first is None: first=time.perf_counter()-started
+                                  total+=audio.size/sr
+                                  count+=1
+                          assert first is not None and total>0
+                          return dict(threads=threads,voice=voice,first_chunk_seconds=first,stream_seconds=time.perf_counter()-started,audio_seconds=total,chunks=count)
+                      print("STREAM",json.dumps(asyncio.run(stream())))
+              print("BENCHMARK",json.dumps(dict(threads=threads,load_seconds=load,median_rtf=statistics.median(r["rtf"] for r in rows if r["threads"]==threads),samples=sum(r["threads"]==threads for r in rows))))
+              del engine,session
+              gc.collect()
+          for voice in ("af_nicole","bf_emma"):
+              print("VOICE",json.dumps(dict(voice=voice,median_rtf_by_threads={n:statistics.median(r["rtf"] for r in rows if r["threads"]==n and r["voice"]==voice) for n in (1,2,4)})))
+          PY
+  assessment:
+    name: Pronunciada reference sensitivity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'pronunciada==1.1.7'
+      - name: Compare matching and altered reference texts
+        run: |
+          python - <<'PY'
+          import json,math,statistics,subprocess,time,pronunciada
+          pairs=[
+              ("The ship is near the shore.","The sheep is near the shore."),
+              ("We saw three birds.","We saw tree birds."),
+              ("The bed is blue.","The bad is blue."),
+              ("The wine is cold.","The vine is cold."),
+              ("Turn on the light.","Turn on the right."),
+          ]
+          rows=[]
+          for i,(spoken,altered) in enumerate(pairs):
+              path=f"synthetic_{i}.wav"
+              subprocess.run(["espeak-ng","-v","en-us","-w",path,spoken],check=True)
+              for match,reference in ((True,spoken),(False,altered)):
+                  t=time.perf_counter()
+                  result=pronunciada.score(path,reference,lang="en")
+                  coaching=result.coaching()
+                  assert result.words and math.isfinite(float(result.prob))
+                  rows.append(dict(pair=i,matching_reference=match,score=float(result.prob),coaching_count=len(coaching),seconds=time.perf_counter()-t))
+          matched=[r for r in rows if r["matching_reference"]]
+          altered=[r for r in rows if not r["matching_reference"]]
+          print("ASSESSMENT",json.dumps(dict(synthetic_pairs=len(pairs),higher_matching_score=sum(a["score"]>b["score"] for a,b in zip(matched,altered)),matching_median_score=statistics.median(r["score"] for r in matched),altered_median_score=statistics.median(r["score"] for r in altered),median_seconds=statistics.median(r["seconds"] for r in rows),limitations="Synthetic text sensitivity only; no human pronunciation accuracy or correction claims.")))
+          PY
