@@ -1,0 +1,105 @@
+name: Public Sherpa native callback audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-sherpa-callback.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-sherpa-callback
+  cancel-in-progress: true
+jobs:
+  tts:
+    name: Sherpa native callback timing and cancellation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONNX_PROVIDER: CPUExecutionProvider
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'sherpa-onnx==2.0.3' numpy huggingface_hub
+      - name: Fetch public Sherpa Kokoro INT8 package
+        env:
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          import hashlib,json
+          repo="csukuangfj/kokoro-int8-multi-lang-v1_0"
+          revision="2a360693d79b88b49b88e29aec2b53577f41f206"
+          root=Path(snapshot_download(repo_id=repo,revision=revision,local_dir="sherpa-model",allow_patterns=["model.int8.onnx","voices.bin","tokens.txt","espeak-ng-data/**","lexicon-us-en.txt","lexicon-gb-en.txt","LICENSE"]))
+          hashes={}
+          for name in ("model.int8.onnx","voices.bin","tokens.txt","lexicon-us-en.txt","lexicon-gb-en.txt"):
+              p=root/name
+              with p.open("rb") as f: hashes[name]=hashlib.file_digest(f,"sha256").hexdigest()
+          expected={"model.int8.onnx":"4b86207ef680e394d8343bee22dfc4c512e5c707c6d9578e3f35ab09bffd6b36","voices.bin":"1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29","tokens.txt":"6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425","lexicon-us-en.txt":"7daaab53a181be9885b853a8582bf1838186317e5dadacbcef9c426d6fa0da14","lexicon-gb-en.txt":"c4cbb37316f62210dff52718a7afcaae24f50c032cc75ab47ae67b831d1049e7"}
+          assert hashes==expected
+          assert (root/"espeak-ng-data").is_dir()
+          print("SHERPA_ASSETS",json.dumps(dict(revision=revision,hashes=hashes)),flush=True)
+          PY
+      - name: Measure native callback and cancellation
+        run: |
+          python - <<'PY'
+          import json,time,statistics,gc
+          import numpy as np
+          import sherpa_onnx
+          root="sherpa-model/"
+          texts=["Hello! How are you today? We can practise English together.",
+                 "Good morning. The weather is pleasant today. We can walk through the park and enjoy the sunshine.",
+                 "Welcome! Listen to this example. Then repeat each sentence clearly. Take your time."]
+          for voice,sid,accent in (("af_nicole",6,"us"),("bf_emma",21,"gb")):
+              for batch in (1,2,-1):
+                  cfg=sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(model=root+"model.int8.onnx",voices=root+"voices.bin",tokens=root+"tokens.txt",data_dir=root+"espeak-ng-data",lexicon=root+"lexicon-"+accent+"-en.txt"),num_threads=4,provider="cpu",debug=False),max_num_sentences=batch)
+                  assert cfg.validate()
+                  engine=sherpa_onnx.OfflineTts(cfg)
+                  engine.generate("Hello.",sid=sid,speed=1.0)
+                  sr=engine.sample_rate
+                  assert sr==24000
+                  rows=[]
+                  for i,text in enumerate(texts):
+                      for rep in range(2):
+                          pieces=[]
+                          start=time.perf_counter()
+                          def callback(samples,progress):
+                              x=np.asarray(samples,dtype=np.float32).copy()
+                              if x.size:
+                                  assert np.isfinite(x).all()
+                                  pieces.append((time.perf_counter()-start,x,float(progress)))
+                              return 1
+                          audio=engine.generate(text,sid=sid,speed=1.0,callback=callback)
+                          elapsed=time.perf_counter()-start
+                          full=np.asarray(audio.samples,dtype=np.float32)
+                          assert full.size and np.isfinite(full).all() and pieces and audio.sample_rate==sr
+                          combined=np.concatenate([x for _,x,_ in pieces])
+                          same=combined.shape==full.shape and np.allclose(combined,full,atol=1e-6,rtol=1e-5)
+                          gap=0.0
+                          end=pieces[0][0]
+                          for at,x,_ in pieces:
+                              gap+=max(0.0,at-end)
+                              end=max(at,end)+len(x)/sr
+                          row=dict(first=pieces[0][0],total=elapsed,rtf=elapsed/(len(full)/sr),chunks=len(pieces),gap=gap,exact_callback_audio=bool(same),callback_sample_ratio=len(combined)/len(full))
+                          rows.append(row)
+                          print("CALLBACK_ROW",json.dumps(dict(voice=voice,batch=batch,text=i,repeat=rep,**row)),flush=True)
+                  print("CALLBACK_SUMMARY",json.dumps(dict(voice=voice,batch=batch,n=len(rows),gap_free=sum(r["gap"]<.01 for r in rows),complete_audio=sum(r["exact_callback_audio"] for r in rows),**{k:statistics.median(r[k] for r in rows) for k in ("first","total","rtf","chunks","gap","callback_sample_ratio")})),flush=True)
+                  if batch==1:
+                      received=[]
+                      start=time.perf_counter()
+                      def cancel(samples,progress):
+                          received.append((len(samples),float(progress)))
+                          return 0
+                      cancelled=engine.generate(texts[-1],sid=sid,speed=1.0,callback=cancel)
+                      print("CANCEL_CHECK",json.dumps(dict(voice=voice,callbacks=len(received),elapsed=time.perf_counter()-start,returned_samples=len(cancelled.samples),first_callback_samples=received[0][0] if received else 0)),flush=True)
+                      assert len(received)==1
+                  del engine
+                  gc.collect()
+          print("LIMITATION","Native callback timing and simulated playback only. No listening quality or Android device validation. Cancellation tested at callback boundary, not mid-inference.")
+          PY
