@@ -1,0 +1,227 @@
+name: Public word feedback agreement audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-word-agreement.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-word-agreement
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install published scorer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'pronunciada==1.1.7' numpy
+      - name: Compare published word and phone feedback agreement on new speakers
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          from pronunciada import Scorer
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          def get(path):
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(base+path,timeout=60) as r: return r.read()
+                  except Exception:
+                      if i==2: raise RuntimeError("Public corpus fetch failed") from None
+                      time.sleep(2**i)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          speakers=mapping("test/utt2spk")
+          ages=mapping("test/spk2age")
+          wavepaths=mapping("test/wav.scp")
+          pairs=[("IH","IY","ɪ","i"),("AE","EH","æ","ɛ"),("W","V","w","v"),("R","L","ɹ","l"),("TH","T","θ","t")]
+          arpa={a:(a+"-"+b,x,y,b) for a,b,x,y in pairs}
+          arpa.update({b:(a+"-"+b,y,x,a) for a,b,x,y in pairs})
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          wordnorm=lambda s:re.sub(r"[^a-z']","",str(s).casefold())
+          ipa=lambda s:str(s).replace("ː","") # length on tense /i/ is notation only for this audit
+          # Do not collapse starred, unknown, deletion or uncertain actual labels.
+          candidates=defaultdict(list)
+          inventories=Counter()
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in wavepaths or spk not in ages: continue
+              try: adult=float(ages[spk])>=18
+              except ValueError: continue
+              if not adult: continue
+              for wi,w in enumerate(scores[uid]["words"]):
+                  phones=w.get("phones",[])
+                  grades=w.get("phones-accuracy",[])
+                  if len(phones)!=len(grades): continue
+                  for pi,(p,g) in enumerate(zip(phones,grades)):
+                      p=norm(p)
+                      if p not in arpa: continue
+                      fam,expected,alternative,other=arpa[p]
+                      if not isinstance(g,(int,float)): continue
+                      if g==2:
+                          group="clean"
+                      elif g<0.5:
+                          labels=[norm(m.get("pronounced-phone","")) for m in w.get("mispronunciations",[]) if m.get("index")==pi and norm(m.get("canonical-phone",""))==p]
+                          if labels==[other]: group="pair_error"
+                          else:
+                              inventories[(fam,"other_or_unknown_error")]+=1
+                              continue
+                      else:
+                          inventories[(fam,"intermediate")]+=1
+                          continue
+                      inventories[(fam,group)]+=1
+                      candidates[(fam,group)].append((uid,spk,wi,pi,expected,alternative))
+          # Reconstruct previous audit exactly to exclude its utterances.
+          chosen=[]
+          used=set()
+          for group in ("pair_error","clean"):
+              for fam in [a+"-"+b for a,b,_,_ in pairs]:
+                  pool=sorted(candidates[(fam,group)],key=lambda r:hashlib.sha256(("public-contrast-v1:"+str(r[:4])).encode()).hexdigest())
+                  n=0
+                  for row in pool:
+                      if row[0] in used: continue
+                      used.add(row[0])
+                      chosen.append((fam,group,*row))
+                      n+=1
+                      if n==6: break
+          if len(chosen)!=42: raise RuntimeError("Previous audit selection changed")
+          prior=set(used)
+          chosen=[]
+          # Conservative ARPABET-to-IPA subset: exclude uncertain allophones, stress
+          # ambiguities, deletions, and labels not supported by this explicit map.
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          broad=defaultdict(list)
+          for uid,spk in speakers.items():
+              if uid in prior or uid not in scores or uid not in wavepaths or spk not in ages: continue
+              try: adult=float(ages[spk])>=18
+              except ValueError: continue
+              if not adult: continue
+              for wi,w in enumerate(scores[uid]["words"]):
+                  phones=w.get("phones",[])
+                  grades=w.get("phones-accuracy",[])
+                  if len(phones)!=len(grades): continue
+                  for pi,(p,g) in enumerate(zip(phones,grades)):
+                      p=norm(p)
+                      if p not in arpa or not isinstance(g,(int,float)): continue
+                      fam,expected,alternative,other=arpa[p]
+                      labels=[norm(m.get("pronounced-phone","")) for m in w.get("mispronunciations",[]) if m.get("index")==pi and norm(m.get("canonical-phone",""))==p]
+                      if g==2 and not labels:
+                          group="clean"
+                          actual=None
+                      elif g<0.5 and len(labels)==1 and labels[0] in phone_ipa and labels[0]!=p:
+                          group="substitution"
+                          actual=phone_ipa[labels[0]]
+                      else: continue
+                      broad[(fam,group)].append((uid,spk,wi,pi,expected,alternative,actual))
+          for group in ("substitution","clean"):
+              for fam in [a+"-"+b for a,b,_,_ in pairs]:
+                  pool=sorted(broad[(fam,group)],key=lambda r:hashlib.sha256(("public-diagnosis-v2:"+str(r[:4])).encode()).hexdigest())
+                  n=0
+                  for row in pool:
+                      if row[0] in used: continue
+                      used.add(row[0])
+                      chosen.append((fam,group,*row))
+                      n+=1
+                      if n==10: break
+          assert not ({x[2] for x in chosen}&prior)
+          print("DIAGNOSIS_SELECTION",json.dumps(dict(total=len(chosen),previous_excluded=len(prior),groups={f:{g:sum(x[0]==f and x[1]==g for x in chosen) for g in ("clean","substitution")} for f,_,_,_ in arpa.values()},candidate_counts={f+":"+g:len(v) for (f,g),v in broad.items()},source_revision=rev)),flush=True)
+          assert len(chosen)==95 and len(used)==137
+          pool=[]
+          for uid,spk in speakers.items():
+              if uid in used or uid not in scores or uid not in wavepaths or spk not in ages: continue
+              try: adult=float(ages[spk])>=18
+              except ValueError: continue
+              w=scores[uid].get("words",[])
+              if not adult or not w or any(not isinstance(v.get("accuracy"),(int,float)) for v in w): continue
+              g="severe" if any(v["accuracy"]<=3 for v in w) else "clean" if all(v["accuracy"]==10 for v in w) else None
+              if g: pool.append((uid,spk,g))
+          pool.sort(key=lambda v:hashlib.sha256(("public-first-v1:"+v[0]).encode()).hexdigest())
+          selected=[]; seen_spk=set(); seen_text=set()
+          for g in ("severe","clean"):
+              for uid,spk,group in pool:
+                  t=scores[uid]["text"].strip().casefold()
+                  if group!=g or spk in seen_spk or t in seen_text: continue
+                  selected.append((uid,spk,g)); seen_spk.add(spk); seen_text.add(t)
+                  if sum(v[2]==g for v in selected)>=20: break
+          assert len(selected)==40 and len(seen_spk)==40
+          prior_speakers=set(seen_spk)
+          prior_sentences=set(seen_text)
+          selected=[]
+          pool.sort(key=lambda v:hashlib.sha256(("public-agreement-v1:"+v[0]).encode()).hexdigest())
+          for g in ("severe","clean"):
+              for uid,spk,group in pool:
+                  t=scores[uid]["text"].strip().casefold()
+                  if group!=g or spk in seen_spk or t in seen_text: continue
+                  selected.append((uid,spk,g)); seen_spk.add(spk); seen_text.add(t)
+                  if sum(v[2]==g for v in selected)>=20: break
+          assert not ({v[1] for v in selected}&prior_speakers)
+          assert not ({scores[v[0]]["text"].strip().casefold() for v in selected}&prior_sentences)
+          print("AGREEMENT_SELECTION",json.dumps(dict(groups=dict(Counter(g for _,_,g in selected)),excluded_previous_speakers=40,excluded_phone_utterances=len(used),distinct_speakers=len(selected))),flush=True)
+          scorer=Scorer("en")
+          c=defaultdict(Counter); coverage=Counter()
+          methods=("word_0.6","word_0.7","word_0.8","word_0.7_coach_agrees","word_0.7_sound_agrees","word_0.8_coach_agrees","word_0.8_sound_agrees")
+          pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+          with tempfile.TemporaryDirectory() as tmp:
+              path=Path(tmp)/"sample.wav"
+              for uid,spk,g in selected:
+                  coverage[g+":selected"]+=1
+                  rec=scores[uid]; gold=rec["words"]
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  if not re.fullmatch(pattern,raw): raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  if not re.fullmatch(pattern,raw): coverage[g+":unsupported"]+=1; continue
+                  try:
+                      data=get(raw)
+                      if data[:4]!=b"RIFF" or data[8:12]!=b"WAVE": raise ValueError("not WAV")
+                      path.write_bytes(data)
+                      result=scorer.score(str(path),rec["text"])
+                      words=list(result.words)
+                      if len(words)!=len(gold) or any(wordnorm(a.text)!=wordnorm(b["text"]) for a,b in zip(words,gold)):
+                          coverage[g+":unsupported"]+=1; continue
+                      if result.audio.get("retry_recommended"): coverage[g+":retry"]+=1; continue
+                      p=[float(w.prob) for w in words]
+                      assert all(math.isfinite(x) and 0<=x<=1 for x in p)
+                      j=min(range(len(p)),key=p.__getitem__)
+                      co=[v for v in result.coaching() if v.get("kind") in ("substitution","missing")]
+                      fb=result.sound_feedback(strict=True)["sounds"]
+                      # Generic agreement between published API outputs, not independent engines.
+                      ci={v.get("word_index") for v in co}
+                      fi={v.get("word_index") for v in fb}
+                      if any(type(i) is not int or not 0<=i<len(gold) for i in ci|fi):
+                          coverage[g+":unsupported"]+=1; continue
+                      out=[j if p[j]<bar and (agreement is None or j in agreement) else None
+                           for bar,agreement in ((.6,None),(.7,None),(.8,None),(.7,ci),(.7,fi),(.8,ci),(.8,fi))]
+                      if any(i is not None and (type(i) is not int or not 0<=i<len(gold)) for i in out):
+                          coverage[g+":unsupported"]+=1; continue
+                      coverage[g+":scored"]+=1
+                      for m,i in zip(methods,out):
+                          d=c[(g,m)]
+                          d["scored"]+=1
+                          if i is None: d["no_alert"]+=1
+                          else:
+                              grade=gold[i]["accuracy"]
+                              d["severe_word" if grade<=3 else "perfect_word" if grade==10 else "intermediate_word"]+=1
+                  except Exception as e:
+                      coverage[g+":failed"]+=1
+                      coverage["error:"+type(e).__name__]+=1
+                  finally: path.unlink(missing_ok=True)
+          for g in ("severe","clean"):
+              assert coverage[g+":selected"]==sum(coverage[g+":"+x] for x in ("scored","retry","unsupported","failed"))
+              for m in methods:
+                  d=c[(g,m)]
+                  assert d["scored"]==sum(d[x] for x in ("no_alert","severe_word","perfect_word","intermediate_word"))
+                  print("AGREEMENT_FEEDBACK",json.dumps(dict(group=g,method=m,counts=dict(d))),flush=True)
+          print("AGREEMENT_COVERAGE",json.dumps(dict(coverage)),flush=True)
+          print("LIMITATION","Disjoint speakers and sentences relative to preceding 40-case first-feedback audit; earlier word pilots and training may overlap. Two outputs of one scorer are not independent models. Fixed thresholds and generic agreement comparisons; no calibration, exact phone, hint correctness or learner improvement claim. Small sample may be imbalanced.")
+          if not sum(coverage[g+":scored"] for g in ("severe","clean")) or any(coverage[g+":failed"] for g in ("severe","clean")): raise RuntimeError("Incomplete audit")
+          PY
