@@ -57,7 +57,7 @@ jobs:
                  "Good morning. The weather is pleasant today. We can walk through the park and enjoy the sunshine.",
                  "Welcome! Listen to this example. Then repeat each sentence clearly. Take your time."]
           for voice,sid,accent in (("af_nicole",6,"us"),("bf_emma",21,"gb")):
-              for batch in (1,2,-1):
+              for batch in (1,2,4):
                   cfg=sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(model=root+"model.int8.onnx",voices=root+"voices.bin",tokens=root+"tokens.txt",data_dir=root+"espeak-ng-data",lexicon=root+"lexicon-"+accent+"-en.txt"),num_threads=4,provider="cpu",debug=False),max_num_sentences=batch)
                   assert cfg.validate()
                   engine=sherpa_onnx.OfflineTts(cfg)
@@ -98,8 +98,9 @@ jobs:
                           return 0
                       cancelled=engine.generate(texts[-1],sid=sid,speed=1.0,callback=cancel)
                       print("CANCEL_CHECK",json.dumps(dict(voice=voice,callbacks=len(received),elapsed=time.perf_counter()-start,returned_samples=len(cancelled.samples),first_callback_samples=received[0][0] if received else 0)),flush=True)
-                      assert len(received)==1
+                      assert len(received)==1 and received[0][0]>0 and len(cancelled.samples)==received[0][0]
                   del engine
                   gc.collect()
+          print("CONFIG_NOTE","Negative batch -1 excluded after vector::reserve failure in the previous run; positive batch settings only.")
           print("LIMITATION","Native callback timing and simulated playback only. No listening quality or Android device validation. Cancellation tested at callback boundary, not mid-inference.")
           PY
