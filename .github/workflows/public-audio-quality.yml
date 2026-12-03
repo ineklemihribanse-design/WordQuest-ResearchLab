@@ -1,0 +1,88 @@
+name: Public audio quality robustness audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-audio-quality.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-audio-quality
+  cancel-in-progress: true
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'pronunciada==1.1.7' numpy soundfile
+      - name: Audit behavior under controlled synthetic audio corruption
+        run: |
+          python - <<'PY'
+          import json, math, subprocess, tempfile, statistics
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          import numpy as np
+          import soundfile as sf
+          from pronunciada import Scorer
+          rng=np.random.default_rng(20261203)
+          texts=["Please read this sentence clearly.","The ship is near the shore.","We saw three birds today.","Turn on the light in the room."]
+          scorer=Scorer("en")
+          rows=defaultdict(list)
+          errors=defaultdict(Counter)
+          with tempfile.TemporaryDirectory() as tmp:
+              path=Path(tmp)/"sample.wav"
+              for accent in ("en-us","en-gb"):
+                  for phrase in texts:
+                      subprocess.run(["espeak-ng","-v",accent,"-w",str(path),phrase],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                      x,sr=sf.read(path,dtype="float32")
+                      assert x.ndim==1 and x.size and np.isfinite(x).all()
+                      x=x/max(float(np.max(np.abs(x))),1e-6)*0.7
+                      rms=float(np.sqrt(np.mean(x*x)))
+                      noise=rng.standard_normal(x.shape).astype(np.float32)
+                      noise=noise/max(float(np.sqrt(np.mean(noise*noise))),1e-6)
+                      variants={
+                          "clean":x,
+                          "quiet_minus_30db":x*10**(-30/20),
+                          "noise_15db_snr":x+noise*rms*10**(-15/20),
+                          "noise_0db_snr":x+noise*rms,
+                          "hard_clipping":np.clip(x*8,-1,1),
+                          "truncated_first_half":x[:len(x)//2],
+                          "silence":np.zeros_like(x),
+                          "noise_only":noise*rms,
+                      }
+                      for name,samples in variants.items():
+                          sf.write(path,np.clip(samples,-1,1),sr,subtype="PCM_16")
+                          row={"returned":False,"retry":False,"has_words":False,"coaching":False,"sound_feedback":False,"named_feedback":False}
+                          try:
+                              result=scorer.score(str(path),phrase)
+                              row["returned"]=True
+                              audio=result.audio
+                              if not isinstance(audio,dict): raise TypeError("audio schema")
+                              row["retry"]=bool(audio.get("retry_recommended"))
+                              row["has_words"]=bool(result.words)
+                              p=float(result.prob)
+                              row["prob"]=p if math.isfinite(p) else None
+                              row["coaching"]=bool(result.coaching())
+                              f=result.sound_feedback(strict=True)
+                              if not isinstance(f,dict) or not isinstance(f.get("sounds"),list): raise TypeError("feedback schema")
+                              row["sound_feedback"]=bool(f["sounds"])
+                              row["named_feedback"]=any(isinstance(v.get("heard"),dict) and bool(v["heard"].get("ipa")) for v in f["sounds"])
+                              row["api_complete"]=True
+                          except Exception as exc:
+                              errors[name][type(exc).__name__]+=1
+                              row["api_complete"]=False
+                          rows[name].append(row)
+              for name,group in rows.items():
+                  p=[x["prob"] for x in group if x.get("prob") is not None and x["api_complete"]]
+                  print("AUDIO_QUALITY",json.dumps(dict(condition=name,total=len(group),complete=sum(x.get("api_complete",False) for x in group),retry=sum(x["retry"] for x in group),coaching_without_retry=sum(x["coaching"] and not x["retry"] and x.get("api_complete",False) for x in group),feedback_without_retry=sum(x["sound_feedback"] and not x["retry"] and x.get("api_complete",False) for x in group),named_without_retry=sum(x["named_feedback"] and not x["retry"] and x.get("api_complete",False) for x in group),median_score=statistics.median(p) if p else None,errors=dict(errors[name]))),flush=True)
+              assert len(rows)==8 and all(len(v)==8 for v in rows.values())
+              if not all(x.get("api_complete",False) for x in rows["clean"]): raise RuntimeError("Clean baseline API failed")
+          print("LIMITATION","Synthetic speech and artificial corruption only. Retry flag, rejected audio and error types are descriptive; exceptions are not successful quality detection. No human quality labels, device recording, or deployment policy.")
+          PY
