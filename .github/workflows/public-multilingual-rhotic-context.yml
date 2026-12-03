@@ -1,0 +1,406 @@
+name: Public multilingual rhotic reference coverage
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-multilingual-rhotic-context.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-multilingual-rhotic-context
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install full-precision CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'transformers==4.51.3' numpy scipy soundfile huggingface_hub safetensors
+      - name: Audit multi-token rhotic reference context on the same 95 human cases
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import torch
+          from transformers import Wav2Vec2ForCTC
+          torch.set_num_threads(4)
+          torch.set_num_interop_threads(1)
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=30) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          speakers=mapping("test/utt2spk")
+          ages=mapping("test/spk2age")
+          wavepaths=mapping("test/wav.scp")
+          pairs=[("IH","IY","ɪ","i"),("AE","EH","æ","ɛ"),("W","V","w","v"),("R","L","ɹ","l"),("TH","T","θ","t")]
+          arpa={a:(a+"-"+b,x,y,b) for a,b,x,y in pairs}
+          arpa.update({b:(a+"-"+b,y,x,a) for a,b,x,y in pairs})
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          wordnorm=lambda s:re.sub(r"[^a-z']","",str(s).casefold())
+          ipa=lambda s:str(s).replace("ː","") # length on tense /i/ is notation only for this audit
+          # Do not collapse starred, unknown, deletion or uncertain actual labels.
+          candidates=defaultdict(list)
+          inventories=Counter()
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in wavepaths or spk not in ages: continue
+              try: adult=float(ages[spk])>=18
+              except ValueError: continue
+              if not adult: continue
+              for wi,w in enumerate(scores[uid]["words"]):
+                  phones=w.get("phones",[])
+                  grades=w.get("phones-accuracy",[])
+                  if len(phones)!=len(grades): continue
+                  for pi,(p,g) in enumerate(zip(phones,grades)):
+                      p=norm(p)
+                      if p not in arpa: continue
+                      fam,expected,alternative,other=arpa[p]
+                      if not isinstance(g,(int,float)): continue
+                      if g==2:
+                          group="clean"
+                      elif g<0.5:
+                          labels=[norm(m.get("pronounced-phone","")) for m in w.get("mispronunciations",[]) if m.get("index")==pi and norm(m.get("canonical-phone",""))==p]
+                          if labels==[other]: group="pair_error"
+                          else:
+                              inventories[(fam,"other_or_unknown_error")]+=1
+                              continue
+                      else:
+                          inventories[(fam,"intermediate")]+=1
+                          continue
+                      inventories[(fam,group)]+=1
+                      candidates[(fam,group)].append((uid,spk,wi,pi,expected,alternative))
+          # Reconstruct previous audit exactly to exclude its utterances.
+          chosen=[]
+          used=set()
+          for group in ("pair_error","clean"):
+              for fam in [a+"-"+b for a,b,_,_ in pairs]:
+                  pool=sorted(candidates[(fam,group)],key=lambda r:hashlib.sha256(("public-contrast-v1:"+str(r[:4])).encode()).hexdigest())
+                  n=0
+                  for row in pool:
+                      if row[0] in used: continue
+                      used.add(row[0])
+                      chosen.append((fam,group,*row))
+                      n+=1
+                      if n==6: break
+          if len(chosen)!=42: raise RuntimeError("Previous audit selection changed")
+          prior=set(used)
+          chosen=[]
+          # Conservative ARPABET-to-IPA subset: exclude uncertain allophones, stress
+          # ambiguities, deletions, and labels not supported by this explicit map.
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          broad=defaultdict(list)
+          for uid,spk in speakers.items():
+              if uid in prior or uid not in scores or uid not in wavepaths or spk not in ages: continue
+              try: adult=float(ages[spk])>=18
+              except ValueError: continue
+              if not adult: continue
+              for wi,w in enumerate(scores[uid]["words"]):
+                  phones=w.get("phones",[])
+                  grades=w.get("phones-accuracy",[])
+                  if len(phones)!=len(grades): continue
+                  for pi,(p,g) in enumerate(zip(phones,grades)):
+                      p=norm(p)
+                      if p not in arpa or not isinstance(g,(int,float)): continue
+                      fam,expected,alternative,other=arpa[p]
+                      labels=[norm(m.get("pronounced-phone","")) for m in w.get("mispronunciations",[]) if m.get("index")==pi and norm(m.get("canonical-phone",""))==p]
+                      if g==2 and not labels:
+                          group="clean"
+                          actual=None
+                      elif g<0.5 and len(labels)==1 and labels[0] in phone_ipa and labels[0]!=p:
+                          group="substitution"
+                          actual=phone_ipa[labels[0]]
+                      else: continue
+                      broad[(fam,group)].append((uid,spk,wi,pi,expected,alternative,actual))
+          for group in ("substitution","clean"):
+              for fam in [a+"-"+b for a,b,_,_ in pairs]:
+                  pool=sorted(broad[(fam,group)],key=lambda r:hashlib.sha256(("public-diagnosis-v2:"+str(r[:4])).encode()).hexdigest())
+                  n=0
+                  for row in pool:
+                      if row[0] in used: continue
+                      used.add(row[0])
+                      chosen.append((fam,group,*row))
+                      n+=1
+                      if n==10: break
+          assert not ({x[2] for x in chosen}&prior)
+          print("DIAGNOSIS_SELECTION",json.dumps(dict(total=len(chosen),previous_excluded=len(prior),groups={f:{g:sum(x[0]==f and x[1]==g for x in chosen) for g in ("clean","substitution")} for f,_,_,_ in arpa.values()},candidate_counts={f+":"+g:len(v) for (f,g),v in broad.items()},source_revision=rev)),flush=True)
+          # The gold actual phone is used only after the published methods return.
+          if len(chosen)!=95: raise RuntimeError("Previous 95-case selection changed")
+          # Different published multilingual Common Voice phoneme checkpoint; fixed public corpus.
+          # Prefer safetensors; legacy public checkpoint uses restricted weights-only loading.
+          base_id="facebook/wav2vec2-lv-60-espeak-cv-ft"
+          base_rev="92b233dd7e9c553d5fd01a18c643bc0d9a385dfd"
+          info=HfApi().model_info(base_id,revision=base_rev)
+          assert info.sha==base_rev
+          root=Path(snapshot_download(base_id,revision=base_rev,allow_patterns=["config.json","model.safetensors","pytorch_model.bin","vocab.json","preprocessor_config.json"]))
+          source=json.loads((root/"vocab.json").read_text())
+          assert "<pad>" in source and len(set(source.values()))==len(source)
+          id_to_token={v:k for k,v in source.items()}
+          blank=source["<pad>"]
+          cfg=json.loads((root/"config.json").read_text())
+          assert cfg["pad_token_id"]==blank and max(source.values())<cfg["vocab_size"]
+          weights=root/"model.safetensors"
+          if not weights.is_file(): weights=root/"pytorch_model.bin"
+          assert weights.is_file(), "Pinned checkpoint missing"
+          with weights.open("rb") as f: checksum=hashlib.file_digest(f,"sha256").hexdigest()
+          print("MODEL_INFO",json.dumps(dict(model=base_id,revision=base_rev,sha256=checksum,bytes=weights.stat().st_size)),flush=True)
+          t=time.perf_counter()
+          if weights.suffix==".safetensors":
+              model=Wav2Vec2ForCTC.from_pretrained(str(root),local_files_only=True,use_safetensors=True).eval()
+          else:
+              from transformers import Wav2Vec2Config
+              state=torch.load(weights,map_location="cpu",weights_only=True)
+              model=Wav2Vec2ForCTC(Wav2Vec2Config.from_pretrained(str(root),local_files_only=True))
+              # Older weight normalization names are handled by Transformers load hooks.
+              missing,unexpected=model.load_state_dict(state,strict=False)
+              assert not missing and not unexpected, (missing,unexpected)
+              model.eval()
+          print("MODEL_LOAD",json.dumps(dict(seconds=time.perf_counter()-t)),flush=True)
+          def phon(x):
+              return str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
+          available={phon(id_to_token.get(i)) for i in range(cfg["vocab_size"]) if id_to_token.get(i) is not None and id_to_token.get(i) not in special}
+          canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
+          # No TIMIT context folding: explicit English canonical phones.
+          # Vowel length and IPA symbol variants are notation-normalized below.
+          context=dict(canonical)
+          exclusions=Counter()
+          context_changes=Counter()
+          def acoustic_logits(x,sr):
+              if x.ndim==2: x=x.mean(axis=1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000)
+                  x=resample_poly(x,16000//g,sr//g)
+              assert x.ndim==1 and x.size and np.isfinite(x).all()
+              x=((x-x.mean())/np.sqrt(x.var()+1e-7)).astype(np.float32)[None,:]
+              with torch.inference_mode():
+                  logits=model(torch.from_numpy(x)).logits.cpu().numpy()
+              assert logits.ndim==3 and logits.shape[-1]==cfg["vocab_size"] and np.isfinite(logits).all()
+              return logits[0]
+          def decode(x,sr):
+              ids=acoustic_logits(x,sr).argmax(axis=-1).tolist()
+              decoded=[]
+              for i,k in enumerate(ids):
+                  if k==blank or (i and k==ids[i-1]): continue
+                  token=id_to_token.get(k)
+                  if token is None or token=="[UNK]": return None
+                  if token in special: continue
+                  decoded.append(phon(token))
+              return decoded
+          # Quick actual inference before corpus loop, using generated public speech.
+          import subprocess
+          with tempfile.TemporaryDirectory() as smoke_tmp:
+              smoke=Path(smoke_tmp)/"smoke.wav"
+              subprocess.run(["espeak-ng","-v","en-us","-w",str(smoke),"The cat is on the mat."],check=True)
+              x,sr=sf.read(smoke,dtype="float32")
+              probe=decode(x,sr)
+              print("SMOKE_INFERENCE",json.dumps(dict(decoded=probe is not None,phone_count=len(probe) if probe is not None else 0)),flush=True)
+              if not probe: raise RuntimeError("Smoke inference produced no usable phones")
+          # Standard CTC forward sum, not a new learner correction algorithm.
+          # Reference position is supplied by human annotation for this diagnostic.
+          # The observed gold phone is never supplied to the model or ranking.
+          from scipy.special import logsumexp
+          from collections import defaultdict,Counter
+          # Limit hypotheses to the same English ARPABET-derived inventory.
+          # For a normalized phone prefer the model's conventional exact IPA
+          # label; never merge distinct vowel qualities or invent token IDs.
+          preferred={"i":["iː","i"],"u":["uː","u"],"r":["ɹ","r"],"g":["ɡ","g"],"ɑ":["ɑː","ɑ"],"ɔ":["ɔː","ɔ"],"ɝ":["ɝ","ɜ˞"],"tʃ":["tʃ","ʧ"],"dʒ":["dʒ","ʤ"]}
+          unique={}
+          inventory=sorted({phon(v) for v in canonical.values()})
+          for p in inventory:
+              choices=preferred.get(p,[p])
+              for label in choices:
+                  if label in source and label not in special:
+                      unique[p]=source[label];break
+          candidates=sorted(unique)
+          print("ENGLISH_INVENTORY",json.dumps(dict(supported=len(unique),unsupported=sorted(set(inventory)-set(unique)),labels={p:id_to_token[i] for p,i in unique.items()})),flush=True)
+          assert len(unique)>=20
+          def ctc_scores(logp,seqs,blank_id):
+              seqs=np.asarray(seqs,dtype=np.int64)
+              batch,length=seqs.shape
+              states=np.full((batch,2*length+1),blank_id,dtype=np.int64)
+              states[:,1::2]=seqs
+              prev=np.full(states.shape,-np.inf)
+              prev[:,0]=0.0
+              skip=np.zeros(states.shape,dtype=bool)
+              skip[:,2:]=(states[:,2:]!=blank_id)&(states[:,2:]!=states[:,:-2])
+              for frame in logp:
+                  step=np.full_like(prev,-np.inf)
+                  step[:,1:]=prev[:,:-1]
+                  jump=np.full_like(prev,-np.inf)
+                  jump[:,2:]=np.where(skip[:,2:],prev[:,:-2],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+frame[states]
+              return np.logaddexp(prev[:,-1],prev[:,-2])
+          # Analytical checks including repeated-label blank requirement.
+          p=np.log(np.array([[.2,.8],[.7,.3],[.2,.8]]))
+          assert abs(np.exp(ctc_scores(p,[[1,1]],0))[0]-.8*.7*.8)<1e-10
+          assert np.isneginf(ctc_scores(p[:2],[[1,1]],0)[0])
+          assert abs(np.exp(ctc_scores(np.log([[.2,.8]]),[[1]],0))[0]-.8)<1e-10
+          counts=defaultdict(Counter)
+          margins=(0.0,2.0,5.0,10.0)
+          stats=defaultdict(Counter)
+          runtimes=[]
+          stages=Counter()
+          wave_pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+          assert re.fullmatch(wave_pattern,"WAVE/SPEAKER0001/000001.WAV")
+          assert not re.fullmatch(wave_pattern,"../WAVE/SPEAKER0001/000001.WAV")
+          assert not re.fullmatch(wave_pattern,"WAVE/SPEAKER0001/000001xWAV")
+          with tempfile.TemporaryDirectory() as tmp:
+              # Keep a small local temporary cache; no audio artifacts are uploaded.
+              # First verify download of all selected WAVs separately from inference.
+              audio_cache={}
+              for fam,group,uid,spk,wi,pi,expected,alternative,actual in chosen:
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  if not re.fullmatch(wave_pattern,raw):
+                      raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  if not re.fullmatch(wave_pattern,raw):
+                      stages["invalid_path"]+=1; continue
+                  try:
+                      audio_cache[uid]=get(raw)
+                  except CorpusFetchError as exc:
+                      stages["download_"+str(exc)]+=1
+                      if stages["download_"+str(exc)]>=5 and not audio_cache:
+                          print("FETCH_AUDIT",json.dumps(dict(available=0,selected=len(chosen),stats=dict(fetch_stats),stages=dict(stages))),flush=True)
+                          raise RuntimeError("Public corpus unavailable before inference")
+              print("FETCH_AUDIT",json.dumps(dict(available=len(audio_cache),selected=len(chosen),stats=dict(fetch_stats),stages=dict(stages))),flush=True)
+              if len(audio_cache)!=len(chosen): raise RuntimeError("Incomplete public audio download; no partial accuracy claim")
+              path=Path(tmp)/"sample.wav"
+              for fam,group,uid,spk,wi,pi,expected,alternative,actual in chosen:
+                  c=counts[(fam,group)]
+                  c["selected"]+=1
+                  rec=scores[uid]
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  if not re.fullmatch(wave_pattern,raw):
+                      raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  if not re.fullmatch(wave_pattern,raw):
+                      c["unsupported"]+=1; continue
+                  stage="reference_mapping"
+                  try:
+                      phones=[norm(p) for w in rec["words"] for p in w["phones"]]
+                      k=sum(len(w["phones"]) for w in rec["words"][:wi])+pi
+                      if any(p not in context for p in phones):
+                          c["unsupported"]+=1; continue
+                      # ER is not a single supported label. Represent the surrounding
+                      # American rhotic vowel as explicit /ɜː ɹ/ tokens when available.
+                      # This is a reference hypothesis, not a claimed exact allophone.
+                      # Target phones and observed error labels are unchanged.
+                      er_tokens=None
+                      for vowel in ("ɜː","ɜ"):
+                          if vowel in source and "ɹ" in source:
+                              er_tokens=[source[vowel],source["ɹ"]];break
+                      ref=[];target_index=None;valid=True;expanded=0
+                      for i,p in enumerate(phones):
+                          if i==k: target_index=len(ref)
+                          label=phon(context[p] if i!=k else canonical[p])
+                          if label=="ɝ" and i!=k and er_tokens is not None:
+                              ref.extend(er_tokens);expanded+=1
+                          elif label in unique:ref.append(unique[label])
+                          else:valid=False;break
+                      if not valid or target_index is None or ref[target_index]!=unique.get(phon(expected)):
+                          c["unsupported"]+=1;continue
+                      if actual is not None and phon(actual) not in unique:
+                          c["unsupported"]+=1;continue
+                      c["rhotic_context_expanded"]+=int(expanded>0)
+                      stage="write_audio"
+                      path.write_bytes(audio_cache[uid])
+                      stage="decode_audio"
+                      x,sr=sf.read(path,dtype="float32")
+                      t=time.perf_counter()
+                      stage="fullprecision_inference"
+                      logits=acoustic_logits(x,sr).astype(np.float64)
+                      stage="ctc_forward"
+                      logp=logits-logsumexp(logits,axis=-1,keepdims=True)
+                      # All supported phones are candidates at the target position.
+                      # Unknown model channels stay in normalization; no invented label.
+                      base=np.array(ref,dtype=np.int64)
+                      seqs=np.tile(base,(len(candidates),1))
+                      seqs[:,target_index]=[unique[p] for p in candidates]
+                      values=ctc_scores(logp,seqs,blank)
+                      runtimes.append(time.perf_counter()-t)
+                      target=candidates.index(phon(expected))
+                      if not np.isfinite(values[target]):
+                          c["unsupported"]+=1; continue
+                      c["scored"]+=1
+                      order=np.argsort(values)[::-1]
+                      best=int(order[0])
+                      runner=int(order[1])
+                      tie=abs(values[best]-values[runner])<1e-8
+                      gain=float(values[best]-values[target])
+                      for bar in margins:
+                          d=stats[(fam,group,bar)]
+                          d["scored"]+=1
+                          if tie:
+                              d["ambiguous"]+=1
+                          elif best==target:
+                              d["expected_best"]+=1
+                          elif gain<bar:
+                              d["below_margin"]+=1
+                          elif group=="substitution":
+                              d["exact" if candidates[best]==phon(actual) else "wrong_name"]+=1
+                          else:
+                              d["false_alert"]+=1
+                  except Exception as exc:
+                      c["failed"]+=1
+                      c["failure_"+type(exc).__name__]+=1
+                      stages[stage+":"+type(exc).__name__]+=1
+                  finally:
+                      path.unlink(missing_ok=True)
+          for fam in [a+"-"+b for a,b,_,_ in pairs]:
+              for group in ("substitution","clean"):
+                  c=counts[(fam,group)]
+                  assert c["selected"]==sum(c[k] for k in ("scored","unsupported","failed"))
+                  print("CTC_COVERAGE",json.dumps(dict(family=fam,group=group,counts=dict(c))),flush=True)
+          for group in ("substitution","clean"):
+              for bar in margins:
+                  total=Counter()
+                  for fam in [a+"-"+b for a,b,_,_ in pairs]:
+                      d=stats[(fam,group,bar)]
+                      assert d["scored"]==sum(d[k] for k in ("ambiguous","expected_best","below_margin","exact","wrong_name","false_alert"))
+                      total.update(d)
+                      print("CTC_FAMILY",json.dumps(dict(family=fam,group=group,margin=bar,counts=dict(d))),flush=True)
+                  print("CTC_SUMMARY",json.dumps(dict(group=group,margin=bar,counts=dict(total))),flush=True)
+          print("STAGE_AUDIT",json.dumps(dict(stages)),flush=True)
+          print("CTC_TIMING",json.dumps(dict(median_seconds=float(np.median(runtimes)) if runtimes else None,candidates=len(candidates))),flush=True)
+          print("LIMITATION","Multilingual reference coverage experiment with a fixed rhotic vowel expansion in surrounding context only. Gold position still known, and selected cases retrospective. Report expanded cases separately. This is not a general pronunciation diagnosis or validated accent correction. Retrospective same 95 cases. Gold position known; no independent error localization. All substitution candidates ranked without gold actual label. Log-likelihood gain is not calibrated confidence. Only single substitutions; no insertion/deletion claims. No learner deployment.")
+          if not sum(c["scored"] for c in counts.values()) or any(c["failed"] for c in counts.values()):
+              raise RuntimeError("CTC diagnostic incomplete")
+          PY
