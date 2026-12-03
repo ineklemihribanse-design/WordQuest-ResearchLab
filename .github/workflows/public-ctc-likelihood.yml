@@ -25,7 +25,7 @@ jobs:
       - name: Evaluate standard CTC sequence likelihood on the same human cases
         run: |
           python - <<'PY'
-          import json,hashlib,math,re,tempfile,time,urllib.request
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error,concurrent.futures
           from collections import Counter,defaultdict
           from pathlib import Path
           import numpy as np
@@ -37,13 +37,32 @@ jobs:
           # Public upstream methods only. No private code, recordings, or per-person output.
           rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
           base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
           def get(path):
-              for i in range(3):
-                  try:
-                      with urllib.request.urlopen(base+path,timeout=60) as r: return r.read()
-                  except Exception:
-                      if i==2: raise RuntimeError("Public corpus fetch failed") from None
-                      time.sleep(2**i)
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=30) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              raise CorpusFetchError(last)
           def mapping(path):
               return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
           scores=json.loads(get("resource/scores.json"))
@@ -264,7 +283,26 @@ jobs:
           margins=(0.0,2.0,5.0,10.0)
           stats=defaultdict(Counter)
           runtimes=[]
+          stages=Counter()
           with tempfile.TemporaryDirectory() as tmp:
+              # Keep a small local temporary cache; no audio artifacts are uploaded.
+              # First verify download of all selected WAVs separately from inference.
+              audio_cache={}
+              for fam,group,uid,spk,wi,pi,expected,alternative,actual in chosen:
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+\\.[Ww][Aa][Vv]",raw):
+                      raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+\\.[Ww][Aa][Vv]",raw):
+                      stages["invalid_path"]+=1; continue
+                  try:
+                      audio_cache[uid]=get(raw)
+                  except CorpusFetchError as exc:
+                      stages["download_"+str(exc)]+=1
+                      if stages["download_"+str(exc)]>=5 and not audio_cache:
+                          print("FETCH_AUDIT",json.dumps(dict(available=0,selected=len(chosen),stats=dict(fetch_stats),stages=dict(stages))),flush=True)
+                          raise RuntimeError("Public corpus unavailable before inference")
+              print("FETCH_AUDIT",json.dumps(dict(available=len(audio_cache),selected=len(chosen),stats=dict(fetch_stats),stages=dict(stages))),flush=True)
+              if len(audio_cache)!=len(chosen): raise RuntimeError("Incomplete public audio download; no partial accuracy claim")
               path=Path(tmp)/"sample.wav"
               for fam,group,uid,spk,wi,pi,expected,alternative,actual in chosen:
                   c=counts[(fam,group)]
@@ -275,6 +313,7 @@ jobs:
                       raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
                   if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+\.[Ww][Aa][Vv]",raw):
                       c["unsupported"]+=1; continue
+                  stage="reference_mapping"
                   try:
                       phones=[norm(p) for w in rec["words"] for p in w["phones"]]
                       k=sum(len(w["phones"]) for w in rec["words"][:wi])+pi
@@ -285,10 +324,14 @@ jobs:
                           c["unsupported"]+=1; continue
                       if actual is not None and phon(actual) not in unique:
                           c["unsupported"]+=1; continue
-                      path.write_bytes(get(raw))
+                      stage="write_audio"
+                      path.write_bytes(audio_cache[uid])
+                      stage="decode_audio"
                       x,sr=sf.read(path,dtype="float32")
                       t=time.perf_counter()
+                      stage="onnx_inference"
                       logits=acoustic_logits(x,sr).astype(np.float64)
+                      stage="ctc_forward"
                       logp=logits-logsumexp(logits,axis=-1,keepdims=True)
                       # All supported phones are candidates at the target position.
                       # Unknown model channels stay in normalization; no invented label.
@@ -322,6 +365,7 @@ jobs:
                   except Exception as exc:
                       c["failed"]+=1
                       c["failure_"+type(exc).__name__]+=1
+                      stages[stage+":"+type(exc).__name__]+=1
                   finally:
                       path.unlink(missing_ok=True)
           for fam in [a+"-"+b for a,b,_,_ in pairs]:
@@ -338,6 +382,7 @@ jobs:
                       total.update(d)
                       print("CTC_FAMILY",json.dumps(dict(family=fam,group=group,margin=bar,counts=dict(d))),flush=True)
                   print("CTC_SUMMARY",json.dumps(dict(group=group,margin=bar,counts=dict(total))),flush=True)
+          print("STAGE_AUDIT",json.dumps(dict(stages)),flush=True)
           print("CTC_TIMING",json.dumps(dict(median_seconds=float(np.median(runtimes)) if runtimes else None,candidates=len(candidates))),flush=True)
           print("LIMITATION","Retrospective same 95 cases. Gold position known; no independent error localization. All substitution candidates ranked without gold actual label. Log-likelihood gain is not calibrated confidence. Only single substitutions; no insertion/deletion claims. No learner deployment.")
           if not sum(c["scored"] for c in counts.values()) or any(c["failed"] for c in counts.values()):
