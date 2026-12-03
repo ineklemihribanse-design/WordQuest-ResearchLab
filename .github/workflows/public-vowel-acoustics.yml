@@ -1,0 +1,74 @@
+name: Public vowel acoustic feature benchmark
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-vowel-acoustics.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-vowel-acoustics
+  cancel-in-progress: true
+jobs:
+  vowel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install standard analysis libraries
+        run: python -m pip install 'numpy==2.2.6' 'scikit-learn==1.6.1'
+      - name: Benchmark published acoustic features using official speaker split
+        run: |
+          python - <<'PY'
+          import io,zipfile,urllib.request,json,hashlib
+          from collections import Counter
+          import numpy as np
+          from sklearn.pipeline import make_pipeline
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.svm import SVC
+          from sklearn.neighbors import KNeighborsClassifier
+          from sklearn.metrics import confusion_matrix,balanced_accuracy_score
+          from sklearn.model_selection import GroupKFold,cross_val_score
+          # Deterding, Niranjan & Robinson (1988), UCI, DOI 10.24432/C58P4S, CC BY 4.0.
+          # Ten LPC-derived log-area-ratio features; NOT direct F1/F2 formants.
+          url="https://archive.ics.uci.edu/static/public/152/connectionist%2Bbench%2Bvowel%2Brecognition%2Bdeterding%2Bdata.zip"
+          with urllib.request.urlopen(url,timeout=60) as r:
+              raw=r.read(5_000_000)
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              names=[n for n in z.namelist() if n.rsplit("/",1)[-1]=="vowel-context.data"]
+              assert len(names)==1
+              data=z.read(names[0])
+          arr=np.loadtxt(io.BytesIO(data))
+          assert arr.shape==(990,14) and np.isfinite(arr).all()
+          split,spk,sex=arr[:,:3].astype(int).T
+          y=arr[:,-1].astype(int)
+          X=arr[:,3:13]
+          train=split==0; test=split==1
+          assert train.sum()==528 and test.sum()==462
+          assert len(set(spk[train]))==8 and len(set(spk[test]))==7
+          assert not set(spk[train])&set(spk[test])
+          assert set(y)==set(range(11))
+          assert all(n==6 for n in Counter(zip(spk,y)).values())
+          print("DATA_AUDIT",json.dumps(dict(source="UCI DOI 10.24432/C58P4S",license="CC BY 4.0",sha256=hashlib.sha256(data).hexdigest(),train=528,test=462,train_speakers=8,test_speakers=7,features=10)),flush=True)
+          models={
+              "logistic":make_pipeline(StandardScaler(),LogisticRegression(max_iter=2000,C=1.0)),
+              "knn_5":make_pipeline(StandardScaler(),KNeighborsClassifier(n_neighbors=5)),
+              "rbf_svm":make_pipeline(StandardScaler(),SVC(C=1.0,gamma="scale"))
+          }
+          for name,model in models.items():
+              cv=cross_val_score(model,X[train],y[train],groups=spk[train],cv=GroupKFold(n_splits=4),scoring="balanced_accuracy")
+              model.fit(X[train],y[train])
+              pred=model.predict(X[test])
+              cm=confusion_matrix(y[test],pred,labels=list(range(11)))
+              assert cm.sum()==462
+              pairs={}
+              # Class order from the published dataset: hid/heed and head/had.
+              for a,b,tag in ((0,1,"hid_versus_second_class"),(2,3,"head_had")):
+                  pair=(y[test]==a)|(y[test]==b)
+                  pairs[tag]={"classes":[a,b],"n":int(pair.sum()),"correct":int((pred[pair]==y[test][pair]).sum()),"mutual_confusions":int(cm[a,b]+cm[b,a])}
+              print("VOWEL_BENCH",json.dumps(dict(model=name,train_group_cv_mean=float(cv.mean()),heldout_correct=int((pred==y[test]).sum()),heldout_total=462,balanced_accuracy=float(balanced_accuracy_score(y[test],pred)),confusion=cm.tolist(),pair_class_counts=pairs)),flush=True)
+          print("LIMITATION","Precomputed native British English steady-state vowel features only. Fixed public generic baselines, no learner recordings, no raw waveform feature extractor, no error localization, no Turkish-accent validation, no trained model export. Numeric class IDs retained; verify phonetic class labels from source before interpretation.")
+          PY
