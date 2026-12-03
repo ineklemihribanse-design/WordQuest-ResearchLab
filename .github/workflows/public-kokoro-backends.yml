@@ -1,0 +1,119 @@
+name: Public Kokoro backend benchmark
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-kokoro-backends.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-kokoro-backends
+  cancel-in-progress: true
+jobs:
+  tts:
+    name: Kokoro ONNX vs Sherpa ONNX CPU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONNX_PROVIDER: CPUExecutionProvider
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'kokoro-onnx==0.6.1' soundfile 'sherpa-onnx==2.0.3' huggingface_hub
+      - name: Fetch and verify public model
+        run: |
+          base=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1
+          curl --fail --location --retry 3 "$base/kokoro-v1.0.int8.onnx" -o model.onnx
+          curl --fail --location --retry 3 "$base/voices-v1.0.bin" -o voices.bin
+          echo 'ae315a79b623f244700e4afb9246c46a26066782e049ba174bf3ba433970ee9c  model.onnx' | sha256sum -c -
+          echo 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d  voices.bin' | sha256sum -c -
+      - name: Fetch public Sherpa Kokoro INT8 package
+        env:
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          import hashlib,json
+          repo="csukuangfj/kokoro-int8-multi-lang-v1_0"
+          revision=HfApi().model_info(repo,revision="2a36069").sha
+          root=Path(snapshot_download(repo_id=repo,revision=revision,local_dir="sherpa-model",allow_patterns=["model.int8.onnx","voices.bin","tokens.txt","espeak-ng-data/**","lexicon-us-en.txt","lexicon-gb-en.txt","LICENSE"]))
+          hashes={}
+          for name in ("model.int8.onnx","voices.bin","tokens.txt","lexicon-us-en.txt","lexicon-gb-en.txt"):
+              p=root/name
+              with p.open("rb") as f: hashes[name]=hashlib.file_digest(f,"sha256").hexdigest()
+          assert (root/"espeak-ng-data").is_dir()
+          print("SHERPA_ASSETS",json.dumps(dict(revision=revision,hashes=hashes)),flush=True)
+          PY
+      - name: Compare end-to-end CPU synthesis and simulated playback
+        run: |
+          cat > benchmark.py <<'PY'
+          import sys,time,json,statistics,re,os,importlib.metadata as md
+          import numpy as np
+          backend=sys.argv[1]
+          voices=[("af_nicole","en-us",6,"us"),("bf_emma","en-gb",21,"gb")]
+          texts=["Hello! How are you today? We can practise English together.",
+                 "Good morning. The weather is pleasant today. We can walk through the park and enjoy the sunshine."]
+          rows=[]
+          print("ENV",json.dumps(dict(backend=backend,cpus=os.cpu_count(),version=md.version(backend),threads=4)),flush=True)
+          for voice,lang,sid,accent in voices:
+              start=time.perf_counter()
+              if backend=="kokoro-onnx":
+                  import onnxruntime as ort
+                  from kokoro_onnx import Kokoro
+                  opts=ort.SessionOptions()
+                  opts.intra_op_num_threads=4
+                  opts.inter_op_num_threads=1
+                  opts.execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL
+                  engine=Kokoro.from_session(ort.InferenceSession("model.onnx",sess_options=opts,providers=["CPUExecutionProvider"]),"voices.bin")
+                  def generate(text):
+                      return engine.create(text,voice=voice,speed=1.0,lang=lang)
+              else:
+                  import sherpa_onnx
+                  root="sherpa-model/"
+                  cfg=sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(model=root+"model.int8.onnx",voices=root+"voices.bin",tokens=root+"tokens.txt",data_dir=root+"espeak-ng-data",lexicon=root+"lexicon-"+accent+"-en.txt"),num_threads=4,provider="cpu",debug=False),max_num_sentences=1)
+                  if not cfg.validate(): raise RuntimeError("Invalid Sherpa config")
+                  engine=sherpa_onnx.OfflineTts(cfg)
+                  def generate(text):
+                      audio=engine.generate(text,sid=sid,speed=1.0)
+                      return audio.samples,audio.sample_rate
+              load=time.perf_counter()-start
+              def measure(parts):
+                  start=time.perf_counter()
+                  chunks=[]
+                  for part in parts:
+                      audio,sr=generate(part)
+                      x=np.asarray(audio)
+                      assert x.size and np.isfinite(x).all() and np.max(np.abs(x))>0 and sr==24000
+                      chunks.append((time.perf_counter()-start,x.size/sr))
+                  elapsed=time.perf_counter()-start
+                  end=chunks[0][0]
+                  gap=0.0
+                  for a,d in chunks:
+                      gap+=max(0,a-end)
+                      end=max(a,end)+d
+                  return dict(first=chunks[0][0],total=elapsed,duration=sum(d for _,d in chunks),rtf=elapsed/sum(d for _,d in chunks),gap=gap)
+              measure(["Hello."])
+              for i,text in enumerate(texts):
+                  chunks=re.split(r"(?<=[.!?])\s+",text)
+                  for rep in range(2):
+                      modes=[("whole",[text]),("chunks",chunks)]
+                      if rep: modes.reverse()
+                      for mode,parts in modes:
+                          r=dict(backend=backend,voice=voice,text_id=i,repeat=rep,mode=mode,**measure(parts))
+                          rows.append(r)
+                          print("BACKEND_ROW",json.dumps(r),flush=True)
+              for mode in ("whole","chunks"):
+                  r=[x for x in rows if x["voice"]==voice and x["mode"]==mode]
+                  print("BACKEND_SUMMARY",json.dumps(dict(backend=backend,voice=voice,mode=mode,n=len(r),load=load,gap_free=sum(x["gap"]<.01 for x in r),**{k:statistics.median(x[k] for x in r) for k in ("first","total","duration","rtf","gap")})),flush=True)
+              del engine
+          print("LIMITATION","Different exported weights/quantization and text front ends; end-to-end comparison only. Simulated playback. No listening or Android validation.")
+          PY
+          python benchmark.py kokoro-onnx
+          python benchmark.py sherpa-onnx
