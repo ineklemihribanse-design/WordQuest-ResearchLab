@@ -32,7 +32,7 @@ jobs:
           import onnxruntime as ort
           import soundfile as sf
           from scipy.signal import resample_poly
-          from huggingface_hub import HfApi,snapshot_download
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
           # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
           # Public upstream methods only. No private code, recordings, or per-person output.
           rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
@@ -160,13 +160,19 @@ jobs:
               key,value=token["content"],token["id"]
               if key in vocab and vocab[key]!=value: raise RuntimeError("Conflicting added token ID")
               vocab[key]=value
-          id_to_token={v:k for k,v in vocab.items()}
-          blank=vocab.get("[PAD]")
-          assert blank==41 and len(id_to_token)==len(vocab)
-          assert set(id_to_token)==set(range(44))
+          # The original model has 42 named IDs (0..41) but 44 logits.
+          # Exported JS tokenizer may contain additional special IDs.
+          base_id="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
+          base_rev=HfApi().model_info(base_id,revision="bef9185").sha
+          source=json.loads(Path(hf_hub_download(base_id,"vocab.json",revision=base_rev)).read_text())
+          assert set(source.values())==set(range(42)) and source["[PAD]"]==41
+          if any(vocab.get(k)!=v for k,v in source.items()):
+              raise RuntimeError("Exported mapping conflicts with original CTC vocabulary")
+          id_to_token={v:k for k,v in source.items()}
+          blank=source["[PAD]"]
           if cfg.get("vocab_size") is not None: assert cfg["vocab_size"]==44
           if cfg.get("pad_token_id") is not None: assert cfg["pad_token_id"]==blank
-          print("VOCAB_CHECK",json.dumps(dict(size=len(id_to_token),blank=blank,source="exported JSON")),flush=True)
+          print("VOCAB_CHECK",json.dumps(dict(base_revision=base_rev,named_ids=len(id_to_token),exported_ids=sorted(set(vocab.values())),blank=blank,logit_channels=44,unmapped_output_ids=[42,43])),flush=True)
           model=root/"onnx/model_q4.onnx"
           with model.open("rb") as f: checksum=hashlib.file_digest(f,"sha256").hexdigest()
           print("MODEL_INFO",json.dumps(dict(model=model_id,revision=revision,sha256=checksum,bytes=model.stat().st_size)),flush=True)
@@ -177,7 +183,7 @@ jobs:
           session=ort.InferenceSession(str(model),sess_options=opts,providers=["CPUExecutionProvider"])
           print("MODEL_LOAD",json.dumps(dict(seconds=time.perf_counter()-t)),flush=True)
           def phon(x):
-              return str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r")
+              return str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
           special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
           available={phon(id_to_token.get(i)) for i in range(44) if id_to_token.get(i) is not None and id_to_token.get(i) not in special}
           canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
@@ -200,9 +206,19 @@ jobs:
               for i,k in enumerate(ids):
                   if k==blank or (i and k==ids[i-1]): continue
                   token=id_to_token.get(k)
-                  if token is None or token in special: continue
+                  if token is None or token=="[UNK]": return None
+                  if token in special: continue
                   decoded.append(phon(token))
               return decoded
+          # Quick actual inference before corpus loop, using generated public speech.
+          import subprocess
+          with tempfile.TemporaryDirectory() as smoke_tmp:
+              smoke=Path(smoke_tmp)/"smoke.wav"
+              subprocess.run(["espeak-ng","-v","en-us","-w",str(smoke),"The cat is on the mat."],check=True)
+              x,sr=sf.read(smoke,dtype="float32")
+              probe=decode(x,sr)
+              print("SMOKE_INFERENCE",json.dumps(dict(decoded=probe is not None,phone_count=len(probe) if probe is not None else 0)),flush=True)
+              if not probe: raise RuntimeError("Smoke inference produced no usable phones")
           def dist(a,b):
               d=np.zeros((len(a)+1,len(b)+1),dtype=np.int32)
               d[:,0]=np.arange(len(a)+1)
@@ -248,6 +264,10 @@ jobs:
                       t=time.perf_counter()
                       out=decode(x,sr)
                       runtimes.append(time.perf_counter()-t)
+                      if out is None:
+                          c["unsupported"]+=1
+                          c["unknown_output"]+=1
+                          continue
                       opts=possible_at(ref,out,k)
                       c["scored"]+=1
                       if len(opts)!=1 or None in opts:
