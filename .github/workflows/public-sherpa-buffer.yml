@@ -1,0 +1,101 @@
+name: Public Sherpa FP32 streaming buffer study
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-sherpa-buffer.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-sherpa-buffer
+  cancel-in-progress: true
+jobs:
+  tts:
+    name: FP32 generation and playback buffer study
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONNX_PROVIDER: CPUExecutionProvider
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'kokoro-onnx==0.6.1' soundfile 'sherpa-onnx==2.0.3' huggingface_hub
+      - name: Fetch pinned Sherpa frontend assets
+        env:
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          import hashlib,json
+          repo="csukuangfj/kokoro-int8-multi-lang-v1_0"
+          revision=HfApi().model_info(repo,revision="2a36069").sha
+          root=Path(snapshot_download(repo_id=repo,revision=revision,local_dir="sherpa-model",allow_patterns=["voices.bin","tokens.txt","espeak-ng-data/**","lexicon-us-en.txt","lexicon-gb-en.txt","LICENSE"]))
+          hashes={}
+          for name in ("voices.bin","tokens.txt","lexicon-us-en.txt","lexicon-gb-en.txt"):
+              p=root/name
+              with p.open("rb") as f: hashes[name]=hashlib.file_digest(f,"sha256").hexdigest()
+          assert (root/"espeak-ng-data").is_dir()
+          print("SHERPA_ASSETS",json.dumps(dict(revision=revision,hashes=hashes)),flush=True)
+          PY
+      - name: Fetch verified FP32 weights
+        env:
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          python - <<'PY'
+          from huggingface_hub import hf_hub_download
+          import hashlib,shutil
+          p=hf_hub_download("csukuangfj/kokoro-multi-lang-v1_0","model.onnx",revision="f7b96bb6bef5c5da4d3aa4f4e0498fbbf62dc78b")
+          with open(p,"rb") as f: assert hashlib.file_digest(f,"sha256").hexdigest()=="b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11"
+          shutil.copyfile(p,"fp32.onnx")
+          PY
+      - name: Measure realistic mixed-length generation schedules
+        run: |
+          python - <<'PY'
+          import gc,json,time,statistics
+          import numpy as np
+          import sherpa_onnx
+          root="sherpa-model/"
+          # Fixed generic material, no private prompts. Deliberately alternate short and long parts.
+          scripts=[
+              ["Hello!","Try reading this sentence aloud.","Good work.","Today we will learn five new English words."],
+              ["Yes.","Can you tell me about your favourite place?","Great!","Describe the weather and what you did yesterday."],
+              ["Ship.","Sheep.","Ship.","Listen carefully and try the two words again."],
+              ["Good morning.","We can practice slowly and clearly.","Ready?","Read the next sentence in your own voice."]
+          ]
+          delays=(0,.05,.1,.2,.35,.5)
+          for threads in (2,4):
+              for voice,sid,accent in [("Nicole",6,"us"),("Emma",21,"gb")]:
+                  cfg=sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(model="fp32.onnx",voices=root+"voices.bin",tokens=root+"tokens.txt",data_dir=root+"espeak-ng-data",lexicon=root+"lexicon-"+accent+"-en.txt"),num_threads=threads,provider="cpu",debug=False),max_num_sentences=1)
+                  assert cfg.validate()
+                  engine=sherpa_onnx.OfflineTts(cfg)
+                  engine.generate("Warm up.",sid=sid,speed=1.)
+                  for speed in (.8,1.,1.2):
+                      records=[]
+                      for parts in scripts:
+                          start=time.perf_counter();arrivals=[];durations=[]
+                          for text in parts:
+                              a=engine.generate(text,sid=sid,speed=speed)
+                              arrivals.append(time.perf_counter()-start)
+                              x=np.asarray(a.samples)
+                              assert a.sample_rate==24000 and x.size>100 and np.isfinite(x).all() and np.mean(x*x)>1e-7 and np.mean(np.abs(x)>=.98)<.03
+                              durations.append(x.size/a.sample_rate)
+                          records.append((arrivals,durations))
+                      for delay in delays:
+                          gaps=[];first=[]
+                          for arrivals,durations in records:
+                              end=arrivals[0]+delay;first.append(end);gap=0
+                              for i,(at,d) in enumerate(zip(arrivals,durations)):
+                                  if i:gap+=max(0,at-end)
+                                  end=max(end,at)+d
+                              gaps.append(gap)
+                          print("BUFFER_RESULT",json.dumps(dict(threads=threads,voice=voice,speed=speed,delay=delay,scripts=len(records),median_first=statistics.median(first),max_first=max(first),gap_free=sum(g<.01 for g in gaps),median_gap=statistics.median(gaps),max_gap=max(gaps),median_rtf=statistics.median(a[-1]/sum(d) for a,d in records))),flush=True)
+                  del engine;gc.collect()
+          print("LIMITATION","Warm CPU inference only. Delays and playback gaps are simulated from measured synthesis arrivals. No device playback, cold-start or perceptual quality claim.")
+          PY
