@@ -1,0 +1,62 @@
+name: Public word localization check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-word-localization.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-word-localization
+  cancel-in-progress: true
+jobs:
+  localization:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'pronunciada==1.1.7'
+      - name: Test synthetic changed-word localization
+        run: |
+          python - <<'PY'
+          import json, math, statistics, subprocess
+          from pronunciada import Scorer
+          scorer=Scorer("en")
+          cases=[
+              ("IH-IY","I saw a ship today.","I saw a sheep today.",3),
+              ("AE-EH","I said bad again.","I said bed again.",2),
+              ("W-V","I said wine again.","I said vine again.",2),
+              ("R-L","I said right again.","I said light again.",2),
+              ("TH-T","I said three again.","I said tree again.",2),
+          ]
+          rows=[]
+          for family,a,b,index in cases:
+              for accent in ("en-us","en-gb"):
+                  for spoken,changed in ((a,b),(b,a)):
+                      path="synthetic.wav"
+                      subprocess.run(["espeak-ng","-v",accent,"-w",path,spoken],check=True)
+                      base=scorer.score(path,spoken)
+                      alt=scorer.score(path,changed)
+                      expected=len(spoken.split())
+                      if len(base.words)!=expected or len(alt.words)!=expected:
+                          rows.append(dict(family=family,accent=accent,supported=False,reason="word count mismatch"))
+                          continue
+                      p=[float(w.prob) for w in base.words]
+                      q=[float(w.prob) for w in alt.words]
+                      assert all(math.isfinite(x) and 0<=x<=1 for x in p+q)
+                      drops=[x-y for x,y in zip(p,q)]
+                      largest=max(drops)
+                      unique=sum(abs(d-largest)<1e-8 for d in drops)==1
+                      rows.append(dict(family=family,accent=accent,supported=True,target_drop=drops[index],positive_target_drop=drops[index]>0,localized=unique and largest>0 and abs(drops[index]-largest)<1e-8,matching_sentence_score=float(base.prob),changed_sentence_score=float(alt.prob),matching_coaching_count=len(base.coaching()),changed_coaching_count=len(alt.coaching())))
+          for family, *_ in cases:
+              subset=[r for r in rows if r["family"]==family]
+              valid=[r for r in subset if r["supported"]]
+              print("FAMILY",json.dumps(dict(family=family,total=len(subset),supported=len(valid),localized=sum(r["localized"] for r in valid),positive_target_drop=sum(r["positive_target_drop"] for r in valid),median_target_drop=statistics.median(r["target_drop"] for r in valid) if valid else None,matching_coaching_total=sum(r["matching_coaching_count"] for r in valid),changed_coaching_total=sum(r["changed_coaching_count"] for r in valid))))
+          print("SUMMARY",json.dumps(dict(total=len(rows),supported=sum(r["supported"] for r in rows),localized=sum(r.get("localized",False) for r in rows),limitation="Synthetic reference sensitivity using both transcripts; oracle differential analysis, not deployment diagnosis or human accuracy.")))
+          PY
