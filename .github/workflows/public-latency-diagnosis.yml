@@ -1,0 +1,142 @@
+name: Public latency and single-reference checks
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-latency-diagnosis.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-latency-diagnosis
+  cancel-in-progress: true
+jobs:
+  tts:
+    name: Kokoro sentence chunk latency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONNX_PROVIDER: CPUExecutionProvider
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'kokoro-onnx==0.6.1' soundfile
+      - name: Fetch and verify public model
+        run: |
+          base=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1
+          curl --fail --location --retry 3 "$base/kokoro-v1.0.int8.onnx" -o model.onnx
+          curl --fail --location --retry 3 "$base/voices-v1.0.bin" -o voices.bin
+          echo 'ae315a79b623f244700e4afb9246c46a26066782e049ba174bf3ba433970ee9c  model.onnx' | sha256sum -c -
+          echo 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d  voices.bin' | sha256sum -c -
+      - name: Compare whole text and natural sentence chunks
+        run: |
+          python - <<'PY'
+          import time, json, statistics, re
+          import numpy as np
+          import onnxruntime as ort
+          from kokoro_onnx import Kokoro
+          opts=ort.SessionOptions()
+          opts.intra_op_num_threads=4
+          opts.inter_op_num_threads=1
+          opts.execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL
+          session=ort.InferenceSession("model.onnx",sess_options=opts,providers=["CPUExecutionProvider"])
+          engine=Kokoro.from_session(session,"voices.bin")
+          texts=["Hello! How are you today? We can practise English together.",
+                 "Good morning. The weather is pleasant today. We can walk through the park and enjoy the sunshine."]
+          def measure(parts,voice,lang):
+              start=time.perf_counter()
+              first=None
+              playback_end=None
+              gap=0.0
+              duration=0.0
+              for part in parts:
+                  samples,sr=engine.create(part,voice=voice,speed=1.0,lang=lang)
+                  a=np.asarray(samples)
+                  assert a.size and np.isfinite(a).all() and np.max(np.abs(a))>0 and sr>0
+                  available=time.perf_counter()-start
+                  seconds=a.size/sr
+                  if first is None:
+                      first=available
+                      playback_end=available+seconds
+                  else:
+                      gap+=max(0.0,available-playback_end)
+                      playback_end=max(available,playback_end)+seconds
+                  duration+=seconds
+              elapsed=time.perf_counter()-start
+              return dict(first_seconds=first,generation_seconds=elapsed,audio_seconds=duration,rtf=elapsed/duration,simulated_gap_seconds=gap,chunks=len(parts))
+          rows=[]
+          for voice,lang in [("af_nicole","en-us"),("bf_emma","en-gb")]:
+              engine.create("Hello.",voice=voice,speed=1.0,lang=lang)
+              for i,text in enumerate(texts):
+                  parts=re.split(r"(?<=[.!?])\s+",text)
+                  assert " ".join(parts)==text and len(parts)>1
+                  for rep in range(2):
+                      modes=[("whole",[text]),("sentence_chunks",parts)]
+                      if rep: modes.reverse()
+                      for mode,segments in modes:
+                          row=dict(voice=voice,text_id=i,repeat=rep,mode=mode,**measure(segments,voice,lang))
+                          rows.append(row)
+                          print("LATENCY_ROW",json.dumps(row),flush=True)
+              for mode in ("whole","sentence_chunks"):
+                  r=[x for x in rows if x["voice"]==voice and x["mode"]==mode]
+                  print("LATENCY_SUMMARY",json.dumps(dict(voice=voice,mode=mode,n=len(r),**{k:statistics.median(x[k] for x in r) for k in ("first_seconds","generation_seconds","audio_seconds","rtf","simulated_gap_seconds")})),flush=True)
+          print("LIMITATION","Simulated serial generation and playback; no device playback or listening quality test.")
+          PY
+  assessment:
+    name: Single reference synthetic localization
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'pronunciada==1.1.7'
+      - name: Measure single-reference word ranking and fixed threshold
+        run: |
+          python - <<'PY'
+          import json,math,subprocess,statistics
+          from pronunciada import Scorer
+          scorer=Scorer("en")
+          # Fixed before test. Research baseline only; not a learner correction policy.
+          threshold=0.8
+          cases=[
+              ("IH-IY","Please say ship again.","Please say sheep again.",2),
+              ("AE-EH","Please say bad again.","Please say bed again.",2),
+              ("W-V","Please say wine again.","Please say vine again.",2),
+              ("R-L","Please say right again.","Please say light again.",2),
+              ("TH-T","Please say three again.","Please say tree again.",2),
+          ]
+          rows=[]
+          for family,a,b,target in cases:
+              for accent in ("en-us","en-gb"):
+                  for spoken,other in ((a,b),(b,a)):
+                      subprocess.run(["espeak-ng","-v",accent,"-w","synthetic.wav",spoken],check=True)
+                      for changed,reference in ((False,spoken),(True,other)):
+                          # Only this reference is passed to scorer. No differential scoring.
+                          r=scorer.score("synthetic.wav",reference)
+                          if len(r.words)!=len(reference.split()):
+                              rows.append(dict(family=family,changed=changed,supported=False))
+                              continue
+                          probs=[float(w.prob) for w in r.words]
+                          assert all(math.isfinite(p) and 0<=p<=1 for p in probs)
+                          lowest=min(probs)
+                          indices=[i for i,p in enumerate(probs) if abs(p-lowest)<1e-8]
+                          selected=indices[0] if len(indices)==1 and lowest<threshold else None
+                          row=dict(family=family,changed=changed,supported=True,rank_hit=len(indices)==1 and indices[0]==target,alert=selected is not None,target_alert=selected==target,wrong_word_alert=selected is not None and selected!=target,coaching_count=len(r.coaching()))
+                          rows.append(row)
+          for family,*_ in cases:
+              for changed in (False,True):
+                  group=[x for x in rows if x["family"]==family and x["changed"]==changed]
+                  valid=[x for x in group if x["supported"]]
+                  print("SINGLE_REF",json.dumps(dict(family=family,changed=changed,total=len(group),supported=len(valid),rank_hits=sum(x["rank_hit"] for x in valid),alerts=sum(x["alert"] for x in valid),target_alerts=sum(x["target_alert"] for x in valid),wrong_word_alerts=sum(x["wrong_word_alert"] for x in valid),no_alert=sum(not x["alert"] for x in valid),coaching_total=sum(x["coaching_count"] for x in valid))))
+          print("LIMITATION","Synthetic contrast only. Fixed 0.8 exploratory threshold, no human accuracy claims, no deployment decision, no threshold tuning.")
+          PY
