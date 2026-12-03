@@ -1,0 +1,118 @@
+name: Public Kokoro CPU configuration and operator profile
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-kokoro-cpu-profile.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-kokoro-cpu-profile
+  cancel-in-progress: true
+jobs:
+  tts:
+    name: Controlled CPU settings and operator bottlenecks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONNX_PROVIDER: CPUExecutionProvider
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'kokoro-onnx==0.6.1' soundfile
+      - name: Fetch and verify public model
+        run: |
+          base=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1
+          curl --fail --location --retry 3 "$base/kokoro-v1.0.int8.onnx" -o model.onnx
+          curl --fail --location --retry 3 "$base/voices-v1.0.bin" -o voices.bin
+          echo 'ae315a79b623f244700e4afb9246c46a26066782e049ba174bf3ba433970ee9c  model.onnx' | sha256sum -c -
+          echo 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d  voices.bin' | sha256sum -c -
+      - name: Benchmark standard ONNX Runtime settings and verify audio output
+        run: |
+          python - <<'PY'
+          import gc,json,os,statistics,time
+          from collections import Counter
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          from kokoro_onnx import Kokoro
+          print("CPU_ENV",json.dumps(dict(ort=ort.__version__,available_cpus=len(os.sched_getaffinity(0)),providers=ort.get_available_providers())),flush=True)
+          voices=[("af_nicole","en-us"),("bf_emma","en-gb")]
+          texts=["Hello!","Try reading this sentence aloud.","Today we will learn five new English words."]
+          configs=[
+              ("baseline",4,1,False,True,"all"),
+              ("2_threads",2,1,False,True,"all"),
+              ("4_no_spin",4,1,False,False,"all"),
+              ("parallel_2x2",2,2,True,True,"all"),
+              ("extended_graph",4,1,False,True,"extended"),
+              ("4_threads_repeat",4,1,False,True,"all")]
+          baseline={}
+          def setup(cfg,profile=False):
+              name,intra,inter,parallel,spin,graph=cfg
+              opt=ort.SessionOptions()
+              opt.intra_op_num_threads=intra
+              opt.inter_op_num_threads=inter
+              opt.execution_mode=ort.ExecutionMode.ORT_PARALLEL if parallel else ort.ExecutionMode.ORT_SEQUENTIAL
+              opt.graph_optimization_level=ort.GraphOptimizationLevel.ORT_ENABLE_ALL if graph=="all" else ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+              opt.add_session_config_entry("session.intra_op.allow_spinning","1" if spin else "0")
+              opt.add_session_config_entry("session.inter_op.allow_spinning","1" if spin else "0")
+              opt.enable_profiling=profile
+              if profile: opt.profile_file_prefix="public-profile"
+              start=time.perf_counter()
+              session=ort.InferenceSession("model.onnx",sess_options=opt,providers=["CPUExecutionProvider"])
+              engine=Kokoro.from_session(session,"voices.bin")
+              return engine,session,time.perf_counter()-start
+          for cfg in configs:
+              name=cfg[0]
+              engine,session,load=setup(cfg)
+              for voice,lang in voices:
+                  engine.create("Warm up.",voice=voice,speed=1.0,lang=lang)
+                  results=[]
+                  for rep in range(2):
+                      for i,text in enumerate(texts):
+                          start=time.perf_counter()
+                          audio,sr=engine.create(text,voice=voice,speed=1.0,lang=lang)
+                          elapsed=time.perf_counter()-start
+                          x=np.asarray(audio,dtype=np.float64).reshape(-1)
+                          assert sr==24000 and x.size>100 and np.isfinite(x).all() and np.max(np.abs(x))>0
+                          key=(voice,i)
+                          if name=="baseline" and rep==0: baseline[key]=x.copy()
+                          ref=baseline[key]
+                          same_length=x.size==ref.size
+                          relative_rmse=float(np.sqrt(np.mean((x-ref)**2))/max(1e-12,np.sqrt(np.mean(ref**2)))) if same_length else None
+                          results.append(dict(text_id=i,repeat=rep,seconds=elapsed,duration=x.size/sr,rtf=elapsed/(x.size/sr),same_length=same_length,relative_rmse=relative_rmse))
+                  gaps=[]
+                  # The three completed parts represent a fixed sequential synthesis schedule.
+                  for rep in range(2):
+                      parts=[v for v in results if v["repeat"]==rep]
+                      t=0; end=0; gap=0
+                      for j,v in enumerate(parts):
+                          t+=v["seconds"]
+                          if j: gap+=max(0,t-end)
+                          end=max(t,end)+v["duration"]
+                      gaps.append(gap)
+                  print("CPU_CONFIG",json.dumps(dict(config=name,voice=voice,load=load,n=len(results),median_seconds=statistics.median(v["seconds"] for v in results),median_short_seconds=statistics.median(v["seconds"] for v in results if v["text_id"]==0),median_rtf=statistics.median(v["rtf"] for v in results),total_rtf=sum(v["seconds"] for v in results)/sum(v["duration"] for v in results),median_simulated_gap=statistics.median(gaps),gap_free=sum(g<.01 for g in gaps),same_length=sum(v["same_length"] for v in results),max_relative_rmse=max((v["relative_rmse"] for v in results if v["relative_rmse"] is not None),default=None))),flush=True)
+              del engine,session
+              gc.collect()
+          # Profiling is separate so profiler overhead does not affect measured latency.
+          engine,session,_=setup(configs[0],True)
+          for voice,lang in voices:
+              engine.create(texts[-1],voice=voice,speed=1.0,lang=lang)
+          path=Path(session.end_profiling())
+          events=json.loads(path.read_text())
+          ops=Counter(); count=Counter()
+          for e in events:
+              if e.get("cat")!="Node" or not str(e.get("name","")).endswith("_kernel_time"): continue
+              op=e.get("args",{}).get("op_name","unknown")
+              ops[op]+=float(e.get("dur",0)); count[op]+=1
+          assert ops and sum(ops.values())>0
+          print("OP_PROFILE",json.dumps(dict(top=[dict(op=k,total_ms=v/1000,share=v/sum(ops.values()),calls=count[k]) for k,v in ops.most_common(12)],note="Aggregated operator duration, not wall clock")),flush=True)
+          path.unlink(missing_ok=True)
+          print("LIMITATION","Same pinned public model and voices, fixed generic phrases, CPU runner only. Audio difference is numerical, not a listening-quality guarantee. Playback is simulated; no Android or live dialogue performance claim.")
+          PY
