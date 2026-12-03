@@ -21,7 +21,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y espeak-ng libsndfile1
-          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile tokenizers huggingface_hub
+          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile huggingface_hub
       - name: Compare raw Q4 phone recognition on the same human corpus cases
         run: |
           python - <<'PY'
@@ -33,7 +33,6 @@ jobs:
           import soundfile as sf
           from scipy.signal import resample_poly
           from huggingface_hub import HfApi,snapshot_download
-          from tokenizers import Tokenizer
           # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
           # Public upstream methods only. No private code, recordings, or per-person output.
           rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
@@ -148,10 +147,26 @@ jobs:
           model_id="kita0811/eigo-phoneme-lite"
           revision=HfApi().model_info(model_id).sha
           root=Path(snapshot_download(model_id,revision=revision,allow_patterns=["onnx/model_q4.onnx","tokenizer.json","config.json","README.md"]))
-          tokenizer=Tokenizer.from_file(str(root/"tokenizer.json"))
-          vocab=tokenizer.get_vocab()
+          # CTC decoding needs only the exported token-to-ID table, not the
+          # tokenizer engine. Read the original mapping, never invent IDs.
+          tok=json.loads((root/"tokenizer.json").read_text())
+          cfg=json.loads((root/"config.json").read_text())
+          vocab=tok.get("model",{}).get("vocab")
+          if vocab is None and isinstance(tok.get("vocab"),dict): vocab=tok["vocab"]
+          if not isinstance(vocab,dict) or not all(isinstance(k,str) and type(v) is int for k,v in vocab.items()):
+              raise RuntimeError("Unsupported exported vocabulary schema")
+          vocab=dict(vocab)
+          for token in tok.get("added_tokens",[]):
+              key,value=token["content"],token["id"]
+              if key in vocab and vocab[key]!=value: raise RuntimeError("Conflicting added token ID")
+              vocab[key]=value
+          id_to_token={v:k for k,v in vocab.items()}
           blank=vocab.get("[PAD]")
-          assert blank==41
+          assert blank==41 and len(id_to_token)==len(vocab)
+          assert set(id_to_token)==set(range(44))
+          if cfg.get("vocab_size") is not None: assert cfg["vocab_size"]==44
+          if cfg.get("pad_token_id") is not None: assert cfg["pad_token_id"]==blank
+          print("VOCAB_CHECK",json.dumps(dict(size=len(id_to_token),blank=blank,source="exported JSON")),flush=True)
           model=root/"onnx/model_q4.onnx"
           with model.open("rb") as f: checksum=hashlib.file_digest(f,"sha256").hexdigest()
           print("MODEL_INFO",json.dumps(dict(model=model_id,revision=revision,sha256=checksum,bytes=model.stat().st_size)),flush=True)
@@ -164,7 +179,7 @@ jobs:
           def phon(x):
               return str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r")
           special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
-          available={phon(tokenizer.id_to_token(i)) for i in range(44) if tokenizer.id_to_token(i) is not None and tokenizer.id_to_token(i) not in special}
+          available={phon(id_to_token.get(i)) for i in range(44) if id_to_token.get(i) is not None and id_to_token.get(i) not in special}
           canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
           def decode(x,sr):
               if x.ndim==2: x=x.mean(axis=1)
@@ -184,7 +199,7 @@ jobs:
               decoded=[]
               for i,k in enumerate(ids):
                   if k==blank or (i and k==ids[i-1]): continue
-                  token=tokenizer.id_to_token(k)
+                  token=id_to_token.get(k)
                   if token is None or token in special: continue
                   decoded.append(phon(token))
               return decoded
