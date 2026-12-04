@@ -213,9 +213,11 @@ jobs:
           assert not certain_edits(["T","T"],["T"])[1]
           expansion=[];audit=Counter();pair_audit=Counter()
           base_uids={r[0] for v in selected.values() for r in v}
-          explicit_train_uids={r[0] for r in error_pool["train"]}
+          # Do not reject a complete recording merely because it includes
+          # another disputed word. Require four independent, unambiguous
+          # votes for the SAME edit in a word. Other words are unverified.
           for uid,spk in split_speakers["train"].items():
-              if uid in base_uids or uid in explicit_train_uids or spk in val_speakers or uid not in scores or uid not in detail or uid not in wavepaths:continue
+              if uid in base_uids or spk in val_speakers or uid not in scores or uid not in detail or uid not in wavepaths:continue
               try:
                   if float(ages.get(spk,0))<18:continue
               except (ValueError,TypeError):continue
@@ -226,27 +228,29 @@ jobs:
                   ps=[norm(p) for p in tokens(w.get("phones"))]
                   gs=w.get("phones-accuracy",[])
                   votes=d.get("phones",[])
-                  if not ps or len(ps)!=len(gs) or w.get("text")!=d.get("text") or ps!=[norm(p) for p in tokens(d.get("ref-phones"))] or not isinstance(votes,list) or len(votes)!=5:
+                  if not ps or len(ps)!=len(gs) or w.get("text")!=d.get("text") or ps!=[norm(p) for p in tokens(d.get("ref-phones"))]:
                       valid=False;break
-                  counts=Counter(tuple(norm(p) for p in tokens(v)) for v in votes)
-                  actual,n=counts.most_common(1)[0]
-                  if n<4 or not actual:valid=False;break
-                  cost,mandatory,possible=certain_edits(ps,actual)
-                  if mandatory!=possible or len(mandatory)!=cost:
-                      valid=False;audit["ambiguous_words"]+=1;break
-                  # Only isolated substitutions in a word; no insertion/deletion
-                  # supervision is invented. Grades confirm a non-clean phone.
-                  if any(e[0]!="sub" for e in mandatory):
-                      valid=False;audit["other_edit_words"]+=1;break
-                  for _,i,p,q in mandatory:
+                  offset=len(ref);ref.extend(ps)
+                  if not isinstance(votes,list) or len(votes)!=5:
+                      audit["missing_votes_words"]+=1;continue
+                  evidence=Counter()
+                  for v in votes:
+                      actual=[norm(p) for p in tokens(v)]
+                      if not actual:continue
+                      cost,mandatory,possible=certain_edits(ps,actual)
+                      for event in mandatory:
+                          if event[0]=="sub":evidence[event]+=1
+                  for (_,i,p,q),n in evidence.items():
+                      if n<4:continue
                       if not isinstance(gs[i],(int,float)) or gs[i]>=1 or p not in canonical or q not in canonical:continue
                       pp=phone(canonical[p]);qq=phone(canonical[q])
                       if pp not in unique or qq not in unique or phone(context[p])!=pp or unique[pp]==unique[qq]:continue
-                      events.append((len(ref)+i,p,q))
-                  ref.extend(ps)
-              if valid and events and ref:
-                  expansion.append((uid,spk,ref,events))
+                      events.append((offset+i,p,q))
+                  audit["reviewed_words"]+=1
+              if valid and events and ref:expansion.append((uid,spk,ref,events))
           extra=choose(expansion,240,8)
+          audit["eligible_before_cap"]=len(expansion)
+          assert not ({r[0] for r in extra}&base_uids)
           for uid,spk,ref,events in extra:
               for _,p,q in events:pair_audit[p+"→"+q]+=1
           print("CONSENSUS_SUBSTITUTION_EXPANSION",json.dumps(dict(original_train_error=len(selected["train_error"]),
