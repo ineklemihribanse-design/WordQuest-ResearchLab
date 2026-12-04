@@ -1,0 +1,82 @@
+name: Audit independent Turkish-accent English corpus availability
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-turkish-accent-corpus-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-turkish-accent-corpus-audit
+  cancel-in-progress: true
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'huggingface_hub>=0.30,<2' pyarrow requests beautifulsoup4
+      - name: Audit source licenses and speaker-separated metadata
+        run: |
+          python - <<'PY'
+          import json, hashlib, re
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import requests
+          import pyarrow.parquet as pq
+          from bs4 import BeautifulSoup
+          from huggingface_hub import HfApi,HfFileSystem
+          # Do not download restricted speech or publish personal metadata.
+          archive="https://accent.gmu.edu/language/turkish/"
+          res=requests.get(archive,timeout=30);res.raise_for_status()
+          page=BeautifulSoup(res.text,"html.parser")
+          samples={re.search(r"/samples/(turkish[0-9]+)/?",str(a.get("href"))).group(1) for a in page.find_all("a",href=True) if re.search(r"/samples/(turkish[0-9]+)/?",str(a.get("href")))}
+          print("TURKISH_ARCHIVE_METADATA",json.dumps(dict(public_sample_links=len(samples),license="CC BY-NC-SA 4.0 (official site)",audio_ingested=False)),flush=True)
+          # GLOBE V2 is CC0 and has pseudonymous speaker IDs. Its accent
+          # labels can be inferred, not proof of Turkish as first language.
+          repo="mrfakename/GLOBE_V2_Fixed"
+          api=HfApi();info=api.dataset_info(repo)
+          license=getattr(info.card_data,"license",None)
+          assert license=="cc0-1.0",f"Unexpected license: {license}"
+          revision=info.sha
+          files=[f for f in api.list_repo_files(repo,repo_type="dataset",revision=revision) if f.endswith(".parquet")]
+          assert files
+          fs=HfFileSystem()
+          counts=Counter(); labels=Counter(); speakers=defaultdict(set); selected=[]
+          def adult(s):
+              return str(s).strip().lower() in {"twenties","thirties","forties","fourties","fifties","sixties","seventies","eighties","nineties"}
+          def partition(spk):
+              v=int(hashlib.sha256(("wq-tr-v1:"+spk).encode()).hexdigest(),16)%100
+              return "test" if v<25 else "validation" if v<45 else "train"
+          for ix,file in enumerate(files):
+              # Read only metadata columns through HTTP byte ranges, never audio.
+              with fs.open("datasets/"+repo+"@"+revision+"/"+file,"rb",block_size=256*1024) as f:
+                  pf=pq.ParquetFile(f)
+                  assert {"speaker_id","accent","age"}.issubset(pf.schema_arrow.names)
+                  offset=0
+                  for batch in pf.iter_batches(columns=["speaker_id","accent","age"],batch_size=4096):
+                      for row in batch.to_pylist():
+                          label=str(row.get("accent","")).strip()
+                          if re.search(r"turk(?:ish|ey|iye|iye)",label,re.I):
+                              labels[label]+=1
+                              spk=str(row.get("speaker_id") or "").strip()
+                              if spk and adult(row.get("age")):
+                                  split=partition(spk);counts[split]+=1;speakers[split].add(spk)
+                                  if len(selected)<3000:
+                                      # Internal selection index only. No audio or personal IDs exported.
+                                      selected.append((split,spk,file,offset))
+                          offset+=1
+              if (ix+1)%10==0:print("TURKISH_AUDIT_PROGRESS",json.dumps(dict(shards=ix+1,total=len(files),matches=sum(labels.values()))),flush=True)
+          assert not (speakers["train"]&speakers["validation"] or speakers["train"]&speakers["test"] or speakers["test"]&speakers["validation"])
+          result=dict(source=repo,revision=revision,license=license,shards=len(files),accent_labels=dict(labels),adult_metadata_rows=dict(counts),speaker_counts={k:len(v) for k,v in speakers.items()},archive_sample_links=len(samples),audio_ingested=False,verified_turkish_L1=False,phoneme_ground_truth=False)
+          print("TURKISH_CORPUS_AUDIT",json.dumps(result),flush=True)
+          Path("turkish-accent-audit.json").write_text(json.dumps(result,indent=2))
+          print("LIMITATION","GLOBE metadata accent labels may be inferred; not confirmed Turkish L1 or expert phoneme labels. Speaker partitions use stable pseudonymous IDs. No recordings downloaded, no training yet. Restricted Speech Accent Archive is counted only, not used for commercial training. Separate expert labels required for MDD.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: turkish-accent-audit
+          path: turkish-accent-audit.json
+          if-no-files-found: error
