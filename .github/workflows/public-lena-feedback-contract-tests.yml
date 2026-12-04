@@ -1,0 +1,151 @@
+name: Validate Lena feedback contract without Android deployment
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-lena-feedback-contract-tests.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify safe feedback policy and release gates
+        run: |
+          python - <<'PY'
+          import json, math, unittest
+          from pathlib import Path
+          from dataclasses import dataclass, replace
+          from typing import Optional
+
+          # Research contract, not the Android implementation or a trained model.
+          # A gate cannot be passed by zero alerts, unknown precision, or reused
+          # exploratory data. Criteria below are proposed engineering requirements.
+          @dataclass(frozen=True)
+          class Evidence:
+              independent_turkish_test: bool = False
+              speaker_count: int = 0
+              accepted: int = 0
+              verified: int = 0
+              clean_count: int = 0
+              clean_alerts: int = 0
+              error_count: int = 0
+              approved: bool = False
+
+          def gate(e, *, min_precision, min_recall, max_false, min_speakers=30):
+              if not isinstance(e,Evidence): return False
+              if e.independent_turkish_test is not True or e.approved is not True: return False
+              fields=(e.speaker_count,e.accepted,e.verified,e.clean_count,e.clean_alerts,e.error_count)
+              if any(type(x) is not int or x<0 for x in fields): return False
+              if e.speaker_count<min_speakers or e.accepted<30 or e.clean_count<50 or e.error_count<30: return False
+              if e.verified>min(e.accepted,e.error_count) or e.clean_alerts>min(e.accepted-e.verified,e.clean_count): return False
+              return (e.verified/e.accepted>=min_precision and e.verified/e.error_count>=min_recall
+                      and e.clean_alerts/e.clean_count<=max_false)
+
+          @dataclass(frozen=True)
+          class Candidate:
+              word_index: int
+              phone_index: Optional[int]
+              expected: Optional[str]
+              observed: Optional[str]
+              confidence: float
+              kind: str
+              evidence: Evidence
+
+          # No penalty or diagnosis for retry, unsupported or ambiguous evidence.
+          # A single correction per reading is a proposed first-release contract.
+          def decide(words, candidates, *, audio_ok, reference_ok, retry_used=False):
+              if audio_ok is not True:
+                  return dict(action="repeat_recording",reason="audio_quality",penalty=0)
+              if reference_ok is not True or not isinstance(words,list) or not words:
+                  return dict(action="abstain",reason="reference_unavailable",penalty=0)
+              if retry_used: return dict(action="abstain",reason="retry_budget",penalty=0)
+              valid=[]
+              for c in candidates:
+                  if not isinstance(c,Candidate) or type(c.word_index) is not int or not 0<=c.word_index<len(words):continue
+                  if type(c.confidence) not in (float,int) or not math.isfinite(c.confidence) or not 0<=c.confidence<=1:continue
+                  if c.kind not in ("word_retry","substitution"):continue
+                  valid.append(c)
+              exact=[]
+              for c in valid:
+                  if c.kind!="substitution" or type(c.phone_index) is not int or c.phone_index<0:continue
+                  if not isinstance(c.expected,str) or not isinstance(c.observed,str) or not c.expected or not c.observed or c.expected==c.observed:continue
+                  if gate(c.evidence,min_precision=.95,min_recall=.50,max_false=.01) and c.confidence>=.95:
+                      exact.append(c)
+              # Conflict in exact evidence cannot be promoted to specific correction.
+              if exact and len({(c.word_index,c.phone_index,c.expected,c.observed) for c in exact})==1:
+                  c=max(exact,key=lambda c:c.confidence)
+                  return dict(action="specific_correction",word_index=c.word_index,word=words[c.word_index],
+                              phone_index=c.phone_index,expected=c.expected,observed=c.observed,penalty=0)
+              retry=[c for c in valid if c.kind=="word_retry" and c.confidence>=.75 and
+                     gate(c.evidence,min_precision=.80,min_recall=.40,max_false=.05)]
+              if retry:
+                  c=max(retry,key=lambda c:(c.confidence,-c.word_index))
+                  return dict(action="neutral_word_retry",word_index=c.word_index,word=words[c.word_index],penalty=0)
+              return dict(action="abstain",reason="insufficient_validated_evidence",penalty=0)
+
+          class ContractTests(unittest.TestCase):
+              # Synthetic test fixtures validate logic, not acoustic performance.
+              def setUp(self):
+                  self.e=Evidence(True,40,100,96,100,1,120,True)
+                  self.c=Candidate(1,0,"θ","t",.99,"substitution",self.e)
+                  self.w=Candidate(1,None,None,None,.9,"word_retry",self.e)
+                  self.words=["say","three","again"]
+              def run_policy(self,*cs,**kwargs):
+                  return decide(self.words,cs,audio_ok=kwargs.get("audio_ok",True),reference_ok=kwargs.get("reference_ok",True),retry_used=kwargs.get("retry_used",False))
+              def test_specific(self):
+                  self.assertEqual(self.run_policy(self.c)["observed"],"t")
+              def test_reused_data_block(self):
+                  self.assertEqual(self.run_policy(replace(self.c,evidence=replace(self.e,independent_turkish_test=False)))["action"],"abstain")
+              def test_zero_alerts(self):
+                  self.assertFalse(gate(replace(self.e,accepted=0,verified=0,clean_alerts=0),min_precision=.95,min_recall=.50,max_false=.01))
+              def test_not_approved(self):
+                  self.assertEqual(self.run_policy(replace(self.c,evidence=replace(self.e,approved=False)))["action"],"abstain")
+              def test_bad_audio(self):
+                  self.assertEqual(self.run_policy(self.c,audio_ok=False)["action"],"repeat_recording")
+              def test_bad_reference(self):
+                  self.assertEqual(self.run_policy(self.c,reference_ok=False)["action"],"abstain")
+              def test_bad_index(self):
+                  self.assertEqual(self.run_policy(replace(self.c,word_index=9))["action"],"abstain")
+              def test_nan(self):
+                  self.assertEqual(self.run_policy(replace(self.c,confidence=float("nan")))["action"],"abstain")
+              def test_same_sound(self):
+                  self.assertEqual(self.run_policy(replace(self.c,observed="θ"))["action"],"abstain")
+              def test_retry_no_diagnosis(self):
+                  out=self.run_policy(self.w)
+                  self.assertEqual(out["action"],"neutral_word_retry")
+                  self.assertNotIn("observed",out);self.assertEqual(out["penalty"],0)
+              def test_conflict(self):
+                  self.assertEqual(self.run_policy(self.c,replace(self.c,observed="s"))["action"],"abstain")
+              def test_conflict_fallback(self):
+                  self.assertEqual(self.run_policy(self.c,replace(self.c,observed="s"),self.w)["action"],"neutral_word_retry")
+              def test_budget(self):
+                  self.assertEqual(self.run_policy(self.w,retry_used=True)["action"],"abstain")
+              def test_unsupported_edit(self):
+                  self.assertEqual(self.run_policy(replace(self.c,kind="deletion"))["action"],"abstain")
+              def test_impossible_counts(self):
+                  self.assertFalse(gate(replace(self.e,verified=101),min_precision=.95,min_recall=.50,max_false=.01))
+              def test_weak_recall(self):
+                  self.assertFalse(gate(replace(self.e,error_count=1000),min_precision=.95,min_recall=.50,max_false=.01))
+              def test_clean_false_rate(self):
+                  self.assertFalse(gate(replace(self.e,clean_alerts=4),min_precision=.95,min_recall=.50,max_false=.01))
+
+          suite=unittest.defaultTestLoader.loadTestsFromTestCase(ContractTests)
+          result=unittest.TextTestRunner(verbosity=2).run(suite)
+          report=dict(tests=result.testsRun,failures=len(result.failures),errors=len(result.errors),
+                      contract_passed=result.wasSuccessful(),acoustic_accuracy_measured=False,
+                      release_approved=False,thresholds_proposed=True)
+          Path("lena-feedback-contract-report.json").write_text(json.dumps(report,indent=2))
+          print("LENA_CONTRACT",json.dumps(report),flush=True)
+          assert result.wasSuccessful()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lena-feedback-contract-report
+          path: lena-feedback-contract-report.json
+          if-no-files-found: error
