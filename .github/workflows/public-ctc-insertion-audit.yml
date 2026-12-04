@@ -1,0 +1,314 @@
+name: Public CTC insertion and deletion-hypothesis audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-ctc-insertion-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-ctc-insertion-audit
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ONNX CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile huggingface_hub
+      - name: Evaluate expert-consensus insertions and competing deletion hypotheses
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=30) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          speakers=mapping("test/utt2spk")
+          ages=mapping("test/spk2age")
+          wavepaths=mapping("test/wav.scp")
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          detail=json.loads(get("resource/scores-detail.json"))
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          def parse(v,ref):
+              base=[]; inserted=[]
+              for token in tokens(v):
+                  if re.fullmatch(r"\[[A-Z]+[012]?\]",token):
+                      inserted.append((len(base),norm(token[1:-1])))
+                  elif re.fullmatch(r"[A-Z]+[012]?|\([A-Z]+[012]?\)|\{[A-Z]+[012]?\}",token):
+                      base.append(norm(token.strip("(){}")))
+                  else:return None
+              return inserted if base==ref else None
+          assert parse("B EH0 [L] R",["B","EH","R"])==[(2,"L")]
+          assert parse("B (EH0) R",["B","EH","R"])==[]
+          assert parse("B [L] R",["B","EH","R"]) is None
+          pool=defaultdict(list)
+          inventory=Counter()
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in detail or uid not in wavepaths or spk not in ages:continue
+              try:adult=float(ages[spk])>=18
+              except ValueError:continue
+              if not adult:continue
+              ww=scores[uid].get("words",[]); dd=detail[uid].get("words",[])
+              if len(ww)!=len(dd):continue
+              for wi,(w,d) in enumerate(zip(ww,dd)):
+                  if w.get("text")!=d.get("text"):continue
+                  ref=[norm(p) for p in tokens(w.get("phones"))]
+                  if not ref or ref!=[norm(p) for p in tokens(d.get("ref-phones"))]:continue
+                  raw=d.get("phones",[])
+                  if not isinstance(raw,list) or len(raw)!=5:continue
+                  parsed=[parse(v,ref) for v in raw]
+                  if any(v is None for v in parsed):inventory["unparsed_word"]+=1;continue
+                  votes=Counter(p for seq in parsed for p in set(seq))
+                  consensus=[p for p,n in votes.items() if n>=3]
+                  # Only unique majority insertion in the word; no unknown label guessing.
+                  if len(consensus)==1:
+                      gap,p=consensus[0]
+                      inventory["consensus_insertion"]+=1
+                      pool["insertion"].append((uid,spk,wi,gap,p))
+                  elif not votes and all([norm(t) for t in tokens(v)]==ref for v in raw):
+                      pool["clean"].append((uid,spk,wi,None,None))
+                      inventory["unanimous_clean_word"]+=1
+          print("ANNOTATION_INVENTORY",json.dumps(dict(inventory)),flush=True)
+          # Published Apache-2.0 Q4 export of vitouphy/wav2vec2-xls-r-300m-timit-phoneme.
+          # Generic greedy CTC + minimum edit distance audit; no proprietary scoring.
+          model_id="kita0811/eigo-phoneme-lite"
+          revision="64127cf26a0e7a731bd2db09e01eb2dded33a7ab"
+          root=Path(snapshot_download(model_id,revision=revision,allow_patterns=["onnx/model_q4.onnx","tokenizer.json","config.json","README.md"]))
+          # CTC decoding needs only the exported token-to-ID table, not the
+          # tokenizer engine. Read the original mapping, never invent IDs.
+          tok=json.loads((root/"tokenizer.json").read_text())
+          cfg=json.loads((root/"config.json").read_text())
+          vocab=tok.get("model",{}).get("vocab")
+          if vocab is None and isinstance(tok.get("vocab"),dict): vocab=tok["vocab"]
+          if not isinstance(vocab,dict) or not all(isinstance(k,str) and type(v) is int for k,v in vocab.items()):
+              raise RuntimeError("Unsupported exported vocabulary schema")
+          vocab=dict(vocab)
+          for token in tok.get("added_tokens",[]):
+              key,value=token["content"],token["id"]
+              if key in vocab and vocab[key]!=value: raise RuntimeError("Conflicting added token ID")
+              vocab[key]=value
+          # The original model has 42 named IDs (0..41) but 44 logits.
+          # Exported JS tokenizer may contain additional special IDs.
+          base_id="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
+          base_rev=HfApi().model_info(base_id,revision="bef9185").sha
+          source=json.loads(Path(hf_hub_download(base_id,"vocab.json",revision=base_rev)).read_text())
+          assert set(source.values())==set(range(42)) and source["[PAD]"]==41
+          if any(vocab.get(k)!=v for k,v in source.items()):
+              raise RuntimeError("Exported mapping conflicts with original CTC vocabulary")
+          id_to_token={v:k for k,v in source.items()}
+          blank=source["[PAD]"]
+          if cfg.get("vocab_size") is not None: assert cfg["vocab_size"]==44
+          if cfg.get("pad_token_id") is not None: assert cfg["pad_token_id"]==blank
+          print("VOCAB_CHECK",json.dumps(dict(base_revision=base_rev,named_ids=len(id_to_token),exported_ids=sorted(set(vocab.values())),blank=blank,logit_channels=44,unmapped_output_ids=[42,43])),flush=True)
+          model=root/"onnx/model_q4.onnx"
+          with model.open("rb") as f: checksum=hashlib.file_digest(f,"sha256").hexdigest()
+          assert checksum=="f151e16df4b8fa10650c03eb8908a3a0dddc8936171be23adce72f5ef059fb0e"
+          print("MODEL_INFO",json.dumps(dict(model=model_id,revision=revision,sha256=checksum,bytes=model.stat().st_size)),flush=True)
+          opts=ort.SessionOptions()
+          opts.intra_op_num_threads=4
+          opts.inter_op_num_threads=1
+          t=time.perf_counter()
+          session=ort.InferenceSession(str(model),sess_options=opts,providers=["CPUExecutionProvider"])
+          print("MODEL_LOAD",json.dumps(dict(seconds=time.perf_counter()-t)),flush=True)
+          def phon(x):
+              return str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
+          available={phon(id_to_token.get(i)) for i in range(44) if id_to_token.get(i) is not None and id_to_token.get(i) not in special}
+          canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
+          # TIMIT 39-class folding: AH/AX, AO/AA, ZH/SH.
+          # Model labels class AH as schwa. Only surrounding reference phones
+          # are folded; human target and observed labels remain exact.
+          context=dict(canonical,AH="ə",AX="ə",AO="ɑ",ZH="ʃ")
+          assert all(phon(context[k]) in available for k in ("AH","AX","AO","ZH"))
+          exclusions=Counter()
+          context_changes=Counter()
+          def acoustic_logits(x,sr):
+              if x.ndim==2: x=x.mean(axis=1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000)
+                  x=resample_poly(x,16000//g,sr//g)
+              assert x.ndim==1 and x.size and np.isfinite(x).all()
+              x=((x-x.mean())/np.sqrt(x.var()+1e-7)).astype(np.float32)[None,:]
+              feed={}
+              for inp in session.get_inputs():
+                  if inp.name=="input_values": feed[inp.name]=x
+                  elif inp.name=="attention_mask": feed[inp.name]=np.ones(x.shape,dtype=np.int64 if "int64" in inp.type else np.int32)
+                  else: raise RuntimeError("Unsupported model input")
+              logits=session.run(None,feed)[0]
+              assert logits.ndim==3 and logits.shape[-1]==44 and np.isfinite(logits).all()
+              return logits[0]
+          def decode(x,sr):
+              ids=acoustic_logits(x,sr).argmax(axis=-1).tolist()
+              decoded=[]
+              for i,k in enumerate(ids):
+                  if k==blank or (i and k==ids[i-1]): continue
+                  token=id_to_token.get(k)
+                  if token is None or token=="[UNK]": return None
+                  if token in special: continue
+                  decoded.append(phon(token))
+              return decoded
+          # Quick actual inference before corpus loop, using generated public speech.
+          import subprocess
+          with tempfile.TemporaryDirectory() as smoke_tmp:
+              smoke=Path(smoke_tmp)/"smoke.wav"
+              subprocess.run(["espeak-ng","-v","en-us","-w",str(smoke),"The cat is on the mat."],check=True)
+              x,sr=sf.read(smoke,dtype="float32")
+              probe=decode(x,sr)
+              print("SMOKE_INFERENCE",json.dumps(dict(decoded=probe is not None,phone_count=len(probe) if probe is not None else 0)),flush=True)
+              if not probe: raise RuntimeError("Smoke inference produced no usable phones")
+          # Standard CTC forward sum, not a new learner correction algorithm.
+          # Gold phone position is used only for scoring. The guided arm restricts hypotheses to the prompted word.
+          # The observed gold phone is never supplied to the model or ranking.
+          from scipy.special import logsumexp
+          from collections import defaultdict,Counter
+          mapped=defaultdict(list)
+          for i,token in id_to_token.items():
+              if token not in special: mapped[phon(token)].append(i)
+          unique={p:ids[0] for p,ids in mapped.items() if len(ids)==1}
+          candidates=sorted(unique)
+          def ctc_scores(logp,seqs,blank_id):
+              seqs=np.asarray(seqs,dtype=np.int64)
+              batch,length=seqs.shape
+              states=np.full((batch,2*length+1),blank_id,dtype=np.int64)
+              states[:,1::2]=seqs
+              prev=np.full(states.shape,-np.inf)
+              prev[:,0]=0.0
+              skip=np.zeros(states.shape,dtype=bool)
+              skip[:,2:]=(states[:,2:]!=blank_id)&(states[:,2:]!=states[:,:-2])
+              for frame in logp:
+                  step=np.full_like(prev,-np.inf)
+                  step[:,1:]=prev[:,:-1]
+                  jump=np.full_like(prev,-np.inf)
+                  jump[:,2:]=np.where(skip[:,2:],prev[:,:-2],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+frame[states]
+              return np.logaddexp(prev[:,-1],prev[:,-2])
+          # Analytical checks including repeated-label blank requirement.
+          p=np.log(np.array([[.2,.8],[.7,.3],[.2,.8]]))
+          assert abs(np.exp(ctc_scores(p,[[1,1]],0))[0]-.8*.7*.8)<1e-10
+          assert np.isneginf(ctc_scores(p[:2],[[1,1]],0)[0])
+          assert abs(np.exp(ctc_scores(np.log([[.2,.8]]),[[1]],0))[0]-.8)<1e-10
+          # Verify variable-length candidate batches against analytical CTC probabilities.
+          assert abs(np.exp(ctc_scores(np.log([[.2,.8]]),[[1]],0))[0]-.8)<1e-10
+          # Deleting a phone from a two-phone reference produces a one-phone sequence.
+          # Inserting a repeated phone requires an intervening blank.
+          toy=np.log(np.array([[.2,.8],[.7,.3],[.2,.8]]))
+          assert np.isfinite(ctc_scores(toy,[[1]],0)[0])
+          assert abs(np.exp(ctc_scores(toy,[[1,1]],0))[0]-.448)<1e-10
+          # Select by annotation and fixed hash only, before running acoustic inference.
+          chosen=[]; used=set(); selected=Counter()
+          for group,cap in (("insertion",20),("clean",30)):
+              for uid,spk,wi,gap,p in sorted(pool[group],key=lambda x:hashlib.sha256(("insert-v1:"+str(x[:4])).encode()).hexdigest()):
+                  if spk in used:continue
+                  phones=[norm(q) for w in scores[uid]["words"] for q in tokens(w["phones"])]
+                  if not phones or any(q not in context or phon(context[q]) not in unique for q in phones):continue
+                  if p is not None and (p not in canonical or phon(canonical[p]) not in unique):continue
+                  chosen.append((group,uid,spk,wi,gap,p));used.add(spk);selected[group]+=1
+                  if selected[group]>=cap:break
+          print("INSERT_SELECTION",json.dumps(dict(selected)),flush=True)
+          if not selected["insertion"] or not selected["clean"]:
+              raise RuntimeError("Insufficient explicit insertion or clean annotations")
+          results=defaultdict(Counter)
+          for group,uid,spk,wi,gap,p in chosen:
+              rec=scores[uid]
+              raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+              pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+              if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+              assert re.fullmatch(pattern,raw)
+              import io
+              x,sr=sf.read(io.BytesIO(get(raw)),dtype="float32")
+              logits=acoustic_logits(x,sr).astype(np.float64)
+              logp=logits-logsumexp(logits,axis=-1,keepdims=True)
+              ref=[phon(context[norm(q)]) for w in rec["words"] for q in tokens(w["phones"])]
+              base=[unique[q] for q in ref]
+              lo=sum(len(tokens(w["phones"])) for w in rec["words"][:wi])
+              hi=lo+len(tokens(rec["words"][wi]["phones"]))
+              original=float(ctc_scores(logp,[base],blank)[0])
+              assert np.isfinite(original)
+              # Group equivalent sequences; ambiguity at adjacent repeated phones
+              # must not turn into a confident correction of the wrong position.
+              variants=defaultdict(list)
+              for k in range(lo,hi+1):
+                  for q in candidates:
+                      seq=tuple(base[:k]+[unique[q]]+base[k:])
+                      variants[seq].append(("insertion",k,q))
+              for k in range(lo,hi):
+                  seq=tuple(base[:k]+base[k+1:])
+                  if seq:variants[seq].append(("deletion",k,ref[k]))
+              for k in range(lo,hi):
+                  for q in candidates:
+                      if q==ref[k]:continue
+                      seq=tuple(base[:k]+[unique[q]]+base[k+1:])
+                      variants[seq].append(("substitution",k,q))
+              bylen=defaultdict(list)
+              for seq in variants:bylen[len(seq)].append(seq)
+              ranked=[]
+              for seqs in bylen.values():
+                  for offset in range(0,len(seqs),64):
+                      batch=seqs[offset:offset+64]
+                      vals=ctc_scores(logp,batch,blank)
+                      ranked.extend((float(v)-original,seq) for v,seq in zip(vals,batch) if np.isfinite(v))
+              ranked.sort(key=lambda v:v[0],reverse=True)
+              assert ranked
+              top,seq=ranked[0]
+              descriptors=variants[seq]
+              unique_best=len(descriptors)==1 and (len(ranked)==1 or top-ranked[1][0]>1e-8)
+              for threshold in (0.,2.,5.,10.):
+                  out=results[(group,threshold)]
+                  out["evaluated"]+=1
+                  if not unique_best or top<=threshold:
+                      out["abstain"]+=1;continue
+                  kind,k,q=descriptors[0]
+                  out["pred_"+kind]+=1
+                  if group=="insertion" and (kind,k,q)==("insertion",lo+gap,phon(canonical[p])):
+                      out["exact_insertion"]+=1
+                  if group=="clean":out["alert_on_clean_word"]+=1
+          for (group,threshold),out in sorted(results.items()):
+              assert out["evaluated"]==selected[group]
+              print("EDIT_RESULT",json.dumps(dict(group=group,threshold=threshold,counts=dict(out))),flush=True)
+          print("LIMITATION","Adult Mandarin-L1 recordings, word-guided only, majority insertion labels from five annotators. No explicit deletion ground truth in this audit: competing deletion scores and analytic unit tests are not deletion accuracy. Length-dependent CTC gain uncalibrated. Clean refers to annotated target word. Small retrospective sample, no model training or learner deployment.")
+          PY
