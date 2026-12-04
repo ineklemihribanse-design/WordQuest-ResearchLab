@@ -1,0 +1,58 @@
+name: Audit EdAcc verified native-language metadata for independent Turkish evaluation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-edacc-turkish-l1-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-edacc-turkish-l1-audit
+  cancel-in-progress: true
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'huggingface_hub>=0.30,<2' pyarrow requests beautifulsoup4
+      - name: Audit source licenses and speaker-separated metadata
+        run: |
+          python - <<'PY'
+          import json, hashlib, re
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import requests
+          import pyarrow.parquet as pq
+          from bs4 import BeautifulSoup
+          from huggingface_hub import HfApi,HfFileSystem
+          repo="edinburghcstr/edacc"
+          api=HfApi();info=api.dataset_info(repo);revision=info.sha
+          files=[f for f in api.list_repo_files(repo,repo_type="dataset",revision=revision) if f.endswith(".parquet")]
+          assert files
+          fs=HfFileSystem()
+          counts=Counter();speakers=defaultdict(set);all_l1=Counter()
+          for file in files:
+              split="validation" if "validation" in file else "test" if "test" in file else "other"
+              with fs.open("datasets/"+repo+"@"+revision+"/"+file,"rb",block_size=256*1024) as f:
+                  pf=pq.ParquetFile(f)
+                  assert {"speaker","l1","accent","text"}.issubset(pf.schema_arrow.names)
+                  for batch in pf.iter_batches(columns=["speaker","l1","accent"],batch_size=2048):
+                      for row in batch.to_pylist():
+                          l1=str(row.get("l1") or "").strip()
+                          all_l1[l1]+=1
+                          if re.search(r"\bturkish\b",l1,re.I):
+                              spk=str(row.get("speaker") or "").strip()
+                              if spk:counts[split]+=1;speakers[split].add(spk)
+          result=dict(source=repo,revision=revision,rows=dict(counts),speakers={k:len(v) for k,v in speakers.items()},overlap=len(speakers["validation"]&speakers["test"]),total_shards=len(files),audio_ingested=False,expert_phone_labels=False,license_review="Official EdAcc release CC BY-SA; do not train weights until terms confirmed")
+          print("EDACC_TURKISH",json.dumps(result),flush=True)
+          Path("edacc-turkish-audit.json").write_text(json.dumps(result,indent=2))
+          print("LIMITATION","L1 metadata is not phone-error annotation; even if Turkish speakers exist, use only for independent word recognition after checking current license. No recordings or speaker IDs exported.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edacc-turkish-audit
+          path: edacc-turkish-audit.json
+          if-no-files-found: error
