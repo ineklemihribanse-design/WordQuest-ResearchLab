@@ -114,10 +114,12 @@ jobs:
           from safetensors.torch import save_file
           torch.manual_seed(762);torch.set_num_threads(4)
           source="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
-          revision="bdeb44780be4a327174dfe4f5aa4d7a18c970a64"
+          revision="bef918530717a49a4c5cf20bc4e364e885cb6a5b"
           vocab=json.loads(Path(hf_hub_download(source,"vocab.json",revision=revision)).read_text())
           assert vocab["[PAD]"]==41
           assert set(vocab.values())==set(range(42))
+          # Match the same verified vocabulary revision as the ONNX experiments.
+          print("ENCODER_VOCAB",json.dumps(dict(revision=revision,vocab=vocab),ensure_ascii=False),flush=True)
           model=Wav2Vec2ForCTC.from_pretrained(source,revision=revision,use_safetensors=False)
           extractor=Wav2Vec2FeatureExtractor.from_pretrained(source,revision=revision)
           assert model.config.vocab_size==44 and model.config.pad_token_id==41
@@ -131,7 +133,8 @@ jobs:
           unique={p:ks[0] for p,ks in mapping_ids.items() if len(ks)==1}
           canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
           context=dict(canonical,AH="ə",AX="ə",AO="ɑ",ZH="ʃ")
-          assert all(phone(context[k]) in unique for k in ("AH","AX","AO","ZH"))
+          missing={k:phone(context[k]) for k in ("AH","AX","AO","ZH") if phone(context[k]) not in unique}
+          assert not missing, f"Unsupported required mappings: {missing}"
           def choose(rows,cap):
               result=[];used=set()
               for uid,spk,ref,*rest in sorted(rows,key=lambda r:hashlib.sha256(("encoder-v1:"+r[0]).encode()).hexdigest()):
@@ -139,7 +142,13 @@ jobs:
                   result.append((uid,spk,ref,*rest));used.add(spk)
                   if len(result)>=cap:break
               return result
-          selected={"train":choose(clean_pool["train"],36),"test":choose(clean_pool["test"],24),"error":choose(error_pool["test"],20)}
+          # Reserve validation speakers from the official training split.
+          # Select checkpoint without consulting the official test.
+          initial=choose(clean_pool["train"],60)
+          validation=initial[:max(6,len(initial)//5)]
+          val_speakers={r[1] for r in validation}
+          selected={"train":[r for r in initial if r[1] not in val_speakers],"validation":validation,"test":choose(clean_pool["test"],30),"error":choose(error_pool["test"],25)}
+          assert not ({r[1] for r in selected["train"]}&val_speakers)
           print("ENCODER_SELECTION",json.dumps({k:len(v) for k,v in selected.items()}),flush=True)
           assert len(selected["train"])>=20 and len(selected["test"])>=10 and len(selected["error"])>=10
           assert not ({r[1] for r in selected["train"]}&{r[1] for k in ("test","error") for r in selected[k]})
@@ -205,10 +214,16 @@ jobs:
                       counts["actual_preferred_margin5"]+=int(margin>5)
               assert counts["evaluated"]>=10
               print("ENCODER_ERROR_TEST",json.dumps(dict(stage=stage,counts=dict(counts))),flush=True)
+          @torch.no_grad()
+          def validation_loss():
+              return float(np.mean([float(ctc(model(x).logits,ids))/len(ids) for x,ids,_ in examples["validation"]]))
           evaluate("before")
+          initial_val=validation_loss()
+          best_val=initial_val;best_epoch=0;best={n:p.detach().clone() for n,p in trainable.items()}
+          print("ENCODER_VALIDATION",json.dumps(dict(epoch=0,loss=initial_val)),flush=True)
           opt=torch.optim.AdamW(trainable.values(),lr=1e-5,weight_decay=.01)
           rng=np.random.default_rng(762)
-          for epoch in range(2):
+          for epoch in range(4):
               losses=[]
               for i in rng.permutation(len(examples["train"])):
                   x,ids,_=examples["train"][i]
@@ -219,14 +234,20 @@ jobs:
                   torch.nn.utils.clip_grad_norm_(trainable.values(),1.)
                   opt.step()
                   losses.append(float(loss.detach()))
-              print("ENCODER_EPOCH",json.dumps(dict(epoch=epoch+1,mean_loss=float(np.mean(losses)))),flush=True)
+              val=validation_loss()
+              print("ENCODER_EPOCH",json.dumps(dict(epoch=epoch+1,mean_loss=float(np.mean(losses)),validation_loss=val)),flush=True)
+              if val<best_val:
+                  best_val=val;best_epoch=epoch+1;best={n:p.detach().clone() for n,p in trainable.items()}
           changed={n:float((p.detach()-before[n]).abs().max()) for n,p in trainable.items()}
           assert any(v>0 for n,v in changed.items() if "encoder.layers" in n)
           assert any(v>0 for n,v in changed.items() if "lm_head" in n)
           print("ENCODER_CHANGED",json.dumps(dict(tensors=sum(v>0 for v in changed.values()),max_delta=max(changed.values()))),flush=True)
+          with torch.no_grad():
+              for n,p in trainable.items():p.copy_(best[n])
+          print("ENCODER_SELECTED",json.dumps(dict(epoch=best_epoch,initial_validation_loss=initial_val,best_validation_loss=best_val)),flush=True)
           evaluate("after")
           save_file({n:p.detach().cpu().contiguous() for n,p in trainable.items()},"encoder-pilot.safetensors",metadata={"base":source,"revision":revision,"experimental":"true"})
-          print("LIMITATION","Two-epoch CPU pilot, last pretrained encoder block and CTC head only. Clean supervision, folded inventory, reused Mandarin-L1 corpus test split and oracle-position error comparison. No Turkish validation, ONNX export, or Android release.")
+          print("LIMITATION","Four-epoch CPU pilot, last pretrained encoder block and CTC head only, checkpoint selected using separate training-validation speakers. If epoch zero selected, no learned checkpoint is accepted. Clean supervision, folded inventory, reused Mandarin-L1 corpus test split and oracle-position error comparison. No Turkish validation, ONNX export, or Android release.")
           PY
       - uses: actions/upload-artifact@v4
         with:
