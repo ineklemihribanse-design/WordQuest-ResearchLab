@@ -1,0 +1,117 @@
+name: Export full-size SpeechLab research model for offline Android test
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-speechlab-fp32-model-export.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'transformers>=4.48,<5' safetensors onnx 'onnxruntime>=1.20,<2' soundfile scipy huggingface_hub numpy
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-encoder-phone-balanced
+          run-id: 47407499651
+          github-token: ${{ github.token }}
+          path: checkpoint
+      - name: Verify checkpoint and export uncompressed FP32 model
+        run: |
+          python - <<'PY'
+          import json,hashlib,io,math,urllib.request
+          from pathlib import Path
+          import numpy as np, torch, onnx, onnxruntime as ort, soundfile as sf
+          from scipy.signal import resample_poly
+          from transformers import Wav2Vec2ForCTC,Wav2Vec2FeatureExtractor
+          from safetensors.torch import load_file
+          from huggingface_hub import hf_hub_download
+          torch.set_num_threads(4)
+          source="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
+          rev="bef918530717a49a4c5cf20bc4e364e885cb6a5b"
+          report=json.loads(Path("checkpoint/phone-balanced-report.json").read_text())
+          assert report["selected_epoch"]==2 and report["release_approved"] is False
+          model=Wav2Vec2ForCTC.from_pretrained(source,revision=rev,use_safetensors=False).eval()
+          ext=Wav2Vec2FeatureExtractor.from_pretrained(source,revision=rev)
+          vocab=json.loads(Path(hf_hub_download(source,"vocab.json",revision=rev)).read_text())
+          assert ext.sampling_rate==16000 and ext.do_normalize and model.config.vocab_size==44 and vocab["[PAD]"]==41
+          weights=load_file("checkpoint/encoder-phone-balanced.safetensors")
+          expected={n for n,_ in model.named_parameters() if n.startswith("lm_head.") or any(n.startswith("wav2vec2.encoder.layers."+str(i)+".") for i in range(len(model.wav2vec2.encoder.layers)-4,len(model.wav2vec2.encoder.layers)))}
+          assert set(weights)==expected
+          status=model.load_state_dict(weights,strict=False)
+          assert not status.unexpected_keys and not(set(status.missing_keys)&expected)
+          del weights
+          model.eval()
+          for p in model.parameters():p.requires_grad=False
+          class Wrapper(torch.nn.Module):
+              def __init__(self,m):
+                  super().__init__();self.m=m
+              def forward(self,input_values):return self.m(input_values).logits
+          wrapper=Wrapper(model).eval()
+          corpus="https://raw.githubusercontent.com/jimbozhang/speechocean762/613968e3b0b789fc33936fb5eba1973176ba7d11/"
+          def get(path):
+              with urllib.request.urlopen(corpus+path,timeout=60) as r:return r.read()
+          wavs=dict(l.split(maxsplit=1) for l in get("test/wav.scp").decode().splitlines() if l.strip())
+          speakers=dict(l.split(maxsplit=1) for l in get("test/utt2spk").decode().splitlines() if l.strip())
+          ages=dict(l.split(maxsplit=1) for l in get("test/spk2age").decode().splitlines() if l.strip())
+          samples=[];used=set()
+          import re
+          for uid in sorted(wavs):
+              sp=speakers.get(uid)
+              if not sp or sp in used or float(ages.get(sp,0))<18:continue
+              path=wavs[uid].strip().removeprefix("../").removeprefix("./")
+              if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]",path):continue
+              x,sr=sf.read(io.BytesIO(get(path)),dtype="float32")
+              if x.ndim==2:x=x.mean(axis=1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype(np.float32)
+              if not 8000<=len(x)<=160000:continue
+              samples.append(ext(x,sampling_rate=16000,return_tensors="pt").input_values);used.add(sp)
+              if len(samples)==3:break
+          assert len(samples)==3 and len({x.shape[-1] for x in samples})>=2
+          out=Path("model-pack");out.mkdir()
+          p=out/"speechlab-fp32.onnx"
+          torch.onnx.export(wrapper,(samples[0],),str(p),input_names=["input_values"],output_names=["logits"],dynamic_axes={"input_values":{1:"samples"},"logits":{1:"frames"}},opset_version=17,dynamo=False,do_constant_folding=True)
+          onnx.checker.check_model(str(p))
+          assert p.stat().st_size>1_000_000_000, "expected full-size self-contained FP32 weights"
+          assert not any(f.is_file() and f!=p for f in out.iterdir()), "external tensor data not supported by this import contract"
+          refs=[]
+          with torch.no_grad():
+              for x in samples:refs.append(wrapper(x).numpy())
+          del model,wrapper
+          import gc
+          gc.collect()
+          opts=ort.SessionOptions();opts.intra_op_num_threads=2;opts.inter_op_num_threads=1
+          sess=ort.InferenceSession(str(p),sess_options=opts,providers=["CPUExecutionProvider"])
+          mx=0.;mismatch=frames=0
+          for x,ref in zip(samples,refs):
+              z=sess.run(["logits"],{"input_values":x.numpy()})[0]
+              assert z.shape==ref.shape and z.shape[-1]==44 and np.isfinite(z).all()
+              mx=max(mx,float(np.abs(z-ref).max()));mismatch+=int(np.sum(z.argmax(-1)!=ref.argmax(-1)));frames+=z.shape[1]
+          assert mx<.05 and mismatch/max(1,frames)<.01
+          with p.open("rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
+          manifest=dict(experimental=True,release_approved=False,checkpoint_run=47407499651,
+             selected_epoch=2,model_file=p.name,sha256=sha,bytes=p.stat().st_size,
+             channels=44,blank=41,sample_rate=16000,normalize=True,input="input_values",output="logits",
+             vocab=vocab,precision="FP32",parity=dict(max_abs=mx,frame_disagreement=mismatch/frames,recordings=3),
+             source=source,revision=rev)
+          (out/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2))
+          (out/"NOTICE.txt").write_text("Experimental derivative of "+source+" (Apache-2.0), revision "+rev+". Four acoustic blocks and head fine-tuned using SpeechOcean762 (Zhang et al., Interspeech 2021, CC BY 4.0). No raw recordings included. Research only, not approved for diagnosis. See https://www.apache.org/licenses/LICENSE-2.0 and https://github.com/jimbozhang/speechocean762.\n")
+          with urllib.request.urlopen("https://www.apache.org/licenses/LICENSE-2.0.txt",timeout=30) as r:(out/"LICENSE-Apache-2.0.txt").write_bytes(r.read())
+          print("SPEECHLAB_FP32_EXPORT",json.dumps(manifest),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpeechLab-research-FP32-model-pack
+          path: model-pack/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
