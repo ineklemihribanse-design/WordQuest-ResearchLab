@@ -42,13 +42,13 @@ jobs:
           def get(path):
               # Exact same pinned public Git revision through alternate mirrors.
               # Fail closed on invalid audio, never change corpus selection.
-              sources=[("raw",base),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/")]
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
               last="unknown"
               for attempt in range(3):
                   for name,prefix in sources:
                       try:
                           req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
-                          with urllib.request.urlopen(req,timeout=30) as response:
+                          with urllib.request.urlopen(req,timeout=20) as response:
                               data=response.read()
                           if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
                               last="invalid_wav"
@@ -62,6 +62,7 @@ jobs:
                           last=type(exc).__name__
                       fetch_stats[name+":"+last]+=1
                   if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
               raise CorpusFetchError(last)
           def mapping(path):
               return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
@@ -252,6 +253,22 @@ jobs:
           print("INSERT_SELECTION",json.dumps(dict(selected)),flush=True)
           if not selected["insertion"] or not selected["clean"]:
               raise RuntimeError("Insufficient explicit insertion or clean annotations")
+          # Download the entire fixed cohort before scoring. Preserve the exact
+          # selected speakers; failed downloads must not silently change metrics.
+          import io
+          audio_cache={}
+          unavailable=Counter()
+          for group,uid,spk,wi,gap,p in chosen:
+              raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+              pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+              if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+              assert re.fullmatch(pattern,raw)
+              try:
+                  audio_cache[uid]=get(raw)
+              except CorpusFetchError as exc:
+                  unavailable[group+":"+str(exc)]+=1
+          print("COHORT_FETCH",json.dumps(dict(selected=dict(selected),available=len(audio_cache),unavailable=dict(unavailable),fetch_stats=dict(fetch_stats))),flush=True)
+          assert len(audio_cache)==len(chosen),"Incomplete fixed cohort; no accuracy estimate"
           results=defaultdict(Counter)
           for group,uid,spk,wi,gap,p in chosen:
               rec=scores[uid]
@@ -260,7 +277,7 @@ jobs:
               if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
               assert re.fullmatch(pattern,raw)
               import io
-              x,sr=sf.read(io.BytesIO(get(raw)),dtype="float32")
+              x,sr=sf.read(io.BytesIO(audio_cache[uid]),dtype="float32")
               logits=acoustic_logits(x,sr).astype(np.float64)
               logp=logits-logsumexp(logits,axis=-1,keepdims=True)
               ref=[phon(context[norm(q)]) for w in rec["words"] for q in tokens(w["phones"])]
