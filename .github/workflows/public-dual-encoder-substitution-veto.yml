@@ -164,23 +164,42 @@ jobs:
               return result
           # Reserve validation speakers from the official training split.
           # Select checkpoint without consulting the official test.
-          validation=choose(clean_pool["train"],15)
-          validation_error=choose(error_pool["train"],25)
-          val_speakers={r[1] for r in validation+validation_error}
-          selected={"train":choose([r for r in clean_pool["train"] if r[1] not in val_speakers],90,3),"validation":validation,"validation_error":validation_error,"test":choose(clean_pool["test"],60,2),"error":choose(error_pool["test"],60,2)}
-          selected["train_error"]=choose([r for r in error_pool["train"] if r[1] not in val_speakers],150,6)
-          selected["train_consensus"]=choose([r for r in consensus_pool if r[1] not in val_speakers],180,6)
-          assert len(selected["train_consensus"])>=20,"Insufficient consensus data; do not claim expanded training"
-          assert not ({r[1] for r in selected["train_consensus"]}&val_speakers)
-          assert not ({r[1] for r in selected["train_consensus"]}&{r[1] for k in ("test","error") for r in selected[k]})
-          print("CONSENSUS_EXPANSION",json.dumps(dict(new_utterances=len(selected["train_consensus"]),new_speakers=len({r[1] for r in selected["train_consensus"]}))),flush=True)
-          assert len(validation)>=6 and len(validation_error)>=6 and len(selected["train_error"])>=10
-          assert not ({r[1] for k in ("train","train_error") for r in selected[k]}&val_speakers)
-          assert not ({r[1] for k in ("train","train_error","validation","validation_error") for r in selected[k]}&{r[1] for k in ("test","error") for r in selected[k]})
+          # Compute validation allocation from eligible audio references, not raw metadata.
+          eligible_clean=choose(clean_pool["train"],10000,10000)
+          eligible_error=choose(error_pool["train"],10000,10000)
+          clean_speakers={r[1] for r in eligible_clean}
+          error_speakers={r[1] for r in eligible_error}
+          order=lambda sp:hashlib.sha256(("hierarchical-val-v2:"+sp).encode()).hexdigest()
+          # Select a deterministic feasible split using metadata alone; no model scores.
+          # Preserve disjoint speakers and minimum training/validation evidence.
+          allocation=None
+          for seed in range(64):
+              key=lambda sp:hashlib.sha256(("hierarchical-val-v2:"+str(seed)+":"+sp).encode()).hexdigest()
+              cs=sorted(clean_speakers,key=key)
+              es=sorted(error_speakers,key=key)
+              for nc,ne in ((10,10),(12,12),(15,15),(20,20),(8,15),(15,8)):
+                  vs=set(cs[:nc])|set(es[:ne])
+                  vc=choose([r for r in eligible_clean if r[1] in vs],40,4)
+                  ve=choose([r for r in eligible_error if r[1] in vs],60,5)
+                  tc=choose([r for r in eligible_clean if r[1] not in vs],180,4)
+                  te=choose([r for r in eligible_error if r[1] not in vs],200,5)
+                  if min(len(vc),len(ve))<8 or min(len(tc),len(te))<20:continue
+                  quality=(min(len(vc),len(ve),20),min(len(tc),len(te)),len(tc)+len(te))
+                  if allocation is None or quality>allocation[0]:allocation=(quality,vs,vc,ve,tc,te)
+          print("DUAL_PREFLIGHT",json.dumps(dict(eligible_clean=len(eligible_clean),eligible_error=len(eligible_error),
+              clean_speakers=len(clean_speakers),error_speakers=len(error_speakers),feasible=allocation is not None)),flush=True)
+          if allocation is None:
+              Path("dual-encoder-report.json").write_text(json.dumps(dict(experimental=True,release_approved=False,status="insufficient_eligible_speaker_split"),indent=2))
+              raise SystemExit(0)
+          _,val_speakers,validation,validation_error,train_clean,train_error=allocation
+          selected={"train":train_clean,"train_error":train_error,"validation":validation,
+                    "validation_error":validation_error,"test":choose(clean_pool["test"],100,3),
+                    "error":choose(error_pool["test"],100,3)}
+          speaker_sets=[{r[1] for k in keys for r in selected[k]} for keys in
+                        (("train","train_error"),("validation","validation_error"),("test","error"))]
+          assert not any(speaker_sets[i]&speaker_sets[j] for i in range(3) for j in range(i))
           print("ENCODER_SELECTION",json.dumps({k:len(v) for k,v in selected.items()}),flush=True)
-          assert len(selected["train"])>=20 and len(selected["test"])>=10 and len(selected["error"])>=10
-          assert not ({r[1] for r in selected["train"]}&{r[1] for k in ("test","error") for r in selected[k]})
-          selected={k:v for k,v in selected.items() if k in ("train","train_error","validation","validation_error","test","error")}
+          assert len(selected["test"])>=10 and len(selected["error"])>=10
           examples=defaultdict(list)
           for split,rows in selected.items():
               for uid,spk,ref,*rest in rows:
