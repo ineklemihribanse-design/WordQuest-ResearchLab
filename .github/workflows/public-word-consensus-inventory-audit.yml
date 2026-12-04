@@ -18,19 +18,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install metadata dependencies
-        run: python -m pip install numpy scipy soundfile huggingface_hub
       - name: Count speaker-diverse rare phone word labels
         run: |
           python - <<'PY'
           import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
           from collections import Counter,defaultdict
           from pathlib import Path
-          import numpy as np
-          import onnxruntime as ort
-          import soundfile as sf
-          from scipy.signal import resample_poly
-          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
           # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
           # Public upstream methods only. No private code, recordings, or per-person output.
           rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
