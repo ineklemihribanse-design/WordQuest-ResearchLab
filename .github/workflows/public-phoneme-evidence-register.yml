@@ -1,0 +1,107 @@
+name: Consolidate pinned phoneme evidence without promoting experimental models
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-phoneme-evidence-register.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-word-ao-aa
+          run-id: 47414185593
+          github-token: ${{ github.token }}
+          path: evidence/vowel
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-tiered-feedback-report
+          run-id: 47414974954
+          github-token: ${{ github.token }}
+          path: evidence/quality
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-consistent-hierarchy
+          run-id: 47418765305
+          github-token: ${{ github.token }}
+          path: evidence/hierarchy
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-deletion-competition
+          run-id: 47417228325
+          github-token: ${{ github.token }}
+          path: evidence/deletion
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-insertion-competition
+          run-id: 47418006262
+          github-token: ${{ github.token }}
+          path: evidence/insertion
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-local-contrast
+          run-id: 47419175466
+          github-token: ${{ github.token }}
+          path: evidence/local
+      - uses: actions/download-artifact@v4
+        with:
+          name: lena-feedback-contract-report
+          run-id: 47420605747
+          github-token: ${{ github.token }}
+          path: evidence/contract
+      - name: Separate acoustic diagnosis from software tests and category recognition
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          specs=[["vowel",47414185593,"experimental-word-ao-aa","word-ao-aa-report.json"],["quality",47414974954,"experimental-tiered-feedback-report","tiered-feedback-report.json"],["hierarchy",47418765305,"experimental-consistent-hierarchy","consistent-hierarchy-report.json"],["deletion",47417228325,"experimental-deletion-competition","deletion-competition.json"],["insertion",47418006262,"experimental-insertion-competition","insertion-competition.json"],["local",47419175466,"experimental-local-contrast","local-contrast-report.json"],["contract",47420605747,"lena-feedback-contract-report","lena-feedback-contract-report.json"]]
+          data={}
+          for key,run,artifact,file in specs:
+              d=json.loads((Path("evidence")/key/file).read_text())
+              assert d.get("release_approved") is False, "unexpected release status"
+              data[key]=d
+          def ratio(k,n):
+              return k/n if n else None
+          v=data["vowel"]["results"]["AO_AA"]["test"]
+          q=data["quality"]["test"]["combined"]
+          h=data["hierarchy"]["test"]
+          de=data["deletion"]["results"][data["deletion"]["selected"]]["test"]
+          ins=data["insertion"]["results"][data["insertion"]["mode"]]["exact_concern"]["test"]
+          lo=data["local"]["results"][data["local"]["selected"]]["test"]
+          c=data["contract"]
+          rows=[
+            dict(task="AO-AA category recognition",scope="binary known-position category",accepted=v["accepted"],verified=v["correct"],precision=ratio(v["correct"],v["accepted"]),coverage=v["coverage"],blocker="not blind error diagnosis"),
+            dict(task="Phone quality neutral retry",scope="phone grade consensus",accepted=q["alerts"],verified=q["confirmed"],precision=q["precision"],recall=q["severe_recall"],blocker="neutral retry only"),
+            dict(task="Word replay",scope="blind word localization",**h["word_retry"]["test"],blocker="no independent Turkish validation"),
+            dict(task="Phone position replay",scope="blind phone localization",**h["position_retry"]["test"],blocker="precision insufficient"),
+            dict(task="Exact substitution",scope="blind identity and position",**h["exact_concern"]["test"],blocker="no validated alert"),
+            dict(task="Local acoustic exact substitution",scope="blind identity and position",**lo,blocker="no validated alert"),
+            dict(task="Deletion",scope="synthetic waveform cuts only",**de,blocker="no natural omission validation"),
+            dict(task="Insertion",scope="word-level consensus",**ins,blocker="insufficient exact labels and no validated alert"),
+            dict(task="Lena contract",scope="software unit tests only",tests=c["tests"],failures=c["failures"],errors=c["errors"],blocker="not acoustic performance")]
+          report=dict(release_approved=False,experimental=True,independent_turkish_test=False,
+              comparison_warning="Different scopes and cohorts; never pool as overall accuracy. Reused exploratory tests are not a new independent benchmark. Zero alerts is not perfect precision.",
+              sources=[dict(key=k,run_id=r,artifact=a) for k,r,a,_ in specs],rows=rows)
+          Path("phoneme-evidence-register.json").write_text(json.dumps(report,indent=2))
+          lines=["# SpeechLab evidence register","","No release approved. Different tasks and cohorts: no combined accuracy.","","| Task | Evidence scope | Blocking condition |","|---|---|---|"]
+          for row in rows:
+              lines.append("| "+row["task"]+" | "+row["scope"]+" | "+row["blocker"]+" |")
+          lines.extend(["","## Pinned sources"]+[f"- {k}: run {r}" for k,r,_,_ in specs])
+          Path("phoneme-evidence-register.md").write_text("\n".join(lines)+"\n")
+          print("EVIDENCE_REGISTER",json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phoneme-evidence-register
+          path: |
+            phoneme-evidence-register.json
+            phoneme-evidence-register.md
+          if-no-files-found: error
