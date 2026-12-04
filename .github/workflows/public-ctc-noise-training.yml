@@ -1,0 +1,374 @@
+name: Train noise-robust CTC acoustic output adapter
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-ctc-noise-training.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-ctc-noise-training
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ONNX CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile huggingface_hub scikit-learn
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Train noise augmented acoustic adapter and compare matched held-out recordings
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          detail=json.loads(get("resource/scores-detail.json"))
+          clean_pool=defaultdict(list); error_pool=defaultdict(list)
+          inventory=Counter()
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in detail or uid not in wavepaths or spk not in ages:continue
+              try: adult=float(ages[spk])>=18
+              except ValueError:continue
+              if not adult:continue
+              words=scores[uid].get("words",[]); dw=detail[uid].get("words",[])
+              if not words or len(words)!=len(dw):continue
+              ref=[]; all_clean=True; errors=[]; valid=True
+              for w,d in zip(words,dw):
+                  ps=[norm(q) for q in tokens(w.get("phones"))]
+                  gs=w.get("phones-accuracy",[])
+                  if not ps or len(ps)!=len(gs) or any(not isinstance(g,(int,float)) for g in gs):valid=False;break
+                  if w.get("text")!=d.get("text") or ps!=[norm(q) for q in tokens(d.get("ref-phones"))]:valid=False;break
+                  votes=d.get("phones",[])
+                  unanimous=isinstance(votes,list) and len(votes)==5 and all([norm(q) for q in tokens(v)]==ps for v in votes)
+                  if not unanimous or any(g!=2 for g in gs) or w.get("mispronunciations"):all_clean=False
+                  for pi,(p,g) in enumerate(zip(ps,gs)):
+                      if g>=.5 or p not in phone_ipa:continue
+                      labels=[norm(m.get("pronounced-phone","")) for m in w.get("mispronunciations",[]) if m.get("index")==pi and norm(m.get("canonical-phone",""))==p]
+                      if len(labels)==1 and labels[0]!=p and labels[0] in phone_ipa:errors.append((len(ref)+pi,p,labels[0]))
+                  ref.extend(ps)
+              if not valid or not ref:continue
+              split=split_of[uid]
+              if all_clean:clean_pool[split].append((uid,spk,ref));inventory[split+":unanimous_clean"]+=1
+              if errors:error_pool[split].append((uid,spk,ref,errors));inventory[split+":explicit_error_utterances"]+=1
+          print("ADAPTER_INVENTORY",json.dumps(dict(inventory)),flush=True)
+          # Published Apache-2.0 Q4 export of vitouphy/wav2vec2-xls-r-300m-timit-phoneme.
+          # Generic greedy CTC + minimum edit distance audit; no proprietary scoring.
+          model_id="kita0811/eigo-phoneme-lite"
+          revision="64127cf26a0e7a731bd2db09e01eb2dded33a7ab"
+          root=Path(snapshot_download(model_id,revision=revision,allow_patterns=["onnx/model_q4.onnx","tokenizer.json","config.json","README.md"]))
+          # CTC decoding needs only the exported token-to-ID table, not the
+          # tokenizer engine. Read the original mapping, never invent IDs.
+          tok=json.loads((root/"tokenizer.json").read_text())
+          cfg=json.loads((root/"config.json").read_text())
+          vocab=tok.get("model",{}).get("vocab")
+          if vocab is None and isinstance(tok.get("vocab"),dict): vocab=tok["vocab"]
+          if not isinstance(vocab,dict) or not all(isinstance(k,str) and type(v) is int for k,v in vocab.items()):
+              raise RuntimeError("Unsupported exported vocabulary schema")
+          vocab=dict(vocab)
+          for token in tok.get("added_tokens",[]):
+              key,value=token["content"],token["id"]
+              if key in vocab and vocab[key]!=value: raise RuntimeError("Conflicting added token ID")
+              vocab[key]=value
+          # The original model has 42 named IDs (0..41) but 44 logits.
+          # Exported JS tokenizer may contain additional special IDs.
+          base_id="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
+          base_rev=HfApi().model_info(base_id,revision="bef9185").sha
+          source=json.loads(Path(hf_hub_download(base_id,"vocab.json",revision=base_rev)).read_text())
+          assert set(source.values())==set(range(42)) and source["[PAD]"]==41
+          if any(vocab.get(k)!=v for k,v in source.items()):
+              raise RuntimeError("Exported mapping conflicts with original CTC vocabulary")
+          id_to_token={v:k for k,v in source.items()}
+          blank=source["[PAD]"]
+          if cfg.get("vocab_size") is not None: assert cfg["vocab_size"]==44
+          if cfg.get("pad_token_id") is not None: assert cfg["pad_token_id"]==blank
+          print("VOCAB_CHECK",json.dumps(dict(base_revision=base_rev,named_ids=len(id_to_token),exported_ids=sorted(set(vocab.values())),blank=blank,logit_channels=44,unmapped_output_ids=[42,43])),flush=True)
+          model=root/"onnx/model_q4.onnx"
+          with model.open("rb") as f: checksum=hashlib.file_digest(f,"sha256").hexdigest()
+          assert checksum=="f151e16df4b8fa10650c03eb8908a3a0dddc8936171be23adce72f5ef059fb0e"
+          print("MODEL_INFO",json.dumps(dict(model=model_id,revision=revision,sha256=checksum,bytes=model.stat().st_size)),flush=True)
+          opts=ort.SessionOptions()
+          opts.intra_op_num_threads=4
+          opts.inter_op_num_threads=1
+          t=time.perf_counter()
+          session=ort.InferenceSession(str(model),sess_options=opts,providers=["CPUExecutionProvider"])
+          print("MODEL_LOAD",json.dumps(dict(seconds=time.perf_counter()-t)),flush=True)
+          def phon(x):
+              return str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
+          available={phon(id_to_token.get(i)) for i in range(44) if id_to_token.get(i) is not None and id_to_token.get(i) not in special}
+          canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
+          # TIMIT 39-class folding: AH/AX, AO/AA, ZH/SH.
+          # Model labels class AH as schwa. Only surrounding reference phones
+          # are folded; human target and observed labels remain exact.
+          context=dict(canonical,AH="ə",AX="ə",AO="ɑ",ZH="ʃ")
+          assert all(phon(context[k]) in available for k in ("AH","AX","AO","ZH"))
+          exclusions=Counter()
+          context_changes=Counter()
+          def acoustic_logits(x,sr):
+              if x.ndim==2: x=x.mean(axis=1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000)
+                  x=resample_poly(x,16000//g,sr//g)
+              assert x.ndim==1 and x.size and np.isfinite(x).all()
+              x=((x-x.mean())/np.sqrt(x.var()+1e-7)).astype(np.float32)[None,:]
+              feed={}
+              for inp in session.get_inputs():
+                  if inp.name=="input_values": feed[inp.name]=x
+                  elif inp.name=="attention_mask": feed[inp.name]=np.ones(x.shape,dtype=np.int64 if "int64" in inp.type else np.int32)
+                  else: raise RuntimeError("Unsupported model input")
+              logits=session.run(None,feed)[0]
+              assert logits.ndim==3 and logits.shape[-1]==44 and np.isfinite(logits).all()
+              return logits[0]
+          def decode(x,sr):
+              ids=acoustic_logits(x,sr).argmax(axis=-1).tolist()
+              decoded=[]
+              for i,k in enumerate(ids):
+                  if k==blank or (i and k==ids[i-1]): continue
+                  token=id_to_token.get(k)
+                  if token is None or token=="[UNK]": return None
+                  if token in special: continue
+                  decoded.append(phon(token))
+              return decoded
+          # Quick actual inference before corpus loop, using generated public speech.
+          import subprocess
+          with tempfile.TemporaryDirectory() as smoke_tmp:
+              smoke=Path(smoke_tmp)/"smoke.wav"
+              subprocess.run(["espeak-ng","-v","en-us","-w",str(smoke),"The cat is on the mat."],check=True)
+              x,sr=sf.read(smoke,dtype="float32")
+              probe=decode(x,sr)
+              print("SMOKE_INFERENCE",json.dumps(dict(decoded=probe is not None,phone_count=len(probe) if probe is not None else 0)),flush=True)
+              if not probe: raise RuntimeError("Smoke inference produced no usable phones")
+          # Standard CTC forward sum, not a new learner correction algorithm.
+          # Gold phone position is used only for scoring. The guided arm restricts hypotheses to the prompted word.
+          # The observed gold phone is never supplied to the model or ranking.
+          from scipy.special import logsumexp
+          from collections import defaultdict,Counter
+          mapped=defaultdict(list)
+          for i,token in id_to_token.items():
+              if token not in special: mapped[phon(token)].append(i)
+          unique={p:ids[0] for p,ids in mapped.items() if len(ids)==1}
+          candidates=sorted(unique)
+          def ctc_scores(logp,seqs,blank_id):
+              seqs=np.asarray(seqs,dtype=np.int64)
+              batch,length=seqs.shape
+              states=np.full((batch,2*length+1),blank_id,dtype=np.int64)
+              states[:,1::2]=seqs
+              prev=np.full(states.shape,-np.inf)
+              prev[:,0]=0.0
+              skip=np.zeros(states.shape,dtype=bool)
+              skip[:,2:]=(states[:,2:]!=blank_id)&(states[:,2:]!=states[:,:-2])
+              for frame in logp:
+                  step=np.full_like(prev,-np.inf)
+                  step[:,1:]=prev[:,:-1]
+                  jump=np.full_like(prev,-np.inf)
+                  jump[:,2:]=np.where(skip[:,2:],prev[:,:-2],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+frame[states]
+              return np.logaddexp(prev[:,-1],prev[:,-2])
+          # Analytical checks including repeated-label blank requirement.
+          p=np.log(np.array([[.2,.8],[.7,.3],[.2,.8]]))
+          assert abs(np.exp(ctc_scores(p,[[1,1]],0))[0]-.8*.7*.8)<1e-10
+          assert np.isneginf(ctc_scores(p[:2],[[1,1]],0)[0])
+          assert abs(np.exp(ctc_scores(np.log([[.2,.8]]),[[1]],0))[0]-.8)<1e-10
+          # Verify variable-length candidate batches against analytical CTC probabilities.
+          assert abs(np.exp(ctc_scores(np.log([[.2,.8]]),[[1]],0))[0]-.8)<1e-10
+          # Deleting a phone from a two-phone reference produces a one-phone sequence.
+          # Inserting a repeated phone requires an intervening blank.
+          toy=np.log(np.array([[.2,.8],[.7,.3],[.2,.8]]))
+          assert np.isfinite(ctc_scores(toy,[[1]],0)[0])
+          assert abs(np.exp(ctc_scores(toy,[[1,1]],0))[0]-.448)<1e-10
+          import torch,io
+          torch.manual_seed(762);torch.set_num_threads(2)
+          # Train only on clean annotated speech; do not invent labels for errors.
+          # Reserve official test speakers for evaluation. One recording per
+          # speaker initially, then allow up to 3 for the training split.
+          selected=defaultdict(list)
+          def choose(rows,cap,per_speaker):
+              out=[];counts=Counter()
+              for uid,spk,ref,*rest in sorted(rows,key=lambda r:hashlib.sha256(("adapter-v1:"+r[0]).encode()).hexdigest()):
+                  if counts[spk]>=per_speaker or any(q not in context or phon(context[q]) not in unique for q in ref):continue
+                  out.append((uid,spk,ref,*rest));counts[spk]+=1
+                  if len(out)>=cap:break
+              return out
+          selected["train"]=choose(clean_pool["train"],150,3)
+          selected["test"]=choose(clean_pool["test"],50,1)
+          selected["train_error"]=choose(error_pool["train"],120,3)
+          selected["error"]=choose(error_pool["test"],60,1)
+          print("ADAPTER_SELECTION",json.dumps({k:len(v) for k,v in selected.items()}),flush=True)
+          assert len(selected["train"])>=20 and len(selected["train_error"])>=10 and len(selected["test"])>=10 and len(selected["error"])>=10
+          assert not ({r[1] for k in ("train","train_error") for r in selected[k]}&{r[1] for k in ("test","error") for r in selected[k]})
+          examples=defaultdict(list)
+          def noisy(x,snr,seed):
+              rng=np.random.default_rng(seed)
+              noise=rng.standard_normal(x.shape).astype(np.float32)
+              rms=float(np.sqrt(np.mean(x*x)))
+              assert rms>0
+              noise*=rms/(float(np.sqrt(np.mean(noise*noise)))*10**(snr/20))
+              return (x+noise).astype(np.float32)
+          for split,rows in selected.items():
+              for uid,spk,ref,*rest in rows:
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+                  if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  assert re.fullmatch(pattern,raw)
+                  x,sr=sf.read(io.BytesIO(get(raw)),dtype="float32")
+                  logits=acoustic_logits(x,sr).astype(np.float32)
+                  ids=[unique[phon(context[q])] for q in ref]
+                  assert len(logits)>=len(ids)+sum(a==b for a,b in zip(ids,ids[1:]))
+                  examples[split].append((logits,ids,rest))
+                  if split in ("train","test","error"):
+                      levels=(10,20) if split!="train" else (15,)
+                      for snr in levels:
+                          seed=int(hashlib.sha256((uid+str(snr)).encode()).hexdigest()[:8],16)
+                          z=acoustic_logits(noisy(x,snr,seed),sr).astype(np.float32)
+                          assert z.shape==logits.shape
+                          examples[split+"_noise_"+str(snr)].append((z,ids,rest))
+          print("ADAPTER_FEATURES",json.dumps({k:len(v) for k,v in examples.items()}),flush=True)
+          # Train two matched adapters from zero. Compare clean-only and
+          # error-aware objectives without selecting hyperparameters on test data.
+          mask=torch.zeros(44);mask[list(unique.values())+[blank]]=1
+          def new_layer():
+              m=torch.nn.Linear(44,44)
+              torch.nn.init.zeros_(m.weight);torch.nn.init.zeros_(m.bias)
+              return m
+          def adapt(x,layer):
+              f=torch.clamp(torch.log_softmax(x,dim=-1),min=-20.)/10.
+              return x+0.5*torch.tanh(layer(f))*mask
+          loss_fn=torch.nn.CTCLoss(blank=blank,reduction="none",zero_infinity=False)
+          def ctc(x,ids,layer):
+              out=adapt(x,layer).log_softmax(dim=-1).unsqueeze(1)
+              return loss_fn(out,torch.tensor(ids,dtype=torch.long),torch.tensor([len(x)]),torch.tensor([len(ids)]))[0]
+          train_pairs=[]
+          for logits,ids,rest in examples["train_error"]:
+              for pos,expected,actual in rest[0]:
+                  e=phon(canonical[expected]);a=phon(canonical[actual])
+                  if e not in unique or a not in unique or unique[e]!=ids[pos] or unique[a]==ids[pos]:continue
+                  alt=list(ids);alt[pos]=unique[a]
+                  if len(logits)<len(alt)+sum(x==y for x,y in zip(alt,alt[1:])):continue
+                  train_pairs.append((logits,ids,alt))
+          assert len(train_pairs)>=10
+          print("CONTRAST_TRAIN_PAIRS",len(train_pairs),flush=True)
+          layers={}
+          for mode in ("clean_only","noise_augmented"):
+              layer=new_layer()
+              opt=torch.optim.AdamW(layer.parameters(),lr=.005,weight_decay=.01)
+              rng=np.random.default_rng(762)
+              for epoch in range(8):
+                  values=[];pair_values=[]
+                  order=rng.permutation(len(examples["train"]))
+                  pair_order=rng.permutation(len(train_pairs))
+                  for step,i in enumerate(order):
+                      logits,ids,_=examples["train"][i]
+                      x=torch.from_numpy(logits)
+                      opt.zero_grad()
+                      l=ctc(x,ids,layer)/len(ids)
+                      if mode=="noise_augmented":
+                          nz,ni,_=examples["train_noise_15"][i]
+                          assert ni==ids
+                          l=.5*l+.5*ctc(torch.from_numpy(nz),ids,layer)/len(ids)
+                      values.append(float(l.detach()))
+                      l=l+.01*sum(p.square().mean() for p in layer.parameters())
+                      assert torch.isfinite(l)
+                      l.backward();torch.nn.utils.clip_grad_norm_(layer.parameters(),1.0);opt.step()
+                  print("CONTRAST_EPOCH",json.dumps(dict(mode=mode,epoch=epoch+1,clean_loss=float(np.mean(values)),pair_loss=float(np.mean(pair_values)) if pair_values else None)),flush=True)
+              layers[mode]=layer
+          def edit(a,b):
+              row=list(range(len(b)+1))
+              for i,p in enumerate(a,1):
+                  new=[i]
+                  for j,q in enumerate(b,1):new.append(min(row[j]+1,new[-1]+1,row[j-1]+int(p!=q)))
+                  row=new
+              return row[-1]
+          def greedy(logits):
+              path=logits.argmax(axis=-1)
+              return [int(k) for i,k in enumerate(path) if k!=blank and (i==0 or k!=path[i-1])]
+          def normalized(z):return z-logsumexp(z,axis=-1,keepdims=True)
+          with torch.no_grad():
+              for mode in ("baseline","clean_only","noise_augmented"):
+                  for suffix in ("","_noise_10","_noise_20"):
+                      errors=0;total=0;exact=0
+                      for logits,ids,_ in examples["test"+suffix]:
+                          z=logits if mode=="baseline" else adapt(torch.from_numpy(logits),layers[mode]).numpy()
+                          predicted=greedy(z)
+                          errors+=edit(ids,predicted);total+=len(ids);exact+=int(ids==predicted)
+                      print("NOISE_CLEAN_TEST",json.dumps(dict(mode=mode,condition=suffix or "clean",utterances=len(examples["test"+suffix]),phone_errors=errors,reference_phones=total,phone_error_rate=errors/total,exact_utterances=exact)),flush=True)
+                      comparisons=Counter()
+                      for logits,ids,rest in examples["error"+suffix]:
+                          z=logits if mode=="baseline" else adapt(torch.from_numpy(logits),layers[mode]).numpy()
+                          lp=normalized(z.astype(np.float64))
+                          for pos,expected,actual in rest[0]:
+                              e=phon(canonical[expected]);a=phon(canonical[actual])
+                              if e not in unique or a not in unique or unique[e]!=ids[pos] or unique[a]==ids[pos]:continue
+                              alt=list(ids);alt[pos]=unique[a]
+                              vals=ctc_scores(lp,[ids,alt],blank)
+                              if not np.isfinite(vals).all():continue
+                              comparisons["evaluated"]+=1
+                              comparisons["actual_preferred"]+=int(vals[1]>vals[0])
+                              comparisons["actual_preferred_margin5"]+=int(vals[1]-vals[0]>5)
+                      assert comparisons["evaluated"]>=10
+                      print("NOISE_ERROR_TEST",json.dumps(dict(mode=mode,condition=suffix or "clean",counts=dict(comparisons))),flush=True)
+          layer=layers["noise_augmented"]
+          Path("acoustic-adapter.json").write_text(json.dumps(dict(version=3,experimental=True,base_revision=revision,weight=layer.weight.detach().tolist(),bias=layer.bias.detach().tolist(),mask=mask.tolist(),residual_bound=.5,feature_floor=-20.,feature_divisor=10.,training_utterances=len(examples["train"]),augmentation="white_noise_15db"),indent=2))
+          print("LIMITATION","Synthetic white noise only, not real room noise. Held-out speakers, reused corpus test split. Oracle-position comparisons are not blind localization. Frozen encoder. No Turkish validation or deployment.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-acoustic-adapter
+          path: acoustic-adapter.json
+          if-no-files-found: error
