@@ -1,0 +1,191 @@
+name: Train multi-task prosody fluency and stress score predictors
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-prosody-multitask.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-prosody-multitask
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ONNX CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile huggingface_hub scikit-learn praat-parselmouth
+          python -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
+      - name: Fit joint acoustic prosody score heads
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          import io,torch,parselmouth
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import Ridge
+          from scipy.stats import pearsonr,spearmanr
+          torch.manual_seed(762);torch.set_num_threads(2)
+          tasks=["accuracy","fluency","prosodic","completeness","mean_word_stress"]
+          def labels(rec):
+              stress=[w.get("stress") for w in rec.get("words",[])]
+              vals=[rec.get(k) for k in tasks[:4]]
+              if not stress or any(not isinstance(v,(int,float)) for v in vals+stress):return None
+              y=np.array(vals+[np.mean(stress)],dtype=np.float32)
+              return y if np.isfinite(y).all() and np.all((y>=0)&(y<=10)) else None
+          pool=defaultdict(list)
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in wavepaths or spk not in ages:continue
+              try:
+                  if float(ages[spk])<18:continue
+              except ValueError:continue
+              y=labels(scores[uid])
+              if y is not None:pool[split_of[uid]].append((uid,spk,y))
+          # Split by speaker; never optimize against official test scores.
+          val_speakers=set(sorted({r[1] for r in pool["train"]},key=lambda v:hashlib.sha256(("prosody-v1:"+v).encode()).hexdigest())[:15])
+          def choose(rows,cap,per):
+              out=[];used=Counter()
+              for row in sorted(rows,key=lambda v:hashlib.sha256(("prosody-clip-v1:"+v[0]).encode()).hexdigest()):
+                  if used[row[1]]>=per:continue
+                  out.append(row);used[row[1]]+=1
+                  if len(out)>=cap:break
+              return out
+          selected={"train":choose([r for r in pool["train"] if r[1] not in val_speakers],300,6),"validation":choose([r for r in pool["train"] if r[1] in val_speakers],75,5),"test":choose(pool["test"],150,3)}
+          assert len(selected["train"])>=100 and len(selected["validation"])>=30 and len(selected["test"])>=50
+          assert not ({r[1] for r in selected["train"]}&{r[1] for r in selected["validation"]+selected["test"]})
+          print("PROSODY_SELECTION",json.dumps({k:dict(rows=len(v),speakers=len({r[1] for r in v})) for k,v in selected.items()}),flush=True)
+          def stats(v):
+              if not len(v):return [0.]*5
+              return [float(np.mean(v)),float(np.std(v)),*np.quantile(v,[.1,.5,.9]).tolist()]
+          def features(x,sr,nwords,nphones):
+              if x.ndim==2:x=x.mean(axis=1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype(np.float32)
+              sec=len(x)/16000
+              snd=parselmouth.Sound(x.astype(float),sampling_frequency=16000)
+              pitch=snd.to_pitch(time_step=.01,pitch_floor=65,pitch_ceiling=550)
+              f0=pitch.selected_array["frequency"]
+              voiced=f0>0
+              lf=np.log(f0[voiced])
+              intensity=snd.to_intensity(minimum_pitch=65,time_step=.01).values.ravel()
+              # Relative intensity and pitch variation, not absolute pitch target.
+              energy=intensity-np.median(intensity)
+              n=len(x)//160
+              frame=x[:n*160].reshape(n,160)
+              rms=np.sqrt(np.mean(frame**2,axis=1)+1e-12)
+              silent=rms<max(1e-4,float(np.quantile(rms,.9))*.08)
+              runs=[];run=0
+              for b in silent:
+                  if b:run+=1
+                  elif run:runs.append(run);run=0
+              if run:runs.append(run)
+              pauses=np.array([r*.01 for r in runs if r>=15])
+              active=max(.01,sec-float(pauses.sum()))
+              f=[sec,nwords/sec,nphones/sec,nphones/active,float(voiced.mean()),float(silent.mean()),len(pauses)/sec,float(pauses.sum()/sec),*stats(lf-np.median(lf) if len(lf) else lf),*stats(np.diff(lf)),*stats(energy),*stats(pauses)]
+              assert np.isfinite(f).all()
+              return f
+          data={}
+          for split,rows in selected.items():
+              X=[];Y=[]
+              for uid,spk,y in rows:
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+                  if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  assert re.fullmatch(pattern,raw)
+                  x,sr=sf.read(io.BytesIO(get(raw)),dtype="float32")
+                  words=scores[uid]["words"]
+                  nphones=sum(len(w["phones"].split() if isinstance(w["phones"],str) else w["phones"]) for w in words)
+                  X.append(features(x,sr,len(words),nphones));Y.append(y)
+              data[split]=(np.asarray(X,dtype=np.float32),np.asarray(Y,dtype=np.float32))
+              print("PROSODY_FEATURES",json.dumps(dict(split=split,rows=len(X),features=len(X[0]))),flush=True)
+          x,y=data["train"];vx,vy=data["validation"];tx,ty=data["test"]
+          scaler=StandardScaler().fit(x)
+          x,vx,tx=[scaler.transform(v).astype(np.float32) for v in (x,vx,tx)]
+          def metrics(y,p):
+              p=np.clip(p,0,10)
+              return {t:dict(mae=float(np.mean(abs(y[:,i]-p[:,i]))),rmse=float(np.sqrt(np.mean((y[:,i]-p[:,i])**2))),pcc=float(pearsonr(y[:,i],p[:,i]).statistic) if np.std(y[:,i])>1e-6 and np.std(p[:,i])>1e-6 else None) for i,t in enumerate(tasks)}
+          mean=y.mean(axis=0)
+          ridge=Ridge(alpha=10).fit(x,y)
+          print("PROSODY_BASELINE",json.dumps(dict(mean=metrics(ty,np.broadcast_to(mean,ty.shape)),ridge=metrics(ty,ridge.predict(tx)))),flush=True)
+          # Shared representation, five separate output heads; score supervision
+          # is utterance level, not individual syllable stress localization.
+          net=torch.nn.Sequential(torch.nn.Linear(x.shape[1],32),torch.nn.ReLU(),torch.nn.Dropout(.1),torch.nn.Linear(32,16),torch.nn.ReLU(),torch.nn.Linear(16,5))
+          opt=torch.optim.AdamW(net.parameters(),lr=.003,weight_decay=.01)
+          xt=torch.tensor(x);yt=torch.tensor(y/10)
+          vxt=torch.tensor(vx);vyt=torch.tensor(vy/10)
+          best=None;best_loss=float("inf");best_epoch=0
+          for epoch in range(80):
+              net.train()
+              for ids in torch.randperm(len(x)).split(32):
+                  pred=net(xt[ids])
+                  loss=torch.nn.functional.mse_loss(pred,yt[ids]);opt.zero_grad();loss.backward();opt.step()
+              net.eval()
+              with torch.no_grad():val=float(torch.nn.functional.mse_loss(net(vxt),vyt))
+              if val<best_loss:
+                  best_loss=val;best_epoch=epoch+1;best={k:v.detach().clone() for k,v in net.state_dict().items()}
+              if (epoch+1)%10==0:print("PROSODY_EPOCH",json.dumps(dict(epoch=epoch+1,validation_mse=val)),flush=True)
+          net.load_state_dict(best);net.eval()
+          with torch.no_grad():pred=net(torch.tensor(tx)).numpy()*10
+          print("PROSODY_TEST",json.dumps(dict(epoch=best_epoch,validation_mse=best_loss,metrics=metrics(ty,pred))),flush=True)
+          Path("prosody-multitask.json").write_text(json.dumps(dict(experimental=True,tasks=tasks,mean=scaler.mean_.tolist(),scale=scaler.scale_.tolist(),weights={k:v.tolist() for k,v in best.items()},validation_epoch=best_epoch),indent=2))
+          print("LIMITATION","Expert aggregate score regression, no explicit syllable stress or intonation target. Pitch, pauses and intensity are acoustic proxies. Same public corpus, adult Mandarin-L1, no Turkish or Android validation. No personal recordings exported.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-prosody-multitask
+          path: prosody-multitask.json
+          if-no-files-found: error
