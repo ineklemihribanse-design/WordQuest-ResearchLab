@@ -1,0 +1,138 @@
+name: Audit public learner phone annotation coverage and quality
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-phone-label-quality-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Audit aggregate annotation inventory without accessing audio
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          detail=json.loads(get("resource/scores-detail.json"))
+          counts=defaultdict(Counter)
+          pair_count=defaultdict(Counter)
+          pair_speakers=defaultdict(lambda:defaultdict(set))
+          pair_inventory=[("IH","IY"),("AE","EH"),("UH","UW"),("TH","T"),("DH","D"),("W","V"),("R","L"),("S","Z"),("F","V"),("P","B"),("K","G"),("SH","CH")]
+          valid_pairs={tuple(sorted(p)) for p in pair_inventory}
+          def mark(q):
+              q=str(q)
+              if q.startswith("{") and q.endswith("}"):return norm(q[1:-1]),"grade1"
+              if q.startswith("(") and q.endswith(")"):return norm(q[1:-1]),"grade0"
+              if q.startswith("[") and q.endswith("]"):return norm(q[1:-1]),"insertion"
+              return norm(q),"unmarked"
+          for uid,spk in speakers.items():
+              split=split_of[uid];c=counts[split]
+              try:adult=float(ages.get(spk,""))>=18
+              except (ValueError,TypeError):adult=False
+              if not adult:continue
+              c["adult_utterances"]+=1
+              if uid not in scores or uid not in detail or uid not in wavepaths:
+                  c["missing_metadata"]+=1;continue
+              words=scores[uid].get("words",[]);dw=detail[uid].get("words",[])
+              if not words or len(words)!=len(dw):c["word_count_mismatch"]+=1;continue
+              for w,d in zip(words,dw):
+                  ref=[norm(q) for q in tokens(w.get("phones"))]
+                  gs=w.get("phones-accuracy",[])
+                  if not ref or len(ref)!=len(gs) or ref!=[norm(q) for q in tokens(d.get("ref-phones"))] or w.get("text")!=d.get("text"):
+                      c["word_metadata_mismatch"]+=1;continue
+                  c["words"]+=1;c["reference_phones"]+=len(ref)
+                  votes=d.get("phones",[])
+                  if not isinstance(votes,list) or len(votes)!=5:
+                      c["missing_five_votes"]+=1;continue
+                  parsed=[tuple(mark(q) for q in tokens(v)) for v in votes]
+                  if any(not v for v in parsed):c["empty_vote"]+=1;continue
+                  c["five_votes"]+=1
+                  plain=[tuple(q for q,m in v if m!="insertion") for v in parsed]
+                  n=Counter(parsed).most_common(1)[0][1]
+                  c["four_vote_sequence_agreement"]+=int(n>=4)
+                  c["all_votes_reference_symbols"]+=int(all(p==tuple(ref) for p in plain))
+                  for p in parsed:
+                      for _,m in p:c["vote_"+m]+=1
+                  if all(p==tuple(ref) for p in plain):
+                      for i,q in enumerate(ref):
+                          # grade marks assess quality, not observed substitution.
+                          if sum(p2[i][1]=="unmarked" for p2 in [tuple((q,m) for q,m in p if m!="insertion") for p in parsed])>=4:
+                              c["four_unmarked_reference_votes"]+=1
+                  for m in w.get("mispronunciations",[]) or []:
+                      if not isinstance(m,dict):c["malformed_aggregate"]+=1;continue
+                      i=m.get("index");expected=norm(m.get("canonical-phone",""));actual=norm(m.get("pronounced-phone",""))
+                      if not isinstance(i,int) or not 0<=i<len(ref) or ref[i]!=expected or expected==actual:
+                          c["unsupported_aggregate_position"]+=1;continue
+                      pair=tuple(sorted((expected,actual)))
+                      if pair not in valid_pairs:continue
+                      label=expected+">"+actual
+                      pair_count[split][label+":all"]+=1
+                      pair_speakers[split][label+":all"].add(spk)
+                      if isinstance(gs[i],(float,int)) and gs[i]<.5:
+                          pair_count[split][label+":severe"]+=1
+                          pair_speakers[split][label+":severe"].add(spk)
+                      if all(p==tuple(ref) for p in plain):
+                          pair_count[split][label+":reference_symbols_only"]+=1
+          report={split:dict(counts=dict(counts[split]),directed_pair_counts=dict(pair_count[split]),directed_pair_speakers={k:len(v) for k,v in pair_speakers[split].items()}) for split in ("train","test")}
+          assert all(report[k]["counts"].get("five_votes",0)>0 for k in report)
+          for split,data in report.items():print("LABEL_QUALITY",json.dumps(dict(split=split,**data)),flush=True)
+          Path("annotation-quality.json").write_text(json.dumps(report,indent=2))
+          print("LIMITATION","Metadata only. Grade marks are not substitutions. Aggregate pronunciation labels are not verified verbatim observed phones; disagreement requires review. No private recordings, no speaker identifiers, no new model or claims of Turkish data.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-annotation-quality
+          path: annotation-quality.json
+          if-no-files-found: error
