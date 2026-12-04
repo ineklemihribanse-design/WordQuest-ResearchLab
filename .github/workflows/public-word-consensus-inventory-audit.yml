@@ -1,0 +1,121 @@
+name: Audit rare phone word-level consensus before expansion
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-word-consensus-inventory-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-word-consensus-inventory-audit
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install metadata dependencies
+        run: python -m pip install numpy scipy soundfile huggingface_hub
+      - name: Count speaker-diverse rare phone word labels
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          detail=json.loads(get("resource/scores-detail.json"))
+          targets={"AO","ZH","AH0","AH1","AH2","ER0","ER1","ER2","AA","SH","TH","DH"}
+          tally=defaultdict(lambda:dict(tokens=0,speakers=set(),words=set(),utterances=set()))
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in detail or spk not in ages or uid not in wavepaths:continue
+              try:
+                  if float(ages[spk])<18:continue
+              except ValueError:continue
+              words=scores[uid].get("words",[]);dw=detail[uid].get("words",[])
+              if len(words)!=len(dw):continue
+              for w,d in zip(words,dw):
+                  raw=tokens(w.get("phones"));ref=[norm(q) for q in raw]
+                  if not ref or ref!=[norm(q) for q in tokens(d.get("ref-phones"))] or w.get("text")!=d.get("text"):continue
+                  votes=d.get("phones",[])
+                  if not isinstance(votes,list) or len(votes)!=5:continue
+                  # Require unmarked complete WORD agreement rather than whole
+                  # utterance agreement. No timing labels are inferred here.
+                  agree=sum([norm(q) for q in tokens(v)]==ref for v in votes)
+                  if agree<4 or w.get("mispronunciations"):continue
+                  for q in raw:
+                      q=str(q).upper()
+                      category=q if q in targets else norm(q)
+                      if category not in targets:continue
+                      for quality in (["four_vote","five_vote"] if agree==5 else ["four_vote"]):
+                          k=(split_of[uid],category,quality);row=tally[k]
+                          row["tokens"]+=1;row["speakers"].add(spk);row["words"].add(str(w.get("text","")).lower());row["utterances"].add(uid)
+          result={}
+          for split in ("train","test"):
+              result[split]={}
+              for target in sorted(targets):
+                  result[split][target]={}
+                  for quality in ("four_vote","five_vote"):
+                      row=tally[(split,target,quality)]
+                      result[split][target][quality]=dict(tokens=row["tokens"],speakers=len(row["speakers"]),distinct_words=len(row["words"]),utterances=len(row["utterances"]))
+          print("WORD_INVENTORY",json.dumps(result),flush=True)
+          Path("word-inventory-audit.json").write_text(json.dumps(dict(status="metadata_only",counts=result,release_approved=False),indent=2))
+          print("LIMITATION","Word-level unmarked expert agreement is not a timestamped phonetic transcription. Stress labels, if present, are canonical. No audio was downloaded or trained. No individual speaker identifiers exported.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-word-inventory
+          path: word-inventory-audit.json
+          if-no-files-found: error
