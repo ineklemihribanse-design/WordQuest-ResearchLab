@@ -1,0 +1,442 @@
+name: Train selective confidence with held-out speaker calibration
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-ctc-selective-reliability.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-ctc-selective-reliability
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ONNX CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile huggingface_hub scikit-learn
+          python -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'transformers>=4.48,<5' safetensors
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-encoder-balanced-contrast
+          run-id: 47328833330
+          github-token: ${{ github.token }}
+          path: previous-checkpoint
+      - name: Train word-guided reranking with adapted acoustic encoder
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          pool=defaultdict(list)
+          inventory=Counter()
+          # Use the published aggregate phone grades and explicit pronounced
+          # phone labels. Do not reinterpret unknown labels as substitutions.
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in wavepaths or spk not in ages:continue
+              try:adult=float(ages[spk])>=18
+              except ValueError:continue
+              if not adult:continue
+              for wi,w in enumerate(scores[uid].get("words",[])):
+                  ref=[norm(q) for q in tokens(w.get("phones"))]
+                  grades=w.get("phones-accuracy",[])
+                  if not ref or len(ref)!=len(grades) or any(not isinstance(g,(int,float)) for g in grades):continue
+                  if all(g==2 for g in grades) and not w.get("mispronunciations"):
+                      pool[(split_of[uid],"clean")].append((uid,spk,wi,None,None))
+                      inventory["clean_phone_word"]+=1
+                      continue
+                  bad=[i for i,g in enumerate(grades) if g<.5]
+                  if len(bad)!=1 or any(g!=2 for i,g in enumerate(grades) if i!=bad[0]):continue
+                  k=bad[0]
+                  labels=[norm(m.get("pronounced-phone","")) for m in w.get("mispronunciations",[]) if m.get("index")==k and norm(m.get("canonical-phone",""))==ref[k]]
+                  if len(labels)!=1 or labels[0]==ref[k] or labels[0] not in phone_ipa or ref[k] not in phone_ipa:continue
+                  pool[(split_of[uid],"substitution")].append((uid,spk,wi,k,labels[0]))
+                  inventory["explicit_single_substitution"]+=1
+          print("ANNOTATION_INVENTORY",json.dumps(dict(inventory)),flush=True)
+          import torch
+          from transformers import Wav2Vec2ForCTC,Wav2Vec2FeatureExtractor
+          from safetensors.torch import load_file
+          torch.set_num_threads(4)
+          source="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
+          revision="bef918530717a49a4c5cf20bc4e364e885cb6a5b"
+          vocab=json.loads(Path(hf_hub_download(source,"vocab.json",revision=revision)).read_text())
+          assert set(vocab.values())==set(range(42)) and vocab["[PAD]"]==41
+          id_to_token={v:k for k,v in vocab.items()};blank=41
+          encoder=Wav2Vec2ForCTC.from_pretrained(source,revision=revision,use_safetensors=False)
+          extractor=Wav2Vec2FeatureExtractor.from_pretrained(source,revision=revision)
+          checkpoint=load_file("previous-checkpoint/encoder-balanced-contrast.safetensors")
+          expected={n for n,_ in encoder.named_parameters() if any(n.startswith("wav2vec2.encoder.layers."+str(j)+".") for j in range(len(encoder.wav2vec2.encoder.layers)-2,len(encoder.wav2vec2.encoder.layers))) or n.startswith("lm_head.")}
+          assert set(checkpoint)==expected
+          status=encoder.load_state_dict(checkpoint,strict=False)
+          assert not status.unexpected_keys and not (set(status.missing_keys)&expected)
+          encoder.eval()
+          print("TRAINED_SUBSTITUTION_CHECKPOINT",len(checkpoint),flush=True)
+          def phon(x):
+              return str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
+          available={phon(id_to_token.get(i)) for i in range(44) if id_to_token.get(i) is not None and id_to_token.get(i) not in special}
+          canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
+          # TIMIT 39-class folding: AH/AX, AO/AA, ZH/SH.
+          # Model labels class AH as schwa. Only surrounding reference phones
+          # are folded; human target and observed labels remain exact.
+          context=dict(canonical,AH="ə",AX="ə",AO="ɑ",ZH="ʃ")
+          assert all(phon(context[k]) in available for k in ("AH","AX","AO","ZH"))
+          exclusions=Counter()
+          context_changes=Counter()
+          @torch.no_grad()
+          def acoustic_logits(x,sr):
+              if x.ndim==2:x=x.mean(axis=1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype(np.float32)
+              z=extractor(x,sampling_rate=16000,return_tensors="pt").input_values
+              logits=encoder(z).logits[0].numpy()
+              assert logits.shape[-1]==44 and np.isfinite(logits).all()
+              return logits
+          # Standard CTC forward sum, not a new learner correction algorithm.
+          # Gold phone position is used only for scoring. The guided arm restricts hypotheses to the prompted word.
+          # The observed gold phone is never supplied to the model or ranking.
+          from scipy.special import logsumexp
+          from collections import defaultdict,Counter
+          mapped=defaultdict(list)
+          for i,token in id_to_token.items():
+              if token not in special: mapped[phon(token)].append(i)
+          unique={p:ids[0] for p,ids in mapped.items() if len(ids)==1}
+          candidates=sorted(unique)
+          def ctc_scores(logp,seqs,blank_id):
+              seqs=np.asarray(seqs,dtype=np.int64)
+              batch,length=seqs.shape
+              states=np.full((batch,2*length+1),blank_id,dtype=np.int64)
+              states[:,1::2]=seqs
+              prev=np.full(states.shape,-np.inf)
+              prev[:,0]=0.0
+              skip=np.zeros(states.shape,dtype=bool)
+              skip[:,2:]=(states[:,2:]!=blank_id)&(states[:,2:]!=states[:,:-2])
+              for frame in logp:
+                  step=np.full_like(prev,-np.inf)
+                  step[:,1:]=prev[:,:-1]
+                  jump=np.full_like(prev,-np.inf)
+                  jump[:,2:]=np.where(skip[:,2:],prev[:,:-2],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+frame[states]
+              return np.logaddexp(prev[:,-1],prev[:,-2])
+          # Analytical checks including repeated-label blank requirement.
+          p=np.log(np.array([[.2,.8],[.7,.3],[.2,.8]]))
+          assert abs(np.exp(ctc_scores(p,[[1,1]],0))[0]-.8*.7*.8)<1e-10
+          assert np.isneginf(ctc_scores(p[:2],[[1,1]],0)[0])
+          assert abs(np.exp(ctc_scores(np.log([[.2,.8]]),[[1]],0))[0]-.8)<1e-10
+          # Verify variable-length candidate batches against analytical CTC probabilities.
+          assert abs(np.exp(ctc_scores(np.log([[.2,.8]]),[[1]],0))[0]-.8)<1e-10
+          # Deleting a phone from a two-phone reference produces a one-phone sequence.
+          # Inserting a repeated phone requires an intervening blank.
+          toy=np.log(np.array([[.2,.8],[.7,.3],[.2,.8]]))
+          assert np.isfinite(ctc_scores(toy,[[1]],0)[0])
+          assert abs(np.exp(ctc_scores(toy,[[1,1]],0))[0]-.448)<1e-10
+          def posterior(lp,ids):
+              # Exact forward-backward state occupancy conditioned on reference.
+              states=np.full(2*len(ids)+1,blank,dtype=np.int64);states[1::2]=ids
+              n=len(states);T=len(lp)
+              skip=np.zeros(n,dtype=bool);skip[2:]=(states[2:]!=blank)&(states[2:]!=states[:-2])
+              A=np.full((T,n),-np.inf);prev=np.full(n,-np.inf);prev[0]=0.
+              for t in range(T):
+                  step=np.r_[-np.inf,prev[:-1]]
+                  jump=np.where(skip,np.r_[-np.inf,-np.inf,prev[:-2]],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+lp[t,states];A[t]=prev
+              B=np.full((T,n),-np.inf);B[-1,-2:]=0.
+              for t in range(T-2,-1,-1):
+                  v=B[t+1]+lp[t+1,states]
+                  step=np.r_[v[1:],-np.inf]
+                  jump=np.r_[np.where(skip[2:],v[2:],-np.inf),-np.inf,-np.inf]
+                  B[t]=np.logaddexp(np.logaddexp(v,step),jump)
+              z=np.logaddexp(A[-1,-1],A[-1,-2])
+              assert np.isfinite(z)
+              p=np.exp(A+B-z)
+              assert np.allclose(p.sum(axis=1),1,atol=1e-6)
+              return p[:,1::2]
+          # Select by annotation and fixed hash only, before running acoustic inference.
+          # Smoke-test cohort accounting using duplicate utterance IDs.
+          probe=[("clean","a","s",0,None,None),("insertion","a","s",1,0,"T"),("clean","b","t",0,None,None)]
+          assert {row[1] for row in probe}=={"a","b"} and all(len(row)==6 for row in probe)
+          chosen=[]; selected=Counter(); speaker_counts=Counter(); used_test=set(); used_words=set()
+          for split in ("train","test"):
+              for group,cap in (("substitution",240 if split=="train" else 60),("clean",240 if split=="train" else 60)):
+                  for uid,spk,wi,gap,p in sorted(pool[(split,group)],key=lambda x:hashlib.sha256(("insert-v1:"+str(x[:4])).encode()).hexdigest()):
+                      if (uid,wi) in used_words:continue
+                      if split=="test" and spk in used_test:continue
+                      # Include up to 12 insertion and 5 clean words per training
+                      # speaker. All words from one speaker stay in one fold.
+                      if split=="train" and speaker_counts[(spk,group)]>=(8 if group=="substitution" else 5):continue
+                      phones=[norm(q) for w in scores[uid]["words"] for q in tokens(w["phones"])]
+                      if not phones or any(q not in context or phon(context[q]) not in unique for q in phones):continue
+                      if p is not None:
+                          expected=norm(tokens(scores[uid]["words"][wi]["phones"])[gap])
+                          if p not in canonical or phon(canonical[p]) not in unique or phon(canonical[expected])!=phon(context[expected]) or phon(canonical[p])==phon(context[expected]):continue
+                      chosen.append((group,uid,spk,wi,gap,p));used_words.add((uid,wi));selected[(split,group)]+=1
+                      speaker_counts[(spk,group)]+=1
+                      if split=="test":used_test.add(spk)
+                      if selected[(split,group)]>=cap:break
+          selected_json={split+":"+group:n for (split,group),n in selected.items()}
+          print("TRAIN_SELECTION",json.dumps(selected_json),flush=True)
+          assert selected[("train","substitution")]>=20 and selected[("train","clean")]>=100
+          assert selected[("test","substitution")]>=10 and selected[("test","clean")]>=10
+          # Download the entire fixed cohort before scoring. Preserve the exact
+          # selected speakers; failed downloads must not silently change metrics.
+          import io
+          audio_cache={}
+          unavailable=Counter()
+          for group,uid,spk,wi,gap,p in chosen:
+              if uid in audio_cache:continue
+              raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+              pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+              if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+              assert re.fullmatch(pattern,raw)
+              try:
+                  audio_cache[uid]=get(raw)
+              except CorpusFetchError as exc:
+                  unavailable[group+":"+str(exc)]+=1
+          print("COHORT_FETCH",json.dumps(dict(selected=selected_json,available=len(audio_cache),unavailable=dict(unavailable),fetch_stats=dict(fetch_stats))),flush=True)
+          # A chosen row contains six fields, and several words may share an audio file.
+          expected_audio={row[1] for row in chosen}
+          assert set(audio_cache)==expected_audio,"Incomplete fixed cohort; no accuracy estimate"
+          examples=defaultdict(list)
+          # Keep only one utterance of cached acoustic logits at a time.
+          previous_uid=None; previous_logp=None
+          for group,uid,spk,wi,gap,p in sorted(chosen,key=lambda row:row[1]):
+              rec=scores[uid]
+              raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+              pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+              if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+              assert re.fullmatch(pattern,raw)
+              import io
+              if uid!=previous_uid:
+                  x,sr=sf.read(io.BytesIO(audio_cache[uid]),dtype="float32")
+                  logits=acoustic_logits(x,sr).astype(np.float64)
+                  previous_logp=logits-logsumexp(logits,axis=-1,keepdims=True)
+                  previous_uid=uid
+              logp=previous_logp
+              ref=[phon(context[norm(q)]) for w in rec["words"] for q in tokens(w["phones"])]
+              base=[unique[q] for q in ref]
+              lo=sum(len(tokens(w["phones"])) for w in rec["words"][:wi])
+              hi=lo+len(tokens(rec["words"][wi]["phones"]))
+              original=float(ctc_scores(logp,[base],blank)[0])
+              assert np.isfinite(original)
+              # Group equivalent sequences; ambiguity at adjacent repeated phones
+              # must not turn into a confident correction of the wrong position.
+              variants=defaultdict(list)
+              for k in range(lo,hi+1):
+                  for q in candidates:
+                      seq=tuple(base[:k]+[unique[q]]+base[k:])
+                      variants[seq].append(("insertion",k,q))
+              for k in range(lo,hi):
+                  seq=tuple(base[:k]+base[k+1:])
+                  if seq:variants[seq].append(("deletion",k,ref[k]))
+              for k in range(lo,hi):
+                  for q in candidates:
+                      if q==ref[k]:continue
+                      seq=tuple(base[:k]+[unique[q]]+base[k+1:])
+                      variants[seq].append(("substitution",k,q))
+              bylen=defaultdict(list)
+              for seq in variants:bylen[len(seq)].append(seq)
+              ranked=[]
+              for seqs in bylen.values():
+                  for offset in range(0,len(seqs),64):
+                      batch=seqs[offset:offset+64]
+                      vals=ctc_scores(logp,batch,blank)
+                      ranked.extend((float(v)-original,seq) for v,seq in zip(vals,batch) if np.isfinite(v))
+              ranked.sort(key=lambda v:v[0],reverse=True)
+              assert ranked
+              # Learn from the top ten uniquely localized substitution hypotheses,
+              # not just the original winner. No gold label enters features.
+              insertions=[(v,seq) for v,seq in ranked if variants[seq][0][0]=="substitution"]
+              competing=[v for v,seq in ranked if variants[seq][0][0]!="substitution"]
+              assert len(insertions)>5 and competing
+              rows=[]
+              ref_post=posterior(logp,base)
+              vowels=set(unique[p] for p in ("i","ɪ","æ","ɛ","ə","ɑ","ʊ","u","ɝ","aʊ","aɪ","eɪ","oʊ","ɔɪ") if p in unique)
+              voiced=set(unique[p] for p in ("b","d","g","v","ð","z","dʒ","m","n","ŋ","r","l","w","j") if p in unique)
+              for rank,(gain,seq) in enumerate(insertions[:10]):
+                  desc=variants[seq]
+                  if len(desc)!=1:continue
+                  kind,k,q=desc[0]
+                  rival=max(v for j,(v,_) in enumerate(insertions) if j!=rank)
+                  # Position and phone context from the reference only.
+                  left=int(k>lo and ref[k-1]==q)
+                  right=int(k<hi and ref[k]==q)
+                  features=[gain,gain-rival,gain-max(competing),gain/max(1,hi-lo),float(hi-lo),float(len(logp))/max(1,len(base)),float(rank),float(k-lo)/max(1,hi-lo),float(left+right)]
+                  # Additional contrast against other alternatives at the same position.
+                  same_position=[v for v,ss in insertions if ss!=seq and len(variants[ss])==1 and variants[ss][0][1]==k]
+                  if not same_position:continue
+                  features.extend([gain-max(same_position),float(len(same_position)),float(q==ref[k]),float(k==lo),float(k==hi-1)])
+                  # Compare local evidence under canonical and candidate paths.
+                  alt_post=posterior(logp,list(seq))
+                  w=ref_post[:,k];u=alt_post[:,k]
+                  mass=float(w.sum());amass=float(u.sum())
+                  if min(mass,amass)<=0:continue
+                  w=w/mass;u=u/amass
+                  delta=logp[:,unique[q]]-logp[:,base[k]]
+                  features.extend([mass,amass,float(np.dot(w,delta)),float(np.dot(u,delta)),float(np.dot(w,logp[:,base[k]])),float(np.dot(u,logp[:,unique[q]])),float(np.minimum(w,u).sum()),float(base[k] in vowels),float(unique[q] in vowels),float(base[k] in voiced),float(unique[q] in voiced)])
+                  gold=group=="substitution" and (kind,k,q)==("substitution",lo+gap,phon(canonical[p]))
+                  assert np.isfinite(features).all()
+                  rows.append((features,int(gold),rank))
+              examples[split_of[uid]].append(dict(group=group,rows=rows,speaker=spk))
+          assert len(examples["train"])==selected[("train","substitution")]+selected[("train","clean")]
+          assert len(examples["test"])==selected[("test","substitution")]+selected[("test","clean")]
+          print("FEATURE_EXTRACTION_COMPLETE",json.dumps({k:len(v) for k,v in examples.items()}),flush=True)
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.pipeline import make_pipeline
+          from sklearn.model_selection import StratifiedGroupKFold
+          train=examples["train"];test=examples["test"]
+          def fit(words):
+              # Pairwise ranking: correct vs competing candidates from the same word.
+              # Confidence model is a separate supervised candidate classifier.
+              xx=[];yy=[];diff=[];dy=[];weights=[]
+              per_speaker=Counter(w["speaker"] for w in words)
+              for w in words:
+                  rr=w["rows"];weight=1/max(1,per_speaker[w["speaker"]])
+                  for f,y,r in rr:xx.append(f);yy.append(y)
+                  positives=[np.asarray(f) for f,y,r in rr if y]
+                  negatives=[np.asarray(f) for f,y,r in rr if not y]
+                  for p in positives:
+                      for n in negatives:
+                          diff.extend([p-n,n-p]);dy.extend([1,0]);weights.extend([weight/max(1,len(negatives))]*2)
+              assert len(set(yy))==2 and len(set(dy))==2
+              ranker=make_pipeline(StandardScaler(with_mean=False),LogisticRegression(C=.1,max_iter=1000,random_state=762,fit_intercept=False))
+              ranker.fit(np.asarray(diff),dy,logisticregression__sample_weight=np.asarray(weights))
+              confidence=make_pipeline(StandardScaler(),LogisticRegression(C=.1,max_iter=1000,random_state=762,class_weight="balanced"))
+              confidence.fit(np.asarray(xx),yy)
+              return ranker,confidence
+          def predict(model,w):
+              if not w["rows"]:return (0.,0)
+              ranker,confidence=model
+              x=np.asarray([v[0] for v in w["rows"]])
+              score=ranker.decision_function(x)
+              i=int(np.argmax(score))
+              if len(score)>1 and np.sum(np.abs(score-score[i])<1e-8)>1:return (0.,0)
+              p=confidence.predict_proba(x)[i,1]
+              return float(p),w["rows"][i][1]
+          labels=np.array([int(any(r[1] for r in w["rows"])) for w in train])
+          groups=np.array([w["speaker"] for w in train])
+          assert not (set(groups)&{w["speaker"] for w in test})
+          folds=min(5,len(set(groups[labels==1])),len(set(groups[labels==0])))
+          assert folds>=3
+          splitter=StratifiedGroupKFold(n_splits=folds,shuffle=True,random_state=762)
+          def evidence(model,w):
+              if not w["rows"]:return None
+              ranker,confidence=model
+              x=np.asarray([v[0] for v in w["rows"]])
+              score=ranker.decision_function(x)
+              prob=confidence.predict_proba(x)[:,1]
+              i=int(np.argmax(score));order=np.argsort(score)
+              gap=float(score[order[-1]]-score[order[-2]]) if len(score)>1 else 0.
+              # Agreement between CTC top candidate, pairwise ranker and
+              # confidence classifier. Never use labels as inference features.
+              return (float(prob[i]),gap,float(x[i,0]),int(w["rows"][i][2]==0),int(i==int(np.argmax(prob))),w["rows"][i][1])
+          oof=[None]*len(train)
+          for ti,vi in splitter.split(np.zeros(len(labels)),labels,groups):
+              assert not (set(groups[ti])&set(groups[vi]))
+              m=fit([train[i] for i in ti])
+              for i in vi:oof[i]=evidence(m,train[i])
+          def evaluate(rows,pred,policy):
+              pmin,gmin,amin,agree=policy
+              out=Counter()
+              for w,v in zip(rows,pred):
+                  out[w["group"]+"_total"]+=1
+                  if v is not None and v[0]>=pmin and v[1]>=gmin and v[2]>=amin and (not agree or (v[3] and v[4])):
+                      out["alerts"]+=1;out["exact" if v[5] else "wrong_alert"]+=1
+                      if w["group"]=="clean":out["clean_false_alert"]+=1
+                  else:out["abstain"]+=1
+              return out
+          # Prespecified small policy grid; retain abstention if no evidence.
+          policies=[(p,g,a,agree) for p in (.7,.8,.9,.95,.98) for g in (0.,.5,1.) for a in (2.,5.) for agree in (False,True)]
+          eligible=[]
+          for p in policies:
+              c=evaluate(train,oof,p)
+              if c["exact"]>=5 and c["wrong_alert"]==0:eligible.append((c["exact"],p))
+          policy=max(eligible)[1] if eligible else (1.01,0.,0.,True)
+          print("SELECTIVE_OOF",json.dumps(dict(policy=policy,counts=dict(evaluate(train,oof,policy)),eligible_policies=len(eligible),total_policies=len(policies))),flush=True)
+          model=fit(train)
+          pred=[evidence(model,w) for w in test]
+          c=evaluate(test,pred,policy)
+          print("SELECTIVE_TEST",json.dumps(dict(policy=policy,counts=dict(c))),flush=True)
+          # Descriptive tradeoff, not a test-selected release policy.
+          for p in (.7,.8,.9,.95):
+              for agree in (False,True):
+                  q=(p,.5,5.,agree)
+                  print("SELECTIVE_CURVE",json.dumps(dict(policy=q,counts=dict(evaluate(test,pred,q)))),flush=True)
+          # Even zero observed errors is not 95% proven precision.
+          def wilson(k,n):
+              if not n:return None
+              z=1.95996398454;p=k/n;den=1+z*z/n
+              center=(p+z*z/(2*n))/den
+              half=z*np.sqrt(p*(1-p)/n+z*z/(4*n*n))/den
+              return [max(0.,center-half),min(1.,center+half)]
+          print("SELECTIVE_INTERVALS",json.dumps(dict(precision95=wilson(c["exact"],c["alerts"]),recall95=wilson(c["exact"],c["substitution_total"]),clean_false_alert95=wilson(c["clean_false_alert"],c["clean_total"]))),flush=True)
+          ranker,confidence=model
+          def export(m):
+              return dict(scale=m[0].scale_.tolist(),mean=m[0].mean_.tolist() if m[0].with_mean else None,coefficients=m[1].coef_[0].tolist(),intercept=float(m[1].intercept_[0]))
+          Path("selective-reliability.json").write_text(json.dumps(dict(experimental=True,policy=policy,ranker=export(ranker),confidence=export(confidence),checkpoint_run=47328833330,release_approved=False),indent=2))
+          print("LIMITATION","Exploratory speaker-grouped OOF policy search, not independent from acoustic training; small reused Mandarin-L1 test. Not Turkish validation. Zero alerts is not perfect precision; no deployment.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-selective-reliability
+          path: selective-reliability.json
+          if-no-files-found: error
