@@ -1,0 +1,130 @@
+name: Audit individual expert phoneme edits and agreement
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-phoneme-annotator-agreement.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-phoneme-annotator-agreement
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ONNX CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+      - name: Audit expert labels
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          detail=json.loads(get("resource/scores-detail.json"))
+          def exact_single(ref,actual):
+              variants=[]
+              if len(ref)==len(actual):
+                  bad=[i for i,(u,v) in enumerate(zip(ref,actual)) if u!=v]
+                  if len(bad)==1:variants=[("substitution",bad[0],actual[bad[0]])]
+              elif len(actual)==len(ref)-1:
+                  variants=[("deletion",i,ref[i]) for i in range(len(ref)) if ref[:i]+ref[i+1:]==actual]
+              elif len(actual)==len(ref)+1:
+                  variants=[("insertion",i,actual[i]) for i in range(len(actual)) if actual[:i]+actual[i+1:]==ref]
+              return variants[0] if len(variants)==1 else None
+          assert exact_single([1,2],[1])==("deletion",1,2)
+          assert exact_single([1,1],[1]) is None
+          assert exact_single([1,2],[1,3,2])==("insertion",1,3)
+          inventory=Counter();agreement=Counter();raw_labels=Counter()
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in detail or spk not in ages:continue
+              try:
+                  if float(ages[spk])<18:continue
+              except ValueError:continue
+              words=scores[uid].get("words",[]);dw=detail[uid].get("words",[])
+              if len(words)!=len(dw):continue
+              split=split_of[uid]
+              for w,d in zip(words,dw):
+                  rr=[norm(q) for q in tokens(w.get("phones"))]
+                  if not rr or rr!=[norm(q) for q in tokens(d.get("ref-phones"))] or w.get("text")!=d.get("text"):continue
+                  votes=d.get("phones",[])
+                  if not isinstance(votes,list) or len(votes)!=5:continue
+                  inventory[split+":words"]+=1
+                  edits=Counter()
+                  for vote in votes:
+                      actual=[norm(q) for q in tokens(vote)]
+                      if not actual:
+                          inventory[split+":empty_vote"]+=1;continue
+                      if actual==rr:
+                          inventory[split+":unchanged_vote"]+=1;continue
+                      e=exact_single(rr,actual)
+                      if e is None:
+                          inventory[split+":ambiguous_or_multi_vote"]+=1;continue
+                      edits[e]+=1
+                      inventory[split+":"+e[0]+":individual_vote"]+=1
+                      raw_labels[e[0]+":"+str(e[2])]+=1
+                  for e,n in edits.items():
+                      agreement[split+":"+e[0]+":votes_"+str(n)]+=1
+                  if edits:inventory[split+":words_with_single_edit_vote"]+=1
+          result=dict(inventory=dict(inventory),agreement=dict(agreement),label_counts=dict(raw_labels))
+          print("ANNOTATOR_AGREEMENT",json.dumps(result),flush=True)
+          Path("annotator-agreement.json").write_text(json.dumps(result,indent=2))
+          print("LIMITATION","Individual votes are not confirmed errors. Aggregate counts only; no audio or speaker records exported. Empty votes are not interpreted as deletions. No training or release approval.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: annotator-agreement-audit
+          path: annotator-agreement.json
+          if-no-files-found: error
