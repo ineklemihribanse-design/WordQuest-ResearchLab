@@ -1,0 +1,281 @@
+name: Multi-substitution joint search and selective calibration
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-ctc-multi-substitution-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-ctc-multi-substitution-audit
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ONNX CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile huggingface_hub scikit-learn
+          python -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'transformers>=4.48,<5' safetensors
+      - name: Retrieve previously verified experimental acoustic weights
+        uses: actions/download-artifact@v4
+        with:
+          name: experimental-encoder-integrated
+          run-id: 47361897183
+          github-token: ${{ github.token }}
+          path: previous-checkpoint
+      - name: Calibrate joint single and multiple substitution search
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          detail=json.loads(get("resource/scores-detail.json"))
+          clean_pool=defaultdict(list); error_pool=defaultdict(list)
+          inventory=Counter()
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in detail or uid not in wavepaths or spk not in ages:continue
+              try: adult=float(ages[spk])>=18
+              except ValueError:continue
+              if not adult:continue
+              words=scores[uid].get("words",[]); dw=detail[uid].get("words",[])
+              if not words or len(words)!=len(dw):continue
+              ref=[]; all_clean=True; errors=[]; valid=True
+              for w,d in zip(words,dw):
+                  ps=[norm(q) for q in tokens(w.get("phones"))]
+                  gs=w.get("phones-accuracy",[])
+                  if not ps or len(ps)!=len(gs) or any(not isinstance(g,(int,float)) for g in gs):valid=False;break
+                  if w.get("text")!=d.get("text") or ps!=[norm(q) for q in tokens(d.get("ref-phones"))]:valid=False;break
+                  votes=d.get("phones",[])
+                  unanimous=isinstance(votes,list) and len(votes)==5 and all([norm(q) for q in tokens(v)]==ps for v in votes)
+                  if not unanimous or any(g!=2 for g in gs) or w.get("mispronunciations"):all_clean=False
+                  for pi,(p,g) in enumerate(zip(ps,gs)):
+                      if g>=.5 or p not in phone_ipa:continue
+                      labels=[norm(m.get("pronounced-phone","")) for m in w.get("mispronunciations",[]) if m.get("index")==pi and norm(m.get("canonical-phone",""))==p]
+                      if len(labels)==1 and labels[0]!=p and labels[0] in phone_ipa:errors.append((len(ref)+pi,p,labels[0]))
+                  ref.extend(ps)
+              if not valid or not ref:continue
+              split=split_of[uid]
+              if all_clean:clean_pool[split].append((uid,spk,ref));inventory[split+":unanimous_clean"]+=1
+              if errors:error_pool[split].append((uid,spk,ref,errors));inventory[split+":explicit_error_utterances"]+=1
+          print("ADAPTER_INVENTORY",json.dumps(dict(inventory)),flush=True)
+          import torch,io
+          from transformers import Wav2Vec2ForCTC, Wav2Vec2FeatureExtractor
+          from safetensors.torch import save_file
+          torch.manual_seed(762);torch.set_num_threads(4)
+          source="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
+          revision="bef918530717a49a4c5cf20bc4e364e885cb6a5b"
+          vocab=json.loads(Path(hf_hub_download(source,"vocab.json",revision=revision)).read_text())
+          assert vocab["[PAD]"]==41
+          assert set(vocab.values())==set(range(42))
+          # Match the same verified vocabulary revision as the ONNX experiments.
+          print("ENCODER_VOCAB",json.dumps(dict(revision=revision,vocab=vocab),ensure_ascii=False),flush=True)
+          model=Wav2Vec2ForCTC.from_pretrained(source,revision=revision,use_safetensors=False)
+          extractor=Wav2Vec2FeatureExtractor.from_pretrained(source,revision=revision)
+          assert model.config.vocab_size==44 and model.config.pad_token_id==41
+          assert extractor.sampling_rate==16000
+          blank=41
+          phone=lambda x:str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
+          mapping_ids=defaultdict(list)
+          for p,k in vocab.items():
+              if p not in special:mapping_ids[phone(p)].append(k)
+          unique={p:ks[0] for p,ks in mapping_ids.items() if len(ks)==1}
+          canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
+          context=dict(canonical,AH="ə",AX="ə",AO="ɑ",ZH="ʃ")
+          missing={k:phone(context[k]) for k in ("AH","AX","AO","ZH") if phone(context[k]) not in unique}
+          assert not missing, f"Unsupported required mappings: {missing}"
+          def choose(rows,cap,per_speaker=1):
+              result=[];used=Counter()
+              for uid,spk,ref,*rest in sorted(rows,key=lambda r:hashlib.sha256(("encoder-v1:"+r[0]).encode()).hexdigest()):
+                  if used[spk]>=per_speaker or any(p not in context or phone(context[p]) not in unique for p in ref):continue
+                  result.append((uid,spk,ref,*rest));used[spk]+=1
+                  if len(result)>=cap:break
+              return result
+          # Reserve validation speakers from the official training split.
+          # Select checkpoint without consulting the official test.
+          validation=choose(clean_pool["train"],20)
+          validation_error=choose(error_pool["train"],20)
+          val_speakers={r[1] for r in validation+validation_error}
+          selected={"train":choose([r for r in clean_pool["train"] if r[1] not in val_speakers],160,4),"validation":validation,"validation_error":validation_error,"test":choose(clean_pool["test"],80,2),"error":choose(error_pool["test"],70,2)}
+          selected["train_error"]=choose([r for r in error_pool["train"] if r[1] not in val_speakers],180,4)
+          assert len(validation)>=6 and len(validation_error)>=6 and len(selected["train_error"])>=10
+          assert not ({r[1] for k in ("train","train_error") for r in selected[k]}&val_speakers)
+          assert not ({r[1] for k in ("train","train_error","validation","validation_error") for r in selected[k]}&{r[1] for k in ("test","error") for r in selected[k]})
+          print("ENCODER_SELECTION",json.dumps({k:len(v) for k,v in selected.items()}),flush=True)
+          assert len(selected["train"])>=20 and len(selected["test"])>=10 and len(selected["error"])>=10
+          assert not ({r[1] for r in selected["train"]}&{r[1] for k in ("test","error") for r in selected[k]})
+          examples=defaultdict(list)
+          for split,rows in selected.items():
+              for uid,spk,ref,*rest in rows:
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+                  if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  assert re.fullmatch(pattern,raw)
+                  x,sr=sf.read(io.BytesIO(get(raw)),dtype="float32")
+                  if x.ndim==2:x=x.mean(axis=1)
+                  if sr!=16000:
+                      g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype(np.float32)
+                  z=extractor(x,sampling_rate=16000,return_tensors="pt").input_values
+                  ids=[unique[phone(context[p])] for p in ref]
+                  frames=int(model._get_feat_extract_output_lengths(torch.tensor([z.shape[-1]]))[0])
+                  assert frames>=len(ids)+sum(a==b for a,b in zip(ids,ids[1:]))
+                  examples[split].append((z,ids,rest))
+          print("ENCODER_FEATURES",json.dumps({k:len(v) for k,v in examples.items()}),flush=True)
+          from safetensors.torch import load_file
+          checkpoint=load_file("previous-checkpoint/encoder-integrated.safetensors")
+          expected={n for n,_ in model.named_parameters() if any(n.startswith("wav2vec2.encoder.layers."+str(i)+".") for i in range(len(model.wav2vec2.encoder.layers)-2,len(model.wav2vec2.encoder.layers))) or n.startswith("lm_head.")}
+          assert set(checkpoint)==expected,"Unexpected checkpoint keys"
+          status=model.load_state_dict(checkpoint,strict=False)
+          assert not status.unexpected_keys and not (set(status.missing_keys)&expected)
+          model.eval()
+          for p in model.parameters():p.requires_grad=False
+          print("DIAGNOSIS_CHECKPOINT",json.dumps(dict(source_run=47361897183,tensors=len(checkpoint))),flush=True)
+          # Blind ranking evaluates every supported substitution at every
+          # position. No gold position or gold alternative enters inference.
+          from scipy.special import logsumexp
+          def batch_ctc(lp,seqs):
+              seqs=np.asarray(seqs,dtype=np.int64)
+              batch,length=seqs.shape
+              states=np.full((batch,2*length+1),blank,dtype=np.int64);states[:,1::2]=seqs
+              prev=np.full(states.shape,-np.inf);prev[:,0]=0.
+              skip=np.zeros(states.shape,dtype=bool)
+              skip[:,2:]=(states[:,2:]!=blank)&(states[:,2:]!=states[:,:-2])
+              for frame in lp:
+                  step=np.full_like(prev,-np.inf);step[:,1:]=prev[:,:-1]
+                  jump=np.full_like(prev,-np.inf);jump[:,2:]=np.where(skip[:,2:],prev[:,:-2],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+frame[states]
+              return np.logaddexp(prev[:,-1],prev[:,-2])
+          def blind_rank(logits,ids):
+              z=logits[0].detach().cpu().numpy().astype(np.float64)
+              lp=z-logsumexp(z,axis=-1,keepdims=True)
+              ref=float(batch_ctc(lp,[ids])[0]);assert np.isfinite(ref)
+              labels=[];seqs=[]
+              for k,p in enumerate(ids):
+                  for q in sorted(set(unique.values())):
+                      if p==q:continue
+                      alt=list(ids);alt[k]=q
+                      labels.append((k,q));seqs.append(alt)
+              scores=[]
+              for i in range(0,len(seqs),96):scores.extend(batch_ctc(lp,seqs[i:i+96])-ref)
+              return sorted(zip(scores,labels),key=lambda a:a[0],reverse=True)
+          # Search candidate combinations without using expert error positions.
+          # One and two substitutions only; not an insertion/deletion system.
+          def joint_search(logits,ids):
+              z=logits[0].detach().cpu().numpy().astype(np.float64)
+              lp=z-logsumexp(z,axis=-1,keepdims=True)
+              ref=float(batch_ctc(lp,[ids])[0]);assert np.isfinite(ref)
+              ranked=[(float(g),lab) for g,lab in blind_rank(logits,ids) if np.isfinite(g)]
+              top=ranked[:12];candidates=[(g,(lab,)) for g,lab in top]
+              seqs=[];labels=[]
+              for i,(_,a) in enumerate(top):
+                  for _,b in top[i+1:]:
+                      if a[0]==b[0]:continue
+                      alt=list(ids);alt[a[0]]=a[1];alt[b[0]]=b[1]
+                      seqs.append(alt);labels.append(tuple(sorted((a,b))))
+              if seqs:
+                  for g,l in zip(batch_ctc(lp,seqs)-ref,labels):
+                      if np.isfinite(g):candidates.append((float(g),l))
+              return candidates
+          rows_by_split=defaultdict(list)
+          @torch.no_grad()
+          def collect():
+              for split,rows in examples.items():
+                  if split not in ("validation","validation_error","test","error"):continue
+                  for x,ids,rest in rows:
+                      candidates=joint_search(model(x).logits,ids)
+                      gold=set()
+                      if split in ("validation_error","error"):
+                          for pos,e,a in rest[0]:
+                              e=phone(canonical[e]);a=phone(canonical[a])
+                              if e in unique and a in unique and unique[e]==ids[pos] and unique[a]!=ids[pos]:gold.add((pos,unique[a]))
+                          if not gold:continue
+                      rows_by_split[split].append((gold,candidates))
+          collect()
+          print("MULTI_COHORT",json.dumps({k:dict(total=len(v),multi=sum(len(g)>=2 for g,_ in v)) for k,v in rows_by_split.items()}),flush=True)
+          def measure(rows,penalty,threshold,multi):
+              c=Counter()
+              for gold,options in rows:
+                  c["utterances"]+=1;c["annotated_substitutions"]+=len(gold)
+                  c["multi_gold_utterances"]+=int(len(gold)>=2);c["clean_utterances"]+=int(not gold)
+                  allowed=[(g-penalty*(len(l)-1),l) for g,l in options if multi or len(l)==1]
+                  if not allowed:continue
+                  score,labels=max(allowed,key=lambda x:x[0])
+                  chosen=set(labels) if score>=threshold else set()
+                  c["proposed"]+=len(chosen);c["matching_annotations"]+=len(chosen&gold);c["unverified"]+=len(chosen-gold)
+                  c["clean_false_alerts"]+=int(not gold and bool(chosen))
+                  c["all_annotated_found"]+=int(bool(gold) and gold<=chosen)
+                  c["multi_all_annotated_found"]+=int(len(gold)>=2 and gold<=chosen)
+              return dict(c)
+          val=rows_by_split["validation"]+rows_by_split["validation_error"]
+          test=rows_by_split["test"]+rows_by_split["error"]
+          assert val and test
+          for multi in (False,True):
+              eligible=[]
+              for penalty in ((0,2,4,6,8) if multi else (0,)):
+                  for threshold in (0,2,4,6,8,10,12,15,20,30):
+                      c=measure(val,penalty,threshold,multi)
+                      if c.get("matching_annotations",0)>=5 and not c.get("unverified",0):eligible.append((c["matching_annotations"],penalty,threshold))
+              _,p,t=max(eligible) if eligible else (0,0,float("inf"))
+              print("MULTI_SELECTED",json.dumps(dict(multi=multi,penalty=p,threshold=t if np.isfinite(t) else None,validation=measure(val,p,t,multi),test=measure(test,p,t,multi))),flush=True)
+              print("MULTI_DESCRIPTIVE",json.dumps(dict(multi=multi,counts=measure(test,4,5,multi))),flush=True)
+          print("LIMITATION","Known sentence reference, substitutions only. Joint two-edit search over top twelve single candidates; annotation may be incomplete, unverified is not automatically false. Multiple real annotated errors may be rare. Reused Mandarin-L1 dataset and previously trained acoustic encoder. No new neural weights, no release or Turkish validation.")
+          PY
