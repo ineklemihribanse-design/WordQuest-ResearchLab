@@ -1,0 +1,235 @@
+name: Fine-tune last acoustic encoder block and CTC head on CPU
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-ctc-encoder-finetune.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-ctc-encoder-finetune
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ONNX CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile huggingface_hub scikit-learn
+          python -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'transformers>=4.48,<5' safetensors
+      - name: Fit actual encoder parameters and compare held-out speech
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          detail=json.loads(get("resource/scores-detail.json"))
+          clean_pool=defaultdict(list); error_pool=defaultdict(list)
+          inventory=Counter()
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in detail or uid not in wavepaths or spk not in ages:continue
+              try: adult=float(ages[spk])>=18
+              except ValueError:continue
+              if not adult:continue
+              words=scores[uid].get("words",[]); dw=detail[uid].get("words",[])
+              if not words or len(words)!=len(dw):continue
+              ref=[]; all_clean=True; errors=[]; valid=True
+              for w,d in zip(words,dw):
+                  ps=[norm(q) for q in tokens(w.get("phones"))]
+                  gs=w.get("phones-accuracy",[])
+                  if not ps or len(ps)!=len(gs) or any(not isinstance(g,(int,float)) for g in gs):valid=False;break
+                  if w.get("text")!=d.get("text") or ps!=[norm(q) for q in tokens(d.get("ref-phones"))]:valid=False;break
+                  votes=d.get("phones",[])
+                  unanimous=isinstance(votes,list) and len(votes)==5 and all([norm(q) for q in tokens(v)]==ps for v in votes)
+                  if not unanimous or any(g!=2 for g in gs) or w.get("mispronunciations"):all_clean=False
+                  for pi,(p,g) in enumerate(zip(ps,gs)):
+                      if g>=.5 or p not in phone_ipa:continue
+                      labels=[norm(m.get("pronounced-phone","")) for m in w.get("mispronunciations",[]) if m.get("index")==pi and norm(m.get("canonical-phone",""))==p]
+                      if len(labels)==1 and labels[0]!=p and labels[0] in phone_ipa:errors.append((len(ref)+pi,p,labels[0]))
+                  ref.extend(ps)
+              if not valid or not ref:continue
+              split=split_of[uid]
+              if all_clean:clean_pool[split].append((uid,spk,ref));inventory[split+":unanimous_clean"]+=1
+              if split=="test" and errors:error_pool[split].append((uid,spk,ref,errors));inventory["test:explicit_error_utterances"]+=1
+          print("ADAPTER_INVENTORY",json.dumps(dict(inventory)),flush=True)
+          import torch,io
+          from transformers import Wav2Vec2ForCTC, Wav2Vec2FeatureExtractor
+          from safetensors.torch import save_file
+          torch.manual_seed(762);torch.set_num_threads(4)
+          source="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
+          revision="bdeb44780be4a327174dfe4f5aa4d7a18c970a64"
+          vocab=json.loads(Path(hf_hub_download(source,"vocab.json",revision=revision)).read_text())
+          assert vocab["[PAD]"]==41
+          assert set(vocab.values())==set(range(42))
+          model=Wav2Vec2ForCTC.from_pretrained(source,revision=revision,use_safetensors=False)
+          extractor=Wav2Vec2FeatureExtractor.from_pretrained(source,revision=revision)
+          assert model.config.vocab_size==44 and model.config.pad_token_id==41
+          assert extractor.sampling_rate==16000
+          blank=41
+          phone=lambda x:str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
+          mapping_ids=defaultdict(list)
+          for p,k in vocab.items():
+              if p not in special:mapping_ids[phone(p)].append(k)
+          unique={p:ks[0] for p,ks in mapping_ids.items() if len(ks)==1}
+          canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
+          context=dict(canonical,AH="ə",AX="ə",AO="ɑ",ZH="ʃ")
+          assert all(phone(context[k]) in unique for k in ("AH","AX","AO","ZH"))
+          def choose(rows,cap):
+              result=[];used=set()
+              for uid,spk,ref,*rest in sorted(rows,key=lambda r:hashlib.sha256(("encoder-v1:"+r[0]).encode()).hexdigest()):
+                  if spk in used or any(p not in context or phone(context[p]) not in unique for p in ref):continue
+                  result.append((uid,spk,ref,*rest));used.add(spk)
+                  if len(result)>=cap:break
+              return result
+          selected={"train":choose(clean_pool["train"],36),"test":choose(clean_pool["test"],24),"error":choose(error_pool["test"],20)}
+          print("ENCODER_SELECTION",json.dumps({k:len(v) for k,v in selected.items()}),flush=True)
+          assert len(selected["train"])>=20 and len(selected["test"])>=10 and len(selected["error"])>=10
+          assert not ({r[1] for r in selected["train"]}&{r[1] for k in ("test","error") for r in selected[k]})
+          examples=defaultdict(list)
+          for split,rows in selected.items():
+              for uid,spk,ref,*rest in rows:
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+                  if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  assert re.fullmatch(pattern,raw)
+                  x,sr=sf.read(io.BytesIO(get(raw)),dtype="float32")
+                  if x.ndim==2:x=x.mean(axis=1)
+                  if sr!=16000:
+                      g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype(np.float32)
+                  z=extractor(x,sampling_rate=16000,return_tensors="pt").input_values
+                  ids=[unique[phone(context[p])] for p in ref]
+                  frames=int(model._get_feat_extract_output_lengths(torch.tensor([z.shape[-1]]))[0])
+                  assert frames>=len(ids)+sum(a==b for a,b in zip(ids,ids[1:]))
+                  examples[split].append((z,ids,rest))
+          print("ENCODER_FEATURES",json.dumps({k:len(v) for k,v in examples.items()}),flush=True)
+          # Actual pretrained parameters, not an external logit adapter.
+          for p in model.parameters():p.requires_grad=False
+          last=model.wav2vec2.encoder.layers[-1]
+          for m in (last,model.lm_head):
+              for p in m.parameters():p.requires_grad=True
+          trainable={n:p for n,p in model.named_parameters() if p.requires_grad}
+          print("ENCODER_PARAMETERS",json.dumps(dict(trainable=sum(p.numel() for p in trainable.values()),total=sum(p.numel() for p in model.parameters()),last_block=True)),flush=True)
+          before={n:p.detach().clone() for n,p in trainable.items()}
+          # Evaluation mode disables stochastic masking/dropout, but does not
+          # disable gradients. No augmentation in this small reproducible pilot.
+          model.eval()
+          loss_fn=torch.nn.CTCLoss(blank=blank,reduction="none",zero_infinity=False)
+          def ctc(logits,ids):
+              return loss_fn(logits.log_softmax(-1).transpose(0,1),torch.tensor(ids,dtype=torch.long),torch.tensor([logits.shape[1]]),torch.tensor([len(ids)]))[0]
+          def edit(a,b):
+              row=list(range(len(b)+1))
+              for i,p in enumerate(a,1):
+                  new=[i]
+                  for j,q in enumerate(b,1):new.append(min(row[j]+1,new[-1]+1,row[j-1]+int(p!=q)))
+                  row=new
+              return row[-1]
+          @torch.no_grad()
+          def evaluate(stage):
+              errors=total=exact=0;nll=[]
+              for x,ids,_ in examples["test"]:
+                  logits=model(x).logits
+                  path=logits[0].argmax(-1).tolist()
+                  pred=[k for i,k in enumerate(path) if k!=blank and (i==0 or k!=path[i-1])]
+                  errors+=edit(ids,pred);total+=len(ids);exact+=int(ids==pred)
+                  nll.append(float(ctc(logits,ids))/len(ids))
+              print("ENCODER_CLEAN_TEST",json.dumps(dict(stage=stage,utterances=len(examples["test"]),phone_errors=errors,reference_phones=total,phone_error_rate=errors/total,exact=exact,mean_ctc_nll=float(np.mean(nll)))),flush=True)
+              counts=Counter()
+              for x,ids,rest in examples["error"]:
+                  logits=model(x).logits
+                  for pos,expected,actual in rest[0]:
+                      e=phone(canonical[expected]);a=phone(canonical[actual])
+                      if e not in unique or a not in unique or unique[e]!=ids[pos] or unique[a]==ids[pos]:continue
+                      alt=list(ids);alt[pos]=unique[a]
+                      margin=float(ctc(logits,ids)-ctc(logits,alt))
+                      if not math.isfinite(margin):continue
+                      counts["evaluated"]+=1
+                      counts["actual_preferred"]+=int(margin>0)
+                      counts["actual_preferred_margin5"]+=int(margin>5)
+              assert counts["evaluated"]>=10
+              print("ENCODER_ERROR_TEST",json.dumps(dict(stage=stage,counts=dict(counts))),flush=True)
+          evaluate("before")
+          opt=torch.optim.AdamW(trainable.values(),lr=1e-5,weight_decay=.01)
+          rng=np.random.default_rng(762)
+          for epoch in range(2):
+              losses=[]
+              for i in rng.permutation(len(examples["train"])):
+                  x,ids,_=examples["train"][i]
+                  opt.zero_grad(set_to_none=True)
+                  loss=ctc(model(x).logits,ids)/len(ids)
+                  assert torch.isfinite(loss)
+                  loss.backward()
+                  torch.nn.utils.clip_grad_norm_(trainable.values(),1.)
+                  opt.step()
+                  losses.append(float(loss.detach()))
+              print("ENCODER_EPOCH",json.dumps(dict(epoch=epoch+1,mean_loss=float(np.mean(losses)))),flush=True)
+          changed={n:float((p.detach()-before[n]).abs().max()) for n,p in trainable.items()}
+          assert any(v>0 for n,v in changed.items() if "encoder.layers" in n)
+          assert any(v>0 for n,v in changed.items() if "lm_head" in n)
+          print("ENCODER_CHANGED",json.dumps(dict(tensors=sum(v>0 for v in changed.values()),max_delta=max(changed.values()))),flush=True)
+          evaluate("after")
+          save_file({n:p.detach().cpu().contiguous() for n,p in trainable.items()},"encoder-pilot.safetensors",metadata={"base":source,"revision":revision,"experimental":"true"})
+          print("LIMITATION","Two-epoch CPU pilot, last pretrained encoder block and CTC head only. Clean supervision, folded inventory, reused Mandarin-L1 corpus test split and oracle-position error comparison. No Turkish validation, ONNX export, or Android release.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-encoder-pilot
+          path: encoder-pilot.safetensors
+          if-no-files-found: error
