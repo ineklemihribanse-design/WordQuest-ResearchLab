@@ -245,6 +245,9 @@ jobs:
           assert np.isfinite(ctc_scores(toy,[[1]],0)[0])
           assert abs(np.exp(ctc_scores(toy,[[1,1]],0))[0]-.448)<1e-10
           # Select by annotation and fixed hash only, before running acoustic inference.
+          # Smoke-test cohort accounting using duplicate utterance IDs.
+          probe=[("clean","a","s",0,None,None),("insertion","a","s",1,0,"T"),("clean","b","t",0,None,None)]
+          assert {row[1] for row in probe}=={"a","b"} and all(len(row)==6 for row in probe)
           chosen=[]; selected=Counter(); speaker_counts=Counter(); used_test=set(); used_words=set()
           for split in ("train","test"):
               for group,cap in (("insertion",200 if split=="train" else 20),("clean",240 if split=="train" else 30)):
@@ -281,7 +284,9 @@ jobs:
               except CorpusFetchError as exc:
                   unavailable[group+":"+str(exc)]+=1
           print("COHORT_FETCH",json.dumps(dict(selected=selected_json,available=len(audio_cache),unavailable=dict(unavailable),fetch_stats=dict(fetch_stats))),flush=True)
-          assert len(audio_cache)==len({uid for _,uid,_,_,_ in chosen}),"Incomplete fixed cohort; no accuracy estimate"
+          # A chosen row contains six fields, and several words may share an audio file.
+          expected_audio={row[1] for row in chosen}
+          assert set(audio_cache)==expected_audio,"Incomplete fixed cohort; no accuracy estimate"
           examples=defaultdict(list)
           # Keep only one utterance of cached acoustic logits at a time.
           previous_uid=None; previous_logp=None
@@ -348,6 +353,9 @@ jobs:
                   assert np.isfinite(features).all()
                   rows.append((features,int(gold),rank))
               examples[split_of[uid]].append(dict(group=group,rows=rows,speaker=spk))
+          assert len(examples["train"])==selected[("train","insertion")]+selected[("train","clean")]
+          assert len(examples["test"])==selected[("test","insertion")]+selected[("test","clean")]
+          print("FEATURE_EXTRACTION_COMPLETE",json.dumps({k:len(v) for k,v in examples.items()}),flush=True)
           from sklearn.preprocessing import StandardScaler
           from sklearn.linear_model import LogisticRegression
           from sklearn.pipeline import make_pipeline
