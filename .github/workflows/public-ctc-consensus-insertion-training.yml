@@ -230,21 +230,35 @@ jobs:
                       inventory[split+":insertion_votes"]+=len(ins)
               pool[split].append((uid,spk,refs,parsed))
           print("MULTITASK_LABEL_INVENTORY",json.dumps(dict(inventory)),flush=True)
-          # Allocate held-out speakers before selection; balance via caps.
-          val_speakers=set(sorted({r[1] for r in pool["train"]},key=lambda v:hashlib.sha256(("quality-val-v2:"+v).encode()).hexdigest())[:12])
-          def choose(rows,cap,per,focus=False):
-              used=Counter();out=[]
-              def severity(r):return sum(sum(bool(v[1]) for v in votes)>=3 for votes in r[3])
-              for r in sorted(rows,key=lambda r:(-min(3,severity(r)) if focus else 0,hashlib.sha256(("quality-clip-v2:"+r[0]).encode()).hexdigest())):
-                  if used[r[1]]>=per:continue
-                  out.append(r);used[r[1]]+=1
-                  if len(out)>=cap:break
-              return out
-          selected={"train":choose([r for r in pool["train"] if r[1] not in val_speakers],450,9,True),"validation":choose([r for r in pool["train"] if r[1] in val_speakers],80,7),"test":choose(pool["test"],240,5)}
-          assert len(selected["train"])>=100 and len(selected["validation"])>=25 and len(selected["test"])>=60
+          # Preserve all high-consensus insertion-positive recordings.
+          # Select validation speakers using training metadata ONLY.
+          def positives(row):return sum(sum(bool(v[1]) for v in votes)>=4 for votes in row[3])
+          def order(seed,value):return hashlib.sha256((seed+":"+value).encode()).hexdigest()
+          counts=Counter()
+          for row in pool["train"]:
+              counts[row[1]]+=positives(row)
+          positive_speakers=sorted([sp for sp,n in counts.items() if n>0],key=lambda sp:order("insertion-positive-v3",sp))
+          val_count=max(1,len(positive_speakers)//3)
+          val_speakers=set(positive_speakers[:val_count])
+          remaining=sorted({r[1] for r in pool["train"]}-val_speakers-set(positive_speakers),key=lambda sp:order("insertion-negative-v3",sp))
+          val_speakers.update(remaining[:max(0,12-len(val_speakers))])
+          def choose(rows,negative_cap,per):
+              positive=[r for r in rows if positives(r)>0]
+              negative=[];used=Counter()
+              for r in sorted(rows,key=lambda r:order("insertion-negative-clip-v3",r[0])):
+                  if positives(r)>0 or used[r[1]]>=per:continue
+                  negative.append(r);used[r[1]]+=1
+                  if len(negative)>=negative_cap:break
+              return positive+negative
+          selected={"train":choose([r for r in pool["train"] if r[1] not in val_speakers],200,5),"validation":choose([r for r in pool["train"] if r[1] in val_speakers],100,8),"test":choose(pool["test"],200,5)}
           sets={k:{r[1] for r in rows} for k,rows in selected.items()}
           assert not (sets["train"]&sets["validation"] or sets["train"]&sets["test"] or sets["validation"]&sets["test"])
-          print("MULTITASK_SELECTION",json.dumps({k:dict(rows=len(v),speakers=len(sets[k])) for k,v in selected.items()}),flush=True)
+          metadata={k:dict(rows=len(v),speakers=len(sets[k]),positive_words=sum(positives(r) for r in v),positive_speakers=len({r[1] for r in v if positives(r)>0})) for k,v in selected.items()}
+          print("INSERTION_EXPANDED_METADATA",json.dumps(metadata),flush=True)
+          Path("consensus-insertion.json").write_text(json.dumps(dict(experimental=True,release_approved=False,status="metadata_only",cohort=metadata),indent=2))
+          if any(metadata[k]["positive_words"]<n or metadata[k]["positive_speakers"]<m for k,n,m in (("train",10,5),("validation",5,3),("test",5,3))):
+              print("INSERTION_INSUFFICIENT","Not enough high-consensus positive examples in speaker-disjoint partitions; training not attempted.",flush=True)
+              raise SystemExit(0)
           import io
           from sklearn.preprocessing import StandardScaler
           from sklearn.metrics import balanced_accuracy_score, average_precision_score, mean_absolute_error
@@ -313,7 +327,9 @@ jobs:
           from sklearn.pipeline import make_pipeline
           from sklearn.metrics import average_precision_score,roc_auc_score
           x,y,g,p=data["train"];vx,vy,vg,vp=data["validation"];tx,ty,tg,tp=data["test"]
-          assert min(int(sum(y)),int(sum(vy)),int(sum(ty)))>=3,"Insufficient consensus insertion examples; no reliable model"
+          if any(int(sum(yy))<n or len(set(gg[yy==1]))<m for yy,gg,n,m in ((y,g,10,5),(vy,vg,5,3),(ty,tg,5,3))):
+              print("INSERTION_INSUFFICIENT","Too few usable positive examples after acoustic feature extraction; training not attempted.",flush=True)
+              raise SystemExit(0)
           assert not(set(g)&set(vg) or set(g)&set(tg) or set(vg)&set(tg))
           # Weight each speaker and target class, then cap rare-phone weights.
           sg=Counter(zip(g,y));pc=Counter(zip(p,y))
@@ -342,8 +358,8 @@ jobs:
               pred=m.predict_proba(tx)[:,1]
               print("CONSENSUS_INSERTION_TEST",json.dumps(dict(mode=mode,selected=mode==best,threshold=t,**report(ty,pred,t))),flush=True)
           m,t,_=models[best];scaler,clf=m
-          Path("consensus-insertion.json").write_text(json.dumps(dict(experimental=True,mode=best,threshold=t,mean=scaler.mean_.tolist(),scale=scaler.scale_.tolist(),coefficients=clf.coef_[0].tolist(),intercept=float(clf.intercept_[0]),release_approved=False),indent=2))
-          print("LIMITATION","Word-level consensus insertion presence (at least four of five annotators); zero-vote negatives only. CTC searches candidate gaps without gold positions. Word boundary attribution and exact inserted-phone identity not validated. No deletion labels, no Turkish data, no deployment. Reused Mandarin-L1 cohort.")
+          Path("consensus-insertion.json").write_text(json.dumps(dict(experimental=True,mode=best,threshold=t,cohort=metadata,positive_enriched=True,mean=scaler.mean_.tolist(),scale=scaler.scale_.tolist(),coefficients=clf.coef_[0].tolist(),intercept=float(clf.intercept_[0]),release_approved=False),indent=2))
+          print("LIMITATION","Word-level consensus insertion presence (at least four of five annotators); zero-vote negatives only. CTC searches candidate gaps without gold positions. Positive-enriched evaluation cohort; AP and precision do not estimate natural population prevalence. Word boundary attribution and exact inserted-phone identity not validated. No deletion labels, no Turkish data, no deployment. Reused Mandarin-L1 cohort.")
           PY
       - uses: actions/upload-artifact@v4
         with:
