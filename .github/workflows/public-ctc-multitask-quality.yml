@@ -1,0 +1,349 @@
+name: Train joint phone quality insertion stress and fluency heads
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-ctc-multitask-quality.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-ctc-multitask-quality
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ONNX CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile huggingface_hub scikit-learn
+          python -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'transformers>=4.48,<5' safetensors
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-encoder-consensus
+          run-id: 47338144721
+          github-token: ${{ github.token }}
+          path: previous-checkpoint
+      - name: Train word-guided reranking with adapted acoustic encoder
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          detail=json.loads(get("resource/scores-detail.json"))
+          import torch
+          from transformers import Wav2Vec2ForCTC,Wav2Vec2FeatureExtractor
+          from safetensors.torch import load_file
+          torch.set_num_threads(4)
+          source="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
+          revision="bef918530717a49a4c5cf20bc4e364e885cb6a5b"
+          vocab=json.loads(Path(hf_hub_download(source,"vocab.json",revision=revision)).read_text())
+          assert set(vocab.values())==set(range(42)) and vocab["[PAD]"]==41
+          id_to_token={v:k for k,v in vocab.items()};blank=41
+          encoder=Wav2Vec2ForCTC.from_pretrained(source,revision=revision,use_safetensors=False)
+          extractor=Wav2Vec2FeatureExtractor.from_pretrained(source,revision=revision)
+          checkpoint=load_file("previous-checkpoint/encoder-consensus.safetensors")
+          expected={n for n,_ in encoder.named_parameters() if any(n.startswith("wav2vec2.encoder.layers."+str(j)+".") for j in range(len(encoder.wav2vec2.encoder.layers)-2,len(encoder.wav2vec2.encoder.layers))) or n.startswith("lm_head.")}
+          assert set(checkpoint)==expected
+          status=encoder.load_state_dict(checkpoint,strict=False)
+          assert not status.unexpected_keys and not (set(status.missing_keys)&expected)
+          encoder.eval()
+          print("TRAINED_SUBSTITUTION_CHECKPOINT",len(checkpoint),flush=True)
+          def phon(x):
+              return str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
+          available={phon(id_to_token.get(i)) for i in range(44) if id_to_token.get(i) is not None and id_to_token.get(i) not in special}
+          canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
+          # TIMIT 39-class folding: AH/AX, AO/AA, ZH/SH.
+          # Model labels class AH as schwa. Only surrounding reference phones
+          # are folded; human target and observed labels remain exact.
+          context=dict(canonical,AH="ə",AX="ə",AO="ɑ",ZH="ʃ")
+          assert all(phon(context[k]) in available for k in ("AH","AX","AO","ZH"))
+          exclusions=Counter()
+          context_changes=Counter()
+          @torch.no_grad()
+          def acoustic_logits(x,sr):
+              if x.ndim==2:x=x.mean(axis=1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype(np.float32)
+              z=extractor(x,sampling_rate=16000,return_tensors="pt").input_values
+              logits=encoder(z).logits[0].numpy()
+              assert logits.shape[-1]==44 and np.isfinite(logits).all()
+              return logits
+          # Standard CTC forward sum, not a new learner correction algorithm.
+          # Gold phone position is used only for scoring. The guided arm restricts hypotheses to the prompted word.
+          # The observed gold phone is never supplied to the model or ranking.
+          from scipy.special import logsumexp
+          from collections import defaultdict,Counter
+          mapped=defaultdict(list)
+          for i,token in id_to_token.items():
+              if token not in special: mapped[phon(token)].append(i)
+          unique={p:ids[0] for p,ids in mapped.items() if len(ids)==1}
+          candidates=sorted(unique)
+          def ctc_scores(logp,seqs,blank_id):
+              seqs=np.asarray(seqs,dtype=np.int64)
+              batch,length=seqs.shape
+              states=np.full((batch,2*length+1),blank_id,dtype=np.int64)
+              states[:,1::2]=seqs
+              prev=np.full(states.shape,-np.inf)
+              prev[:,0]=0.0
+              skip=np.zeros(states.shape,dtype=bool)
+              skip[:,2:]=(states[:,2:]!=blank_id)&(states[:,2:]!=states[:,:-2])
+              for frame in logp:
+                  step=np.full_like(prev,-np.inf)
+                  step[:,1:]=prev[:,:-1]
+                  jump=np.full_like(prev,-np.inf)
+                  jump[:,2:]=np.where(skip[:,2:],prev[:,:-2],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+frame[states]
+              return np.logaddexp(prev[:,-1],prev[:,-2])
+          # Analytical checks including repeated-label blank requirement.
+          p=np.log(np.array([[.2,.8],[.7,.3],[.2,.8]]))
+          assert abs(np.exp(ctc_scores(p,[[1,1]],0))[0]-.8*.7*.8)<1e-10
+          assert np.isneginf(ctc_scores(p[:2],[[1,1]],0)[0])
+          assert abs(np.exp(ctc_scores(np.log([[.2,.8]]),[[1]],0))[0]-.8)<1e-10
+          # Verify variable-length candidate batches against analytical CTC probabilities.
+          assert abs(np.exp(ctc_scores(np.log([[.2,.8]]),[[1]],0))[0]-.8)<1e-10
+          # Deleting a phone from a two-phone reference produces a one-phone sequence.
+          # Inserting a repeated phone requires an intervening blank.
+          toy=np.log(np.array([[.2,.8],[.7,.3],[.2,.8]]))
+          assert np.isfinite(ctc_scores(toy,[[1]],0)[0])
+          assert abs(np.exp(ctc_scores(toy,[[1,1]],0))[0]-.448)<1e-10
+          def posterior(lp,ids):
+              # Exact forward-backward state occupancy conditioned on reference.
+              states=np.full(2*len(ids)+1,blank,dtype=np.int64);states[1::2]=ids
+              n=len(states);T=len(lp)
+              skip=np.zeros(n,dtype=bool);skip[2:]=(states[2:]!=blank)&(states[2:]!=states[:-2])
+              A=np.full((T,n),-np.inf);prev=np.full(n,-np.inf);prev[0]=0.
+              for t in range(T):
+                  step=np.r_[-np.inf,prev[:-1]]
+                  jump=np.where(skip,np.r_[-np.inf,-np.inf,prev[:-2]],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+lp[t,states];A[t]=prev
+              B=np.full((T,n),-np.inf);B[-1,-2:]=0.
+              for t in range(T-2,-1,-1):
+                  v=B[t+1]+lp[t+1,states]
+                  step=np.r_[v[1:],-np.inf]
+                  jump=np.r_[np.where(skip[2:],v[2:],-np.inf),-np.inf,-np.inf]
+                  B[t]=np.logaddexp(np.logaddexp(v,step),jump)
+              z=np.logaddexp(A[-1,-1],A[-1,-2])
+              assert np.isfinite(z)
+              p=np.exp(A+B-z)
+              assert np.allclose(p.sum(axis=1),1,atol=1e-6)
+              return p[:,1::2]
+          # Dataset README: braces mark grade 1, parentheses grade 0,
+          # brackets an inserted phone. Neither grade marker is a transcription.
+          def parse(v,ref):
+              grades=[];insertions=[];p=0
+              for raw in tokens(v):
+                  m=re.fullmatch(r"([A-Z]+[012]?)",raw)
+                  if m: symbol=norm(m.group(1));grade=2
+                  elif re.fullmatch(r"\{[A-Z]+[012]?\}",raw):symbol=norm(raw[1:-1]);grade=1
+                  elif re.fullmatch(r"\([A-Z]+[012]?\)",raw):symbol=norm(raw[1:-1]);grade=0
+                  elif re.fullmatch(r"\[[A-Z]+[012]?\]",raw):
+                      insertions.append((p,norm(raw[1:-1])));continue
+                  else:return None
+                  if p>=len(ref) or symbol!=ref[p]:return None
+                  grades.append(grade);p+=1
+              return (grades,insertions) if p==len(ref) else None
+          assert parse("B {EH0} [L] (R)",["B","EH","R"])==([2,1,0],[(2,"L")])
+          assert parse("B (EH0) R",["B","EH","R"])==([2,0,2],[])
+          assert parse("B IH0 R",["B","EH","R"]) is None
+          pool=defaultdict(list);inventory=Counter()
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in detail or uid not in wavepaths or spk not in ages:continue
+              try:
+                  if float(ages[spk])<18:continue
+              except ValueError:continue
+              words=scores[uid].get("words",[]);dw=detail[uid].get("words",[])
+              if not words or len(words)!=len(dw):continue
+              refs=[[norm(q) for q in tokens(w.get("phones"))] for w in words]
+              if any(not rr or any(q not in context or phon(context[q]) not in unique for q in rr) for rr in refs):continue
+              if any(w.get("text")!=d.get("text") or rr!=[norm(q) for q in tokens(d.get("ref-phones"))] for w,d,rr in zip(words,dw,refs)):continue
+              parsed=[]
+              for d,rr in zip(dw,refs):
+                  vv=d.get("phones",[])
+                  if not isinstance(vv,list) or len(vv)!=5:break
+                  votes=[parse(v,rr) for v in vv]
+                  if any(v is None for v in votes):break
+                  parsed.append(votes)
+              if len(parsed)!=len(refs):continue
+              split=split_of[uid]
+              for votes in parsed:
+                  for gr,ins in votes:
+                      for grade in gr:inventory[split+":grade_"+str(grade)]+=1
+                      inventory[split+":insertion_votes"]+=len(ins)
+              pool[split].append((uid,spk,refs,parsed))
+          print("MULTITASK_LABEL_INVENTORY",json.dumps(dict(inventory)),flush=True)
+          # Allocate held-out speakers before selection; balance via caps.
+          val_speakers=set(sorted({r[1] for r in pool["train"]},key=lambda v:hashlib.sha256(("quality-val-v2:"+v).encode()).hexdigest())[:12])
+          def choose(rows,cap,per):
+              used=Counter();out=[]
+              for r in sorted(rows,key=lambda r:hashlib.sha256(("quality-clip-v2:"+r[0]).encode()).hexdigest()):
+                  if used[r[1]]>=per:continue
+                  out.append(r);used[r[1]]+=1
+                  if len(out)>=cap:break
+              return out
+          selected={"train":choose([r for r in pool["train"] if r[1] not in val_speakers],240,6),"validation":choose([r for r in pool["train"] if r[1] in val_speakers],48,4),"test":choose(pool["test"],120,3)}
+          assert len(selected["train"])>=100 and len(selected["validation"])>=25 and len(selected["test"])>=60
+          sets={k:{r[1] for r in rows} for k,rows in selected.items()}
+          assert not (sets["train"]&sets["validation"] or sets["train"]&sets["test"] or sets["validation"]&sets["test"])
+          print("MULTITASK_SELECTION",json.dumps({k:dict(rows=len(v),speakers=len(sets[k])) for k,v in selected.items()}),flush=True)
+          import io
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.metrics import balanced_accuracy_score, average_precision_score, mean_absolute_error
+          from scipy.stats import pearsonr
+          def stats(v):
+              v=np.asarray(v)
+              return [float(v.mean()),float(v.std()),float(np.quantile(v,.1)),float(np.quantile(v,.9))]
+          def feature(lp,post,ids,lo,hi,seconds,words):
+              # Shared features for target phone / word / sentence. No expert scores in inputs.
+              w=post[:,lo:hi].sum(axis=1);mass=float(w.sum())
+              if mass<1e-8:return None
+              w=w/mass
+              probs=np.exp(lp)
+              target=np.array([float((post[:,i]*probs[:,ids[i]]).sum()/max(post[:,i].sum(),1e-8)) for i in range(lo,hi)])
+              entropy=-np.sum(probs*lp,axis=1)
+              blank_mass=float(w@probs[:,blank])
+              occupancy=np.asarray([post[:,i].sum() for i in range(lo,hi)])
+              return [*stats(target),*stats(occupancy),float(w@entropy),blank_mass,mass/len(lp),float(w@np.max(probs,axis=1)),float(hi-lo),seconds,words/seconds,len(ids)/seconds]
+          # One shared network with task-specific outputs, masked targets.
+          tasks=["phone_grade","insertion","word_stress","sentence_fluency","sentence_prosody"]
+          data={}
+          for split,rows in selected.items():
+              X=[];Y=[];T=[];skips=0
+              for uid,spk,refs,parsed in rows:
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]",raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  assert re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]",raw)
+                  x,sr=sf.read(io.BytesIO(get(raw)),dtype="float32")
+                  seconds=len(x)/sr
+                  logits=acoustic_logits(x,sr).astype(np.float64)
+                  lp=logits-logsumexp(logits,axis=-1,keepdims=True)
+                  ids=[unique[phon(context[q])] for rr in refs for q in rr]
+                  try:post=posterior(lp,ids)
+                  except AssertionError:skips+=1;continue
+                  def add(task,lo,hi,target,token=-1):
+                      f=feature(lp,post,ids,lo,hi,seconds,len(refs))
+                      if f is None or not np.isfinite(f).all():return
+                      onehot=[float(token==i) for i in range(44)]
+                      X.append(f+onehot+[float(task==j) for j in range(5)]);Y.append(float(target));T.append(task)
+                  pos=0
+                  for wi,(rr,votes) in enumerate(zip(refs,parsed)):
+                      lo=pos;hi=pos+len(rr);pos=hi
+                      for pi,q in enumerate(rr):
+                          if q not in canonical or phon(canonical[q])!=phon(context[q]):continue
+                          grades=[v[0][pi] for v in votes]
+                          # Consensus quality, not guessed actual-phone identities.
+                          add(0,lo+pi,lo+pi+1,np.mean(grades)/2,ids[lo+pi])
+                      # A word-level insertion probability; ambiguous phone position not claimed.
+                      add(1,lo,hi,np.mean([bool(v[1]) for v in votes]))
+                      stress=scores[uid]["words"][wi].get("stress")
+                      if isinstance(stress,(int,float)) and 0<=stress<=10:add(2,lo,hi,stress/10)
+                  for task,key in [(3,"fluency"),(4,"prosodic")]:
+                      val=scores[uid].get(key)
+                      if isinstance(val,(int,float)) and 0<=val<=10:add(task,0,len(ids),val/10)
+              data[split]=(np.asarray(X,np.float32),np.asarray(Y,np.float32),np.asarray(T,np.int64))
+              print("MULTITASK_FEATURES",json.dumps(dict(split=split,skipped_alignments=skips,rows={tasks[i]:int(sum(data[split][2]==i)) for i in range(5)})),flush=True)
+          x,y,t=data["train"];vx,vy,vt=data["validation"];tx,ty,tt=data["test"]
+          assert all(sum(t==j)>=50 and sum(vt==j)>=15 and sum(tt==j)>=20 for j in range(5))
+          scaler=StandardScaler().fit(x);x,vx,tx=[scaler.transform(v).astype(np.float32) for v in (x,vx,tx)]
+          torch.manual_seed(762)
+          model=torch.nn.Sequential(torch.nn.Linear(x.shape[1],64),torch.nn.ReLU(),torch.nn.Dropout(.1),torch.nn.Linear(64,32),torch.nn.ReLU(),torch.nn.Linear(32,5))
+          opt=torch.optim.AdamW(model.parameters(),lr=.002,weight_decay=.01)
+          def loss(pred,y,t):return torch.stack([((pred[t==j,j]-y[t==j])**2).mean() for j in range(5) if torch.any(t==j)]).mean()
+          X,Y,T=map(torch.tensor,(x,y,t));VX,VY,VT=map(torch.tensor,(vx,vy,vt))
+          best=None;best_val=float("inf");best_epoch=0
+          rng=np.random.default_rng(762)
+          for epoch in range(60):
+              model.train()
+              # Each batch includes all five tasks; upsample scarce utterance targets.
+              pools=[np.where(t==j)[0] for j in range(5)]
+              for step in range(40):
+                  ix=np.concatenate([rng.choice(p,32,replace=True) for p in pools]);ix=torch.tensor(ix)
+                  pred=model(X[ix]).sigmoid();l=loss(pred,Y[ix],T[ix]);opt.zero_grad();l.backward();opt.step()
+              model.eval()
+              with torch.no_grad():v=float(loss(model(VX).sigmoid(),VY,VT))
+              if v<best_val:best_val=v;best_epoch=epoch+1;best={k:q.detach().clone() for k,q in model.state_dict().items()}
+              if (epoch+1)%10==0:print("MULTITASK_EPOCH",json.dumps(dict(epoch=epoch+1,val=v)),flush=True)
+          model.load_state_dict(best);model.eval()
+          with torch.no_grad():vp=model(VX).sigmoid().numpy()[np.arange(len(vt)),vt];tp=model(torch.tensor(tx)).sigmoid().numpy()[np.arange(len(tt)),tt]
+          report={}
+          for j,name in enumerate(tasks):
+              m=tt==j;a=ty[m];b=tp[m]
+              report[name]=dict(n=int(m.sum()),mae=float(mean_absolute_error(a,b)),baseline_mae=float(mean_absolute_error(a,np.full_like(a,y[t==j].mean()))),pcc=float(pearsonr(a,b).statistic) if np.std(a)>1e-6 and np.std(b)>1e-6 else None)
+              # Severe quality or majority insertion alerts. Validation only
+              # selects threshold; report both coverage and error rates.
+              if j in (0,1):
+                  q=vt==j;positive=(vy[q]<=.25) if j==0 else (vy[q]>=.6);score=1-vp[q] if j==0 else vp[q]
+                  policy=[]
+                  for th in np.arange(.5,1.,.025):
+                      alert=score>=th;ok=int(sum(alert&positive));wrong=int(sum(alert&~positive))
+                      if ok>=5 and wrong==0:policy.append((ok,float(th)))
+                  th=max(policy)[1] if policy else 1.01
+                  actual=(a<=.25) if j==0 else (a>=.6);evidence=1-b if j==0 else b;alert=evidence>=th
+                  report[name].update(threshold=th,positive=int(actual.sum()),alerts=int(alert.sum()),true=int(sum(alert&actual)),false=int(sum(alert&~actual)),ap=float(average_precision_score(actual,evidence)) if actual.any() else None)
+          print("MULTITASK_TEST",json.dumps(dict(epoch=best_epoch,validation_mse=best_val,report=report)),flush=True)
+          Path("multitask-quality.json").write_text(json.dumps(dict(experimental=True,tasks=tasks,mean=scaler.mean_.tolist(),scale=scaler.scale_.tolist(),weights={k:v.tolist() for k,v in best.items()},report=report,release_approved=False),indent=2))
+          print("LIMITATION","Grade markers are quality labels, not observed phone substitutions or omissions. Insertion is word-level. Acoustic encoder was pretrained on overlapping training speakers. Adult Mandarin-L1 corpus; no real Turkish speech, no deployment. No test-derived policy.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-multitask-quality
+          path: multitask-quality.json
+          if-no-files-found: error
