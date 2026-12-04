@@ -1,0 +1,164 @@
+name: Public Sherpa half-storage waveform fidelity audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-sherpa-half-fidelity.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-sherpa-half-fidelity
+  cancel-in-progress: true
+jobs:
+  tts:
+    name: Sherpa Android-compatible model format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONNX_PROVIDER: CPUExecutionProvider
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'kokoro-onnx==0.6.1' soundfile 'sherpa-onnx==2.0.3' huggingface_hub
+      - name: Fetch public Sherpa Kokoro INT8 package
+        env:
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          import hashlib,json
+          repo="csukuangfj/kokoro-int8-multi-lang-v1_0"
+          revision=HfApi().model_info(repo,revision="2a36069").sha
+          root=Path(snapshot_download(repo_id=repo,revision=revision,local_dir="sherpa-model",allow_patterns=["model.int8.onnx","voices.bin","tokens.txt","espeak-ng-data/**","lexicon-us-en.txt","lexicon-gb-en.txt","LICENSE"]))
+          hashes={}
+          for name in ("model.int8.onnx","voices.bin","tokens.txt","lexicon-us-en.txt","lexicon-gb-en.txt"):
+              p=root/name
+              with p.open("rb") as f: hashes[name]=hashlib.file_digest(f,"sha256").hexdigest()
+          assert (root/"espeak-ng-data").is_dir()
+          print("SHERPA_ASSETS",json.dumps(dict(revision=revision,hashes=hashes)),flush=True)
+          PY
+      - name: Fetch official Sherpa FP32 and pack eligible weights as FP16 storage
+        env:
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          python -m pip install onnx onnxconverter-common
+          python - <<'PY'
+          from huggingface_hub import HfApi,hf_hub_download
+          from pathlib import Path
+          import onnx,hashlib,json
+          from onnxconverter_common import float16
+          api=HfApi()
+          repo="csukuangfj/kokoro-multi-lang-v1_0"
+          rev=api.model_info(repo,revision="f7b96bb").sha
+          for name in ("voices.bin","tokens.txt","lexicon-us-en.txt","lexicon-gb-en.txt"):
+              f=Path(hf_hub_download(repo,name,revision=rev))
+              assert f.read_bytes()==(Path("sherpa-model")/name).read_bytes(),name
+          p=Path(hf_hub_download(repo,"model.onnx",revision=rev))
+          model=onnx.load(p)
+          print("FLOAT_MODEL",json.dumps(dict(revision=rev,sha256=hashlib.sha256(p.read_bytes()).hexdigest(),bytes=p.stat().st_size)),flush=True)
+          import shutil
+          shutil.copyfile(p,"fp32.onnx")
+          import numpy as np
+          from onnx import numpy_helper,helper,TensorProto
+          # Keep all operator input/output types FP32. Only eligible floating
+          # initializers are stored in half precision, with explicit Cast nodes.
+          # Never convert control-flow bodies or public model inputs.
+          g=model.graph
+          used={v.name for v in list(g.input)+list(g.output)+list(g.value_info)+list(g.initializer)}
+          used.update(n for node in g.node for n in list(node.input)+list(node.output))
+          protected={v.name for v in g.input}|{v.name for v in g.output}
+          casts=[]; replaced=[]; untouched=[]; total=0
+          for i,tensor in enumerate(g.initializer):
+              if tensor.data_type!=TensorProto.FLOAT or tensor.name in protected or np.prod(tensor.dims)<4096:
+                  untouched.append(tensor);continue
+              arr=numpy_helper.to_array(tensor)
+              if not np.isfinite(arr).all() or np.max(np.abs(arr))>65504:
+                  untouched.append(tensor);continue
+              half=arr.astype(np.float16)
+              back=half.astype(np.float32)
+              # Reject weights with excessive underflow or relative L2 error.
+              norm=float(np.linalg.norm(arr.astype(np.float64).ravel()))
+              err=float(np.linalg.norm((back-arr).astype(np.float64).ravel()))/max(norm,1e-20)
+              if err>0.001:
+                  untouched.append(tensor);continue
+              name="wq_storage_half_"+str(i)
+              if name in used:raise RuntimeError("Graph name collision")
+              used.add(name)
+              replaced.append(numpy_helper.from_array(half,name=name))
+              casts.append(helper.make_node("Cast",[name],[tensor.name],to=TensorProto.FLOAT))
+              total+=arr.nbytes
+          assert casts and total>0
+          nodes=list(g.node)
+          del g.initializer[:];g.initializer.extend(untouched+replaced)
+          del g.node[:];g.node.extend(casts+nodes)
+          onnx.checker.check_model(model)
+          onnx.save(model,"half-storage.onnx")
+          size=Path("half-storage.onnx").stat().st_size
+          print("HALF_STORAGE",json.dumps(dict(converted=len(casts),original_weight_bytes=total,original_model_bytes=p.stat().st_size,packed_bytes=size)),flush=True)
+          assert size<p.stat().st_size*0.8,"Storage reduction insufficient"
+          PY
+      - name: Compare full and compressed weights on fixed English utterances
+        run: |
+          python - <<'PY'
+          import json,time,statistics,gc
+          from collections import defaultdict
+          import numpy as np
+          import sherpa_onnx
+          root="sherpa-model/"
+          texts=[
+              "Hello! How are you today?",
+              "The ship is not the same as the sheep.",
+              "Three trees grow near the river.",
+              "I thought that they would arrive on Thursday.",
+              "Would you like to practice your pronunciation?",
+              "Please read the following sentence, then try again.",
+              "She sells seashells by the seashore.",
+              "A little red bird flew over the quiet garden.",
+              "You pronounced the first word correctly. Now listen carefully to the second word.",
+              "The weather was beautiful, so we decided to walk to the library instead of taking the bus."
+          ]
+          def generate(path,sid,accent):
+              cfg=sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(model=path,voices=root+"voices.bin",tokens=root+"tokens.txt",data_dir=root+"espeak-ng-data",lexicon=root+"lexicon-"+accent+"-en.txt"),num_threads=4,provider="cpu",debug=False),max_num_sentences=1)
+              assert cfg.validate()
+              engine=sherpa_onnx.OfflineTts(cfg)
+              engine.generate("Warm up.",sid=sid,speed=1.0)
+              out=[]
+              for txt in texts:
+                  t=time.perf_counter()
+                  audio=engine.generate(txt,sid=sid,speed=1.0)
+                  x=np.asarray(audio.samples,dtype=np.float64)
+                  assert audio.sample_rate==24000 and len(x)>100 and np.isfinite(x).all()
+                  assert np.mean(x*x)>1e-7 and np.mean(np.abs(x)>=.98)<.03
+                  out.append((x,time.perf_counter()-t))
+              del engine;gc.collect()
+              return out
+          # Compare waveform and time structure; this does not measure human naturalness.
+          def spec(x):
+              n=512;hop=120
+              x=np.pad(x,(n//2,n//2))
+              windows=np.lib.stride_tricks.sliding_window_view(x,n)[::hop]
+              return 20*np.log10(np.maximum(np.abs(np.fft.rfft(windows*np.hanning(n))),1e-4))
+          for voice,sid,accent in [("Nicole",6,"us"),("Emma",21,"gb")]:
+              reference=generate("fp32.onnx",sid,accent)
+              packed=generate("half-storage.onnx",sid,accent)
+              scores=[]
+              for (x,t),(y,u) in zip(reference,packed):
+                  n=min(len(x),len(y))
+                  xx=x[:n]; yy=y[:n]
+                  corr=float(np.dot(xx,yy)/max(np.linalg.norm(xx)*np.linalg.norm(yy),1e-20))
+                  a=spec(xx); b=spec(yy)
+                  spectral=float(np.sqrt(np.mean((a-b)**2)))
+                  ratio=abs(len(x)-len(y))/len(x)
+                  rms_db=20*np.log10(max(np.sqrt(np.mean(yy*yy)),1e-12)/max(np.sqrt(np.mean(xx*xx)),1e-12))
+                  scores.append(dict(duration_relative_error=ratio,waveform_correlation=corr,log_spectral_rmse_db=spectral,rms_change_db=float(rms_db),fp32_rtf=t/(len(x)/24000),packed_rtf=u/(len(y)/24000)))
+              print("FIDELITY_RESULT",json.dumps(dict(voice=voice,count=len(scores),median_correlation=statistics.median(v["waveform_correlation"] for v in scores),min_correlation=min(v["waveform_correlation"] for v in scores),max_duration_relative_error=max(v["duration_relative_error"] for v in scores),median_spectral_rmse_db=statistics.median(v["log_spectral_rmse_db"] for v in scores),max_abs_rms_change_db=max(abs(v["rms_change_db"]) for v in scores),fp32_median_rtf=statistics.median(v["fp32_rtf"] for v in scores),packed_median_rtf=statistics.median(v["packed_rtf"] for v in scores))),flush=True)
+              assert len(scores)==len(texts)
+          print("LIMITATION","Objective paired waveform diagnostics only. Timing shifts can reduce correlation even for perceptually similar audio. No listening panel, pronunciation score, device validation, or APK.")
+          PY
