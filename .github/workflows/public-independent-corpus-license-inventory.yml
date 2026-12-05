@@ -1,0 +1,67 @@
+name: Inventory independent annotated speech corpora without ingesting restricted audio
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-independent-corpus-license-inventory.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests beautifulsoup4
+      - run: |
+          python - <<'PY'
+          import json,re,requests
+          from pathlib import Path
+          from collections import Counter
+          from bs4 import BeautifulSoup
+          s=requests.Session()
+          s.headers["User-Agent"]="WordQuest public corpus metadata audit"
+          report={}
+          try:
+              r=s.get("https://api.osf.io/v2/nodes/yh23d/files/",timeout=30);r.raise_for_status()
+              providers=r.json()["data"]
+              queue=[x["relationships"]["files"]["links"]["related"]["href"] for x in providers if "files" in x.get("relationships",{})]
+              seen=set();types=Counter();turkish=Counter();folders=0
+              while queue and len(seen)<100:
+                  u=queue.pop(0)
+                  if u in seen:continue
+                  seen.add(u)
+                  r=s.get(u,timeout=30);r.raise_for_status();j=r.json()
+                  for x in j.get("data",[]):
+                      a=x["attributes"];name=a.get("name","")
+                      if a.get("kind")=="folder":
+                          folders+=1
+                          link=x.get("relationships",{}).get("files",{}).get("links",{}).get("related",{})
+                          if isinstance(link,dict) and link.get("href"):queue.append(link["href"])
+                      else:
+                          ext=Path(name).suffix.lower()
+                          types[ext]+=1
+                          if re.search(r"turkish[ _-]*[0-9]+",name,re.I):turkish[ext]+=1
+                  if j.get("links",{}).get("next"):queue.append(j["links"]["next"])
+              report["speech_accent_archive"]=dict(status="partial" if queue else "complete",license="CC BY-NC-SA 4.0",metadata_pages=len(seen),folders=folders,file_types=dict(types),turkish_filename_matches=dict(turkish),audio_downloaded=False,allowed_for_product=False,annotation_content_verified=False)
+          except Exception as e:
+              report["speech_accent_archive"]=dict(status="blocked",error=type(e).__name__,license="CC BY-NC-SA 4.0",audio_downloaded=False,allowed_for_product=False)
+          try:
+              r=s.get("https://zenodo.org/api/records/20365864",timeout=30);r.raise_for_status();z=r.json()
+              md=z.get("metadata",{});lic=md.get("license",{})
+              if isinstance(lic,dict):lic=lic.get("id")
+              entries=[dict(name=f.get("key"),bytes=f.get("size"),checksum=f.get("checksum")) for f in z.get("files",[])]
+              report["mrpl2"]=dict(status="metadata_available",record=20365864,license=lic,files=entries,audio_downloaded=False,turkish_l1_present=False,scope="Potential independent multi-L1 error benchmark only; no Turkish validation claim.")
+          except Exception as e:
+              report["mrpl2"]=dict(status="blocked",error=type(e).__name__,audio_downloaded=False)
+          report["limitations"]="OSF filename matches are not verified adult speaker or expert annotation counts. Restricted archive metadata only, no training/evaluation. MRPL2 license and actual archive content require review before ingest. No private identifiers or audio exported."
+          print("INDEPENDENT_CORPUS_INVENTORY",json.dumps(report),flush=True)
+          Path("independent-corpus-inventory.json").write_text(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: independent-corpus-inventory
+          path: independent-corpus-inventory.json
+          retention-days: 7
