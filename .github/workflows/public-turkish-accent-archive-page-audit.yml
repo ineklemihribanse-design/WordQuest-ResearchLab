@@ -1,0 +1,63 @@
+name: Audit public Turkish accent archive sample pages for adult annotated recording availability
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-turkish-accent-archive-page-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests beautifulsoup4
+      - run: |
+          python - <<'PY'
+          import json,re,time
+          from collections import Counter
+          from urllib.parse import urljoin,urlparse
+          from pathlib import Path
+          import requests
+          from bs4 import BeautifulSoup
+          base="https://accent.gmu.edu/language/turkish/"
+          s=requests.Session()
+          s.headers["User-Agent"]="WordQuest corpus availability metadata check"
+          r=s.get(base,timeout=20);r.raise_for_status()
+          soup=BeautifulSoup(r.text,"html.parser")
+          pages=set()
+          for a in soup.find_all("a",href=True):
+              u=urljoin(base,a["href"])
+              if urlparse(u).hostname=="accent.gmu.edu" and re.fullmatch(r"/samples/turkish[0-9]+/?",urlparse(u).path):pages.add(u)
+          c=Counter()
+          for u in sorted(pages):
+              try:
+                  r=s.get(u,timeout=20);r.raise_for_status();p=BeautifulSoup(r.text,"html.parser")
+                  c["pages_accessible"]+=1
+                  meta={}
+                  for tr in p.find_all("tr"):
+                      cells=tr.find_all(["td","th"])
+                      if len(cells)==2:meta[cells[0].get_text(" ",strip=True).casefold()]=cells[1].get_text(" ",strip=True)
+                  age=re.match(r"([0-9]+)",meta.get("age, sex",""))
+                  if meta.get("native language","").casefold()!="turkish":c["excluded_l1"]+=1;continue
+                  if not age or int(age.group(1))<18:c["excluded_age"]+=1;continue
+                  c["adult_turkish"]+=1
+                  heading=any("ipa transcription" in h.get_text(" ",strip=True).casefold() for h in p.find_all(["h2","h3","h4"]))
+                  has_audio=bool(p.find("audio") or p.find("source",src=True) or any(re.search(r"[.]mp3(?:$|[?])",a.get("href",""),re.I) for a in p.find_all("a")))
+                  c["ipa_heading"]+=int(heading)
+                  c["audio_element_or_link"]+=int(has_audio)
+                  c["adult_ipa_and_audio"]+=int(heading and has_audio)
+              except requests.RequestException:c["page_access_failed"]+=1
+              time.sleep(.2)
+          report=dict(source=base,license="CC BY-NC-SA 4.0",scope="metadata only, separate research eligibility",listed_pages=len(pages),counts=dict(c),audio_downloaded=False,transcription_exported=False,training_performed=False,product_approved=False,limitations="IPA heading and audio element are availability indicators only. Not an expert error-label benchmark; acceptable variants and annotation coverage need review. No individual metadata exported. No restricted archive access or bypass.")
+          print("TURKISH_ARCHIVE_PAGE_AUDIT",json.dumps(report),flush=True)
+          Path("turkish-accent-archive-page-audit.json").write_text(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: turkish-accent-archive-page-audit
+          path: turkish-accent-archive-page-audit.json
+          retention-days: 7
