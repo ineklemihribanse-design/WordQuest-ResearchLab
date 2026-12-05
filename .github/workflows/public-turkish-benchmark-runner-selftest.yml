@@ -1,0 +1,22 @@
+name: Test private Turkish benchmark software without voice data
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-turkish-benchmark-runner-selftest.yml','research/run_private_turkish_phone_benchmark.py','research/validate_private_phoneme_manifest.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m py_compile research/run_private_turkish_phone_benchmark.py research/validate_private_phoneme_manifest.py
+          python research/validate_private_phoneme_manifest.py --self-test
+          python research/run_private_turkish_phone_benchmark.py --self-test
+          echo "BENCHMARK_SOFTWARE_ONLY: no human audio, no model accuracy or release claim"
