@@ -1,0 +1,72 @@
+name: SpeechData real licensed corpus audio quality intake
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-speechdata-real-intake.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate real adult training WAVs with SpeechData quality gate
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,sys,urllib.request,wave,array,concurrent.futures
+          from collections import Counter
+          sys.path.insert(0,"research/speechdata")
+          from segment_audio import quality
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          def get(path):
+              with urllib.request.urlopen(base+path,timeout=25) as r:return r.read()
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          # Public CC BY 4.0 SpeechOcean762, not a Turkish L1 corpus.
+          train=mapping("train/utt2spk");test=mapping("test/utt2spk")
+          assert not set(train.values())&set(test.values())
+          ages=mapping("train/spk2age");paths=mapping("train/wav.scp")
+          scores=json.loads(get("resource/scores.json"))
+          count=Counter();pool=[];used=Counter()
+          for uid in sorted(train,key=lambda v:hashlib.sha256(("intake-v1:"+v).encode()).hexdigest()):
+              sp=train[uid]
+              try:adult=float(ages[sp])>=18
+              except (KeyError,ValueError):continue
+              if not adult or uid not in scores or uid not in paths:continue
+              if used[sp]>=2:continue
+              pool.append((uid,sp));used[sp]+=1
+              if len(pool)>=80:break
+          assert len(pool)>=30 and len(used)>=15
+          import re
+          def inspect(item):
+              uid,sp=item
+              raw=paths[uid].strip().removeprefix("../").removeprefix("./")
+              pat=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+              if not re.fullmatch(pat,raw):raw="WAVE/SPEAKER"+sp+"/"+uid+".WAV"
+              if not re.fullmatch(pat,raw):return ("invalid_path",0.,0)
+              try:
+                  with wave.open(io.BytesIO(get(raw)),"rb") as f:
+                      if f.getframerate()!=16000 or f.getsampwidth()!=2 or f.getnchannels()!=1 or f.getcomptype()!="NONE":return ("unsupported_format",0.,0)
+                      if f.getnframes()>128000:return ("too_long",0.,0)
+                      pcm=array.array("h",f.readframes(f.getnframes()))
+                      if sys.byteorder!="little":pcm.byteswap()
+                  q=quality(pcm,16000)
+                  return ("reviewable" if q["status"]=="review" else "quality_rejected",q["duration_seconds"],len(scores[uid].get("words",[])))
+              except Exception:return ("fetch_or_decode_failed",0.,0)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:out=list(ex.map(inspect,pool))
+          for reason,_,_ in out:count[reason]+=1
+          report=dict(source="SpeechOcean762",revision=rev,split="train",adult_metadata_only=True,attempted=len(pool),
+                      sampled_speakers=len(used),counts=dict(count),reviewable_seconds=sum(d for k,d,_ in out if k=="reviewable"),
+                      reviewable_word_references=sum(n for k,_,n in out if k=="reviewable"),
+                      natural_turkish_error_labels=False,raw_audio_exported=False,training_performed=False,release_approved=False)
+          print("SPEECHDATA_REAL_INTAKE",json.dumps(report),flush=True)
+          assert count["reviewable"]>=10,"insufficient reviewable real audio; no integration success"
+          PY
