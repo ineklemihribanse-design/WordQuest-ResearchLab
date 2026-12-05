@@ -1,0 +1,345 @@
+name: High priority word stress screening with lexical stress and speaker-relative prominence
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-ctc-stage75-stress-relative-prominence.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-ctc-stage75-stress-relative-prominence
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ONNX CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile huggingface_hub scikit-learn praat-parselmouth
+          python -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'transformers>=4.48,<5' safetensors
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-encoder-phone-balanced
+          run-id: 47407499651
+          github-token: ${{ github.token }}
+          path: previous-checkpoint
+      - name: Train aligned word stress regressors on expert ratings
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          detail=json.loads(get("resource/scores-detail.json"))
+          clean_pool=defaultdict(list); error_pool=defaultdict(list); consensus_pool=[]; near_clean_pool=[]
+          inventory=Counter()
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in detail or uid not in wavepaths or spk not in ages:continue
+              try: adult=float(ages[spk])>=18
+              except ValueError:continue
+              if not adult:continue
+              words=scores[uid].get("words",[]); dw=detail[uid].get("words",[])
+              if not words or len(words)!=len(dw):continue
+              ref=[]; spoken=[]; consensus_valid=True; all_clean=True; near_clean=True; errors=[]; valid=True
+              for w,d in zip(words,dw):
+                  ps=[norm(q) for q in tokens(w.get("phones"))]
+                  gs=w.get("phones-accuracy",[])
+                  if not ps or len(ps)!=len(gs) or any(not isinstance(g,(int,float)) for g in gs):valid=False;break
+                  if w.get("text")!=d.get("text") or ps!=[norm(q) for q in tokens(d.get("ref-phones"))]:valid=False;break
+                  votes=d.get("phones",[])
+                  unanimous=isinstance(votes,list) and len(votes)==5 and all([norm(q) for q in tokens(v)]==ps for v in votes)
+                  if not unanimous or any(g!=2 for g in gs) or w.get("mispronunciations"):all_clean=False
+                  if not isinstance(votes,list) or len(votes)!=5 or sum([norm(q) for q in tokens(v)]==ps for v in votes)<4 or w.get("mispronunciations"):near_clean=False
+                  # Use actual observed expert sequences, not expected text.
+                  # Require at least four of five transcribers to agree on
+                  # the entire word sequence, including insertions/deletions.
+                  if isinstance(votes,list) and len(votes)==5:
+                      vote_counts=Counter(tuple(norm(q) for q in tokens(v)) for v in votes)
+                      actual,n=vote_counts.most_common(1)[0]
+                      if n>=4 and actual:spoken.extend(actual)
+                      else:consensus_valid=False
+                  else:consensus_valid=False
+                  for pi,(p,g) in enumerate(zip(ps,gs)):
+                      if g>=.5 or p not in phone_ipa:continue
+                      labels=[norm(m.get("pronounced-phone","")) for m in w.get("mispronunciations",[]) if m.get("index")==pi and norm(m.get("canonical-phone",""))==p]
+                      if len(labels)==1 and labels[0]!=p and labels[0] in phone_ipa:errors.append((len(ref)+pi,p,labels[0]))
+                  ref.extend(ps)
+              if not valid or not ref:continue
+              split=split_of[uid]
+              if all_clean:clean_pool[split].append((uid,spk,ref));inventory[split+":unanimous_clean"]+=1
+              if errors:error_pool[split].append((uid,spk,ref,errors));inventory[split+":explicit_error_utterances"]+=1
+              if split=="train" and near_clean and not all_clean:near_clean_pool.append((uid,spk,ref))
+              if split=="train" and consensus_valid and spoken and not all_clean:
+                  consensus_pool.append((uid,spk,spoken))
+                  inventory["train:expert_consensus_non_strict"]+=1
+                  inventory["train:consensus_differs_from_reference"]+=int(spoken!=ref)
+          print("ADAPTER_INVENTORY",json.dumps(dict(inventory)),flush=True)
+          import torch,io
+          from transformers import Wav2Vec2ForCTC, Wav2Vec2FeatureExtractor
+          from safetensors.torch import save_file
+          torch.manual_seed(762);torch.set_num_threads(4)
+          source="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
+          revision="bef918530717a49a4c5cf20bc4e364e885cb6a5b"
+          vocab=json.loads(Path(hf_hub_download(source,"vocab.json",revision=revision)).read_text())
+          assert vocab["[PAD]"]==41
+          assert set(vocab.values())==set(range(42))
+          # Match the same verified vocabulary revision as the ONNX experiments.
+          print("ENCODER_VOCAB",json.dumps(dict(revision=revision,vocab=vocab),ensure_ascii=False),flush=True)
+          model=Wav2Vec2ForCTC.from_pretrained(source,revision=revision,use_safetensors=False)
+          extractor=Wav2Vec2FeatureExtractor.from_pretrained(source,revision=revision)
+          assert model.config.vocab_size==44 and model.config.pad_token_id==41
+          assert extractor.sampling_rate==16000
+          blank=41
+          phone=lambda x:str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
+          mapping_ids=defaultdict(list)
+          for p,k in vocab.items():
+              if p not in special:mapping_ids[phone(p)].append(k)
+          unique={p:ks[0] for p,ks in mapping_ids.items() if len(ks)==1}
+          canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
+          context=dict(canonical,AH="ə",AX="ə",AO="ɑ",ZH="ʃ")
+          missing={k:phone(context[k]) for k in ("AH","AX","AO","ZH") if phone(context[k]) not in unique}
+          assert not missing, f"Unsupported required mappings: {missing}"
+          def choose(rows,cap,per_speaker=1):
+              result=[];used=Counter()
+              for uid,spk,ref,*rest in sorted(rows,key=lambda r:hashlib.sha256(("encoder-v1:"+r[0]).encode()).hexdigest()):
+                  if used[spk]>=per_speaker or any(p not in context or phone(context[p]) not in unique for p in ref):continue
+                  result.append((uid,spk,ref,*rest));used[spk]+=1
+                  if len(result)>=cap:break
+              return result
+          # Reuse the original held-out validation speakers. No test records enter
+          # training; the frozen encoder may have seen other training speakers.
+          old_val=choose(clean_pool["train"],6)+choose(error_pool["train"],10)
+          val_speakers={r[1] for r in old_val}
+          pool=defaultdict(list)
+          vowels={"AA","AE","AH","AO","AW","AY","EH","ER","EY","IH","IY","OW","OY","UH","UW"}
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in wavepaths or spk not in ages:continue
+              try:
+                  if float(ages[spk])<18:continue
+              except (ValueError,TypeError):continue
+              ref=[];targets=[];valid=True
+              for w in scores[uid].get("words",[]):
+                  ps=[norm(q) for q in tokens(w.get("phones"))]
+                  if not ps or any(p not in context or phone(context[p]) not in unique for p in ps):
+                      valid=False;break
+                  rating=w.get("stress");positions=[len(ref)+i for i,p in enumerate(ps) if p in vowels]
+                  if isinstance(rating,(int,float)) and 0<=rating<=10 and len(positions)>=2:
+                      raw=tokens(w.get("phones"))
+                      primary=[len(ref)+i for i,p in enumerate(raw) if norm(p) in vowels and str(p).endswith("1")]
+                      secondary=[len(ref)+i for i,p in enumerate(raw) if norm(p) in vowels and str(p).endswith("2")]
+                      targets.append((len(ref),len(ref)+len(ps),positions,float(rating),primary,secondary))
+                  ref.extend(ps)
+              if valid and targets:
+                  split="test" if split_of[uid]=="test" else "validation" if spk in val_speakers else "train"
+                  pool[split].append((uid,spk,ref,targets))
+          selected={}
+          for split,rows in pool.items():
+              used=Counter();picked=[]
+              # Enrich training and validation for low expert scores; leave test sampling unchanged.
+              for row in sorted(rows,key=lambda r:(not any(t[3]<=7 for t in r[3]) if split!="test" else False,hashlib.sha256(("word-stress-aligned:"+r[0]).encode()).hexdigest())):
+                  if used[row[1]]>=5:continue
+                  picked.append(row);used[row[1]]+=1
+                  if len(picked)>=(220 if split=="train" else 110):break
+              selected[split]=picked
+          assert set(selected)=={"train","validation","test"}
+          groups=[{r[1] for r in selected[k]} for k in ("train","validation","test")]
+          assert not any(groups[i]&groups[j] for i in range(3) for j in range(i))
+          print("STRESS_COHORT",json.dumps({k:dict(recordings=len(v),speakers=len({r[1] for r in v})) for k,v in selected.items()}),flush=True)
+          from safetensors.torch import load_file
+          from scipy.special import logsumexp
+          checkpoint=load_file("previous-checkpoint/encoder-phone-balanced.safetensors")
+          expected={n for n,_ in model.named_parameters() if n.startswith("lm_head.") or any(n.startswith("wav2vec2.encoder.layers."+str(i)+".") for i in range(len(model.wav2vec2.encoder.layers)-4,len(model.wav2vec2.encoder.layers)))}
+          assert set(checkpoint)==expected
+          state=model.load_state_dict(checkpoint,strict=False)
+          assert not state.unexpected_keys and not(set(state.missing_keys)&expected)
+          model.eval()
+          for p in model.parameters():p.requires_grad=False
+          def occupancy(lp,ids):
+              states=np.full(2*len(ids)+1,blank,dtype=np.int64);states[1::2]=ids
+              n=len(states);T=len(lp)
+              skip=np.zeros(n,dtype=bool);skip[2:]=(states[2:]!=blank)&(states[2:]!=states[:-2])
+              A=np.full((T,n),-np.inf);prev=np.full(n,-np.inf);prev[0]=0.
+              for t in range(T):
+                  prev=np.logaddexp(np.logaddexp(prev,np.r_[-np.inf,prev[:-1]]),np.where(skip,np.r_[-np.inf,-np.inf,prev[:-2]],-np.inf))+lp[t,states]
+                  A[t]=prev
+              B=np.full((T,n),-np.inf);B[-1,-2:]=0.
+              for t in range(T-2,-1,-1):
+                  v=B[t+1]+lp[t+1,states]
+                  B[t]=np.logaddexp(np.logaddexp(v,np.r_[v[1:],-np.inf]),np.r_[np.where(skip[2:],v[2:],-np.inf),-np.inf,-np.inf])
+              z=np.logaddexp(A[-1,-1],A[-1,-2])
+              if not np.isfinite(z):return None
+              p=np.exp(A+B-z)
+              assert np.allclose(p.sum(axis=1),1.,atol=1e-5)
+              return p[:,1::2]
+          import parselmouth
+          data=defaultdict(list);coverage=defaultdict(Counter)
+          def local_features(x,post,lo,hi,vowels,primary,secondary):
+              if post is None:return None
+              # CTC posterior is a model alignment, not a manually measured boundary.
+              anchor=np.argmax(post[:,lo:hi],axis=0)*320+200
+              if np.any(np.diff(anchor)<0):return None
+              centers=[int(anchor[p-lo]) for p in vowels]
+              if len(set(centers))<len(centers):return None
+              win=[]
+              for p,center in zip(vowels,centers):
+                  w=post[:,p];mass=float(w.sum())
+                  if mass<=0 or w.max()<.2:return None
+                  left=max(0,center-640);right=min(len(x),center+640)
+                  seg=x[left:right]
+                  if len(seg)<640:return None
+                  rms=float(np.sqrt(np.mean(seg.astype(float)**2)+1e-12))
+                  snd=parselmouth.Sound(seg.astype(float),sampling_frequency=16000)
+                  f0=snd.to_pitch(time_step=.01,pitch_floor=65,pitch_ceiling=550).selected_array["frequency"]
+                  voiced=f0[f0>0]
+                  win.append([float(np.log(mass)),float(np.log(rms)),float(np.log(np.median(voiced))) if len(voiced) else np.nan])
+              z=np.asarray(win);valid=np.isfinite(z[:,2])
+              rel=z[:,:2]-np.mean(z[:,:2],axis=0)
+              pitch=z[valid,2];pitch=pitch-np.mean(pitch) if len(pitch) else pitch
+              # Relative duration, energy and pitch across vowels in this word.
+              f=[float(hi-lo),float(len(vowels)),float(max(320,anchor[-1]-anchor[0])/16000)]
+              for col in rel.T:f.extend([float(np.std(col)),float(np.ptp(col)),float(col[0]),float(col[-1])])
+              f.extend([float(valid.mean()),float(np.std(pitch)) if len(pitch) else 0.,float(np.ptp(pitch)) if len(pitch) else 0.])
+              # Word-relative acoustic prominence conditioned on lexical
+              # stress only if the source reference supplies stress digits.
+              # Never infer a gold stressed syllable from the expert rating.
+              primary_idx=[i for i,p in enumerate(vowels) if p in primary]
+              other_idx=[i for i,p in enumerate(vowels) if p not in primary and p not in secondary]
+              known=len(primary_idx)==1 and bool(other_idx)
+              delta=[]
+              for j in range(3):
+                  if known and np.isfinite(z[primary_idx[0],j]):
+                      others=z[other_idx,j];others=others[np.isfinite(others)]
+                      delta.extend([float(z[primary_idx[0],j]-np.mean(others)) if len(others) else 0.,float(len(others)>0)])
+                  else:delta.extend([0.,0.])
+              f.extend([float(known),*delta])
+              return f if np.isfinite(f).all() else None
+          with torch.no_grad():
+              for split,rows in selected.items():
+                  for uid,spk,ref,targets in rows:
+                      raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                      pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+                      if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                      assert re.fullmatch(pattern,raw)
+                      x,sr=sf.read(io.BytesIO(get(raw)),dtype="float32")
+                      if x.ndim==2:x=x.mean(axis=1)
+                      if sr!=16000:
+                          g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype(np.float32)
+                      z=extractor(x,sampling_rate=16000,return_tensors="pt").input_values
+                      ids=[unique[phone(context[p])] for p in ref]
+                      logits=model(z).logits[0].cpu().numpy().astype(np.float64)
+                      lp=logits-logsumexp(logits,axis=-1,keepdims=True)
+                      post=occupancy(lp,ids)
+                      for lo,hi,positions,rating,primary,secondary in targets:
+                          coverage[split]["total"]+=1
+                          feat=local_features(x,post,lo,hi,positions,primary,secondary)
+                          if feat is None:continue
+                          coverage[split]["retained"]+=1;data[split].append((feat,rating,spk))
+                  print("WORD_STRESS_COVERAGE",json.dumps(dict(split=split,**coverage[split])),flush=True)
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.pipeline import make_pipeline
+          from sklearn.metrics import balanced_accuracy_score,average_precision_score,roc_auc_score
+          report=dict(experimental=True,release_approved=False,checkpoint_run=47407499651,coverage={k:dict(v) for k,v in coverage.items()})
+          # Score <= 7 is a prespecified experimental low-rating category,
+          # not a verified erroneous stress syllable.
+          report["label_definition"]="expert word stress score <=7"
+          cohorts={}
+          for k in ("train","validation","test"):
+              rows=data[k];cohorts[k]=dict(rows=len(rows),low=sum(r[1]<=7 for r in rows),low_speakers=len({r[2] for r in rows if r[1]<=7}),normal=sum(r[1]>7 for r in rows))
+          report["cohorts"]=cohorts
+          if not all(v["low"]>=n and v["low_speakers"]>=m and v["normal"]>=n for (k,v),(n,m) in zip(cohorts.items(),((15,8),(6,4),(6,4)))):
+              report["status"]="insufficient_rare_labels"
+          else:
+              def arrays(k):
+                  return np.asarray([r[0] for r in data[k]]),np.asarray([int(r[1]<=7) for r in data[k]]),np.asarray([r[2] for r in data[k]])
+              x,y,g=arrays("train");vx,vy,vg=arrays("validation");tx,ty,tg=arrays("test")
+              counts=Counter(zip(g,y));weights=np.asarray([1/counts[(s,j)] for s,j in zip(g,y)])
+              for j in (0,1):weights[y==j]*=.5/weights[y==j].sum()
+              weights*=len(weights)
+              arms=[]
+              print("LEXICAL_STRESS_SUPPORT",json.dumps({k:dict(rows=len(rows),known=sum(int(r[0][14]) for r in rows)) for k,rows in data.items()}),flush=True)
+              for width in (2,14,21):
+                  for c in (.01,.1,1.):
+                      m=make_pipeline(StandardScaler(),LogisticRegression(C=c,max_iter=1000,random_state=762))
+                      m.fit(x[:,:width],y,logisticregression__sample_weight=weights)
+                      v=m.predict_proba(vx[:,:width])[:,1]
+                      arms.append((float(average_precision_score(vy,v)),width,c,m,v))
+              _,width,c,m,v=max(arms,key=lambda a:a[0])
+              def metrics(yy,p,gg,t):
+                  alert=p>=t;good=alert&(yy==1);n=int(alert.sum());tp=int(good.sum())
+                  return dict(ap=float(average_precision_score(yy,p)),auc=float(roc_auc_score(yy,p)),balanced_accuracy=float(balanced_accuracy_score(yy,p>=.5)),alerts=n,true=tp,precision=tp/n if n else None,recall=tp/int(sum(yy)),false_rate=float(np.sum(alert&(yy==0))/np.sum(yy==0)),verified_speakers=len(set(gg[good])))
+              candidates=[]
+              for t in sorted(set(v)):
+                  q=metrics(vy,v,vg,t)
+                  if q["true"]>=5 and q["verified_speakers"]>=3 and q["precision"]>=.95 and q["false_rate"]<=.01:candidates.append((q["true"],q["precision"],float(t)))
+              t=max(candidates)[2] if candidates else 1.01
+              p=m.predict_proba(tx[:,:width])[:,1];sc,lr=m[0],m[1]
+              report.update(status="trained",width=width,C=c,threshold=t,validation=metrics(vy,v,vg,t),test=metrics(ty,p,tg,t),model=dict(mean=sc.mean_.tolist(),scale=sc.scale_.tolist(),coef=lr.coef_[0].tolist(),intercept=float(lr.intercept_[0])))
+          print("STAGE75_STRESS_PROMINENCE_RESULT",json.dumps({k:v for k,v in report.items() if k!="model"},allow_nan=False),flush=True)
+          Path("stage75-stress-relative-prominence.json").write_text(json.dumps(report,indent=2,allow_nan=False))
+          print("LIMITATION","Rare low expert stress-score screening with lexical stress contrast where available, not exact syllable-level stress diagnosis. Reused development benchmark. Test cohort not enriched. Known text and model-derived alignment; reused Mandarin-L1 corpus; independent Turkish test needed.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-stage75-stress-relative-prominence
+          path: stage75-stress-relative-prominence.json
+          if-no-files-found: error
+          retention-days: 7
