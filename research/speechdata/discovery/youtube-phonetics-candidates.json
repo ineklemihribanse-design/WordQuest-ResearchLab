@@ -1,0 +1,161 @@
+{
+  "schema": "wq-speechdata-discovery-v1",
+  "provenance": "User supplied search-result screenshots; public metadata lookup for three matching video links and one related video. Counts are displayed playlist counts, not acquired audio or unique speakers.",
+  "notes": [
+    "No download or audio extraction performed.",
+    "Resolve playlist videos individually and review original rights; playlist ownership does not imply content rights.",
+    "Separate demonstrated errors, correct demonstrations, natural learner errors, and acceptable variants. Verify actual phonetic realizations with independent reviewers."
+  ],
+  "entries": [
+    {
+      "id": "aliye-phonetic-playlist",
+      "title": "İngilizce | fonetik alfabe",
+      "publisher": "Aliye Kaymak",
+      "kind": "playlist",
+      "displayed_count": 55,
+      "focus": [
+        "general_IPA"
+      ],
+      "url": null,
+      "status": "candidate",
+      "url_status": "unresolved",
+      "rights_status": "unverified",
+      "acquisition_status": "not_authorized",
+      "speaker_consent_status": "unverified",
+      "speaker_l1_status": "unknown",
+      "label_status": "unverified",
+      "training_eligible": false
+    },
+    {
+      "id": "flora-60",
+      "title": "İNGİLİZCE A1-60. DERS Amerikan İngilizcesi Telaffuz ve IPA /e/",
+      "publisher": "Flora ile İngilizce",
+      "kind": "video",
+      "focus": [
+        "e_or_epsilon_review"
+      ],
+      "url": null,
+      "status": "candidate",
+      "url_status": "unresolved",
+      "rights_status": "unverified",
+      "acquisition_status": "not_authorized",
+      "speaker_consent_status": "unverified",
+      "speaker_l1_status": "unknown",
+      "label_status": "unverified",
+      "training_eligible": false
+    },
+    {
+      "id": "ufak-ipa",
+      "title": "Fonetik Alfabe İngilizce",
+      "publisher": "Ufak Ufak İngilizce",
+      "kind": "video",
+      "focus": [
+        "general_IPA"
+      ],
+      "url": "https://www.youtube.com/watch?v=pN5cAh4q-Bo",
+      "status": "candidate",
+      "url_status": "matched_public_metadata",
+      "rights_status": "unverified",
+      "acquisition_status": "not_authorized",
+      "speaker_consent_status": "unverified",
+      "speaker_l1_status": "unknown",
+      "label_status": "unverified",
+      "training_eligible": false
+    },
+    {
+      "id": "flora-53",
+      "title": "İNGİLİZCE A1-53. DERS Amerikan İngilizcesi Telaffuz ve IPA /æ/",
+      "publisher": "Flora ile İngilizce",
+      "kind": "video",
+      "focus": [
+        "æ"
+      ],
+      "url": "https://www.youtube.com/watch?v=jEKPuZjBp14",
+      "status": "candidate",
+      "url_status": "matched_public_metadata",
+      "rights_status": "unverified",
+      "acquisition_status": "not_authorized",
+      "speaker_consent_status": "unverified",
+      "speaker_l1_status": "unknown",
+      "label_status": "unverified",
+      "training_eligible": false
+    },
+    {
+      "id": "mete-ipa",
+      "title": "TELAFFUZUNU DÜZELT! Fonetik Alfabe Sana Yardımcı Olacak!",
+      "publisher": "Mete Tokoğlu",
+      "kind": "video",
+      "focus": [
+        "general_IPA"
+      ],
+      "url": null,
+      "status": "candidate",
+      "url_status": "unresolved",
+      "rights_status": "unverified",
+      "acquisition_status": "not_authorized",
+      "speaker_consent_status": "unverified",
+      "speaker_l1_status": "unknown",
+      "label_status": "unverified",
+      "training_eligible": false
+    },
+    {
+      "id": "cilem-ipa",
+      "title": "İngilizcede Aksanı Düzeltmenin Formülü! Fonetik Alfabe Hakkında Her Şey",
+      "publisher": "Çilem Akar",
+      "kind": "video",
+      "focus": [
+        "general_IPA"
+      ],
+      "url": "https://www.youtube.com/watch?v=NxxgVt0zWBs",
+      "status": "candidate",
+      "url_status": "matched_public_metadata",
+      "rights_status": "unverified",
+      "acquisition_status": "not_authorized",
+      "speaker_consent_status": "unverified",
+      "speaker_l1_status": "unknown",
+      "label_status": "unverified",
+      "training_eligible": false
+    },
+    {
+      "id": "resat-vowels",
+      "title": "İngilizce Sesli Harfler Nasıl Telaffuz Edilir? ULUSLARARASI FONETİK ALFABE",
+      "publisher": "Reşat Ören",
+      "kind": "video",
+      "focus": [
+        "vowels"
+      ],
+      "url": null,
+      "status": "candidate",
+      "url_status": "unresolved",
+      "rights_status": "unverified",
+      "acquisition_status": "not_authorized",
+      "speaker_consent_status": "unverified",
+      "speaker_l1_status": "unknown",
+      "label_status": "unverified",
+      "training_eligible": false
+    },
+    {
+      "id": "social-ipa-playlist",
+      "title": "İngilizce Fonetik Alfabe",
+      "publisher": "Social Academician",
+      "kind": "playlist",
+      "displayed_count": 8,
+      "focus": [
+        "flap_t"
+      ],
+      "url": null,
+      "related_video": "https://www.youtube.com/watch?v=hv3L_2PgEhI",
+      "related_focus": [
+        "θ"
+      ],
+      "status": "candidate",
+      "url_status": "unresolved",
+      "rights_status": "unverified",
+      "acquisition_status": "not_authorized",
+      "speaker_consent_status": "unverified",
+      "speaker_l1_status": "unknown",
+      "label_status": "unverified",
+      "training_eligible": false
+    }
+  ]
+}
