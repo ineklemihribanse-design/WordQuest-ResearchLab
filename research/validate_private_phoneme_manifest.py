@@ -73,6 +73,7 @@ def edits(reference, actual):
 def validate(rows, root):
     root = pathlib.Path(root).resolve(strict=True)
     need(root.is_dir(), "audio root is not a directory")
+    scope_counts = collections.Counter()
     speakers = {}
     sessions = {}
     hashes = set()
@@ -89,7 +90,10 @@ def validate(rows, root):
         for field in ("speaker_id", "consent_record_id", "session_id", "prompt_id", "annotator_1", "annotator_2"):
             need(isinstance(row[field], str) and ID.fullmatch(row[field]), "invalid identifier")
         need(row["adult_confirmed"] is True and row["research_permission"] is True
-             and row["commercial_training_permission"] is True, "missing adult or documented use permission")
+             and type(row["commercial_training_permission"]) is bool, "missing adult or documented use permission")
+        scope=row.get("use_scope","commercial_allowed")
+        need(scope in ("personal_research_only","commercial_allowed"),"invalid use scope")
+        need(scope=="personal_research_only" or row["commercial_training_permission"] is True,"commercial permission missing")
         need(isinstance(row["self_reported_l1"], str) and row["self_reported_l1"].strip(), "missing self-reported L1")
         need(row["annotator_1"] != row["annotator_2"], "independent annotation required")
         split = row["split"]
@@ -122,6 +126,7 @@ def validate(rows, root):
             need(type(row["sample_rate"]) is int and rate == row["sample_rate"] and rate in (16000, 44100, 48000), "sample rate mismatch")
             need(f.getnchannels() == 1 and f.getsampwidth() == 2, "expected mono PCM16 WAV")
             need(.2 <= f.getnframes()/rate <= 30, "audio duration outside supported range")
+        scope_counts[scope]+=1
         c = counts[split]
         c["recordings"] += 1
         seen_speakers[split].add(speaker)
@@ -156,7 +161,7 @@ def validate(rows, root):
             k:v for k,v in sorted(pair_counts[split].items()) if v>=10 and len(pair_speakers[split][k])>=5
         }
     return dict(schema=SCHEMA, aggregate_only=True, release_approved=False,
-                partitions=report, independent_turkish_test_ready=(
+                partitions=report, use_scope_counts=dict(scope_counts), personal_research_only=bool(scope_counts["personal_research_only"]), independent_turkish_test_ready=(
                     len(eligible_tr_speakers["test"])>=30 and counts["test"]["eligible_turkish_recordings"]>=100),
                 limitation="Readiness is an intake count, not verified acoustic performance. Consent IDs are assertions; verify documents separately. No raw audio, identifiers, paths or individual phone sequences in report.")
 
@@ -332,6 +337,9 @@ class Tests(unittest.TestCase):
             with self.assertRaises(IntakeError):validate([a,dict(b,speaker_id="speaker1")],root)
             with self.assertRaises(IntakeError):validate([a,a],root)
             with self.assertRaises(IntakeError):validate([dict(a,commercial_training_permission=False)],root)
+            personal=dict(a,use_scope="personal_research_only",commercial_training_permission=False)
+            self.assertTrue(validate([personal],root)["personal_research_only"])
+            with self.assertRaises(IntakeError):validate([dict(personal,research_permission=False)],root)
             with self.assertRaises(IntakeError):validate([dict(a,annotator_2="a")],root)
             with self.assertRaises(IntakeError):validate([dict(a,sha256="0"*64)],root)
             with self.assertRaises(IntakeError):validate([dict(a,audio_path="../outside.wav")],root)
