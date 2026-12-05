@@ -399,7 +399,7 @@ jobs:
               accepted=prob>=t;n=int(accepted.sum());correct=int(sum(accepted&(y==1)))
               return dict(rows=len(y),severe=int(sum(y)),alerts=n,true=correct,false=n-correct,precision=correct/n if n else None,recall=correct/int(sum(y)),ap=float(average_precision_score(y,prob)),auc=float(roc_auc_score(y,prob)),verified_speakers=len(set(g[accepted&(y==1)])))
           v=scores(vx);tst=scores(tx);report={}
-          print("SOFT_INSERTION_LABEL_COUNTS",json.dumps(dict(strict=int(strict.sum()),disputed=int((~strict).sum()),train_positive=int(sum(y==1))),flush=True)
+          print("SOFT_INSERTION_LABEL_COUNTS",json.dumps(dict(strict=int(strict.sum()),disputed=int((~strict).sum()),train_positive=int(sum(y==1)))),flush=True)
           for mode,prob in v.items():
               report[mode]={}
               for tier,(min_precision,max_false,min_true) in {"exact_concern":(.90,.01,5),"neutral_retry":(.40,.03,5)}.items():
