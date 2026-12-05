@@ -1,4 +1,4 @@
-name: SpeechData Engine v0.6 independent phone proposal regression
+name: SpeechData Engine v0.7 end-to-end ONNX pipeline regression
 on:
   push:
     branches: [main]
@@ -9,7 +9,7 @@ permissions:
 jobs:
   regression:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install decoder test dependency
-        run: python -m pip install 'numpy>=1.26,<3'
+        run: python -m pip install 'numpy>=1.26,<3' 'onnx>=1.16,<2' 'onnxruntime>=1.20,<2'
       - name: Test source permission, audio quality, and independent labeling
         run: |
           set -euo pipefail
@@ -29,6 +29,7 @@ jobs:
           python research/speechdata/select_review_batch.py --self-test
           python research/speechdata/partition_origins.py --self-test
           python research/speechdata/propose_phones.py --self-test
+          python research/speechdata/test_pipeline_e2e.py
           python research/validate_private_phoneme_manifest.py --self-test
           python research/audit_turkish_edit_readiness.py --self-test
-          echo 'SpeechData Engine v0.6: synthetic fixtures only; no network media acquisition or real speaker labels.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'SpeechData Engine v0.7: synthetic fixtures only; no network media acquisition or real speaker labels.' >> "$GITHUB_STEP_SUMMARY"
