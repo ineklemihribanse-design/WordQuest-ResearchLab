@@ -1,0 +1,408 @@
+name: Recalibrate blind phoneme diagnosis with new robustness-trained encoder
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-ctc-robust-encoder-blind-diagnosis.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-ctc-robust-encoder-blind-diagnosis
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ONNX CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile huggingface_hub scikit-learn
+          python -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'transformers>=4.48,<5' safetensors
+      - name: Retrieve previously verified experimental acoustic weights
+        uses: actions/download-artifact@v4
+        with:
+          name: experimental-phone-balanced-robustness
+          run-id: 47494711180
+          github-token: ${{ github.token }}
+          path: previous-checkpoint
+      - name: Compare sentence likelihood against local phoneme evidence
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          detail=json.loads(get("resource/scores-detail.json"))
+          clean_pool=defaultdict(list); error_pool=defaultdict(list)
+          inventory=Counter()
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in detail or uid not in wavepaths or spk not in ages:continue
+              try: adult=float(ages[spk])>=18
+              except ValueError:continue
+              if not adult:continue
+              words=scores[uid].get("words",[]); dw=detail[uid].get("words",[])
+              if not words or len(words)!=len(dw):continue
+              ref=[]; all_clean=True; errors=[]; valid=True
+              for w,d in zip(words,dw):
+                  ps=[norm(q) for q in tokens(w.get("phones"))]
+                  gs=w.get("phones-accuracy",[])
+                  if not ps or len(ps)!=len(gs) or any(not isinstance(g,(int,float)) for g in gs):valid=False;break
+                  if w.get("text")!=d.get("text") or ps!=[norm(q) for q in tokens(d.get("ref-phones"))]:valid=False;break
+                  votes=d.get("phones",[])
+                  unanimous=isinstance(votes,list) and len(votes)==5 and all([norm(q) for q in tokens(v)]==ps for v in votes)
+                  if not unanimous or any(g!=2 for g in gs) or w.get("mispronunciations"):all_clean=False
+                  for pi,(p,g) in enumerate(zip(ps,gs)):
+                      if g>=.5 or p not in phone_ipa:continue
+                      labels=[norm(m.get("pronounced-phone","")) for m in w.get("mispronunciations",[]) if m.get("index")==pi and norm(m.get("canonical-phone",""))==p]
+                      if len(labels)==1 and labels[0]!=p and labels[0] in phone_ipa:errors.append((len(ref)+pi,p,labels[0]))
+                  ref.extend(ps)
+              if not valid or not ref:continue
+              split=split_of[uid]
+              if all_clean:clean_pool[split].append((uid,spk,ref));inventory[split+":unanimous_clean"]+=1
+              if errors:error_pool[split].append((uid,spk,ref,errors));inventory[split+":explicit_error_utterances"]+=1
+          print("ADAPTER_INVENTORY",json.dumps(dict(inventory)),flush=True)
+          import torch,io
+          from transformers import Wav2Vec2ForCTC, Wav2Vec2FeatureExtractor
+          from safetensors.torch import save_file
+          torch.manual_seed(762);torch.set_num_threads(4)
+          source="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
+          revision="bef918530717a49a4c5cf20bc4e364e885cb6a5b"
+          vocab=json.loads(Path(hf_hub_download(source,"vocab.json",revision=revision)).read_text())
+          assert vocab["[PAD]"]==41
+          assert set(vocab.values())==set(range(42))
+          # Match the same verified vocabulary revision as the ONNX experiments.
+          print("ENCODER_VOCAB",json.dumps(dict(revision=revision,vocab=vocab),ensure_ascii=False),flush=True)
+          model=Wav2Vec2ForCTC.from_pretrained(source,revision=revision,use_safetensors=False)
+          extractor=Wav2Vec2FeatureExtractor.from_pretrained(source,revision=revision)
+          assert model.config.vocab_size==44 and model.config.pad_token_id==41
+          assert extractor.sampling_rate==16000
+          blank=41
+          phone=lambda x:str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
+          mapping_ids=defaultdict(list)
+          for p,k in vocab.items():
+              if p not in special:mapping_ids[phone(p)].append(k)
+          unique={p:ks[0] for p,ks in mapping_ids.items() if len(ks)==1}
+          canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
+          context=dict(canonical,AH="ə",AX="ə",AO="ɑ",ZH="ʃ")
+          missing={k:phone(context[k]) for k in ("AH","AX","AO","ZH") if phone(context[k]) not in unique}
+          assert not missing, f"Unsupported required mappings: {missing}"
+          def choose(rows,cap,per_speaker=1):
+              result=[];used=Counter()
+              for uid,spk,ref,*rest in sorted(rows,key=lambda r:hashlib.sha256(("encoder-v1:"+r[0]).encode()).hexdigest()):
+                  if used[spk]>=per_speaker or any(p not in context or phone(context[p]) not in unique for p in ref):continue
+                  result.append((uid,spk,ref,*rest));used[spk]+=1
+                  if len(result)>=cap:break
+              return result
+          # Reserve validation speakers from the official training split.
+          # Select checkpoint without consulting the official test.
+          # Compute validation allocation from eligible audio references, not raw metadata.
+          eligible_clean=choose(clean_pool["train"],10000,10000)
+          eligible_error=choose(error_pool["train"],10000,10000)
+          clean_speakers={r[1] for r in eligible_clean}
+          error_speakers={r[1] for r in eligible_error}
+          order=lambda sp:hashlib.sha256(("hierarchical-val-v2:"+sp).encode()).hexdigest()
+          # Select a deterministic feasible split using metadata alone; no model scores.
+          # Preserve disjoint speakers and minimum training/validation evidence.
+          allocation=None
+          for seed in range(64):
+              key=lambda sp:hashlib.sha256(("hierarchical-val-v2:"+str(seed)+":"+sp).encode()).hexdigest()
+              cs=sorted(clean_speakers,key=key)
+              es=sorted(error_speakers,key=key)
+              for nc,ne in ((10,10),(12,12),(15,15),(20,20),(8,15),(15,8)):
+                  vs=set(cs[:nc])|set(es[:ne])
+                  vc=choose([r for r in eligible_clean if r[1] in vs],40,4)
+                  ve=choose([r for r in eligible_error if r[1] in vs],60,5)
+                  tc=choose([r for r in eligible_clean if r[1] not in vs],180,4)
+                  te=choose([r for r in eligible_error if r[1] not in vs],200,5)
+                  if min(len(vc),len(ve))<8 or min(len(tc),len(te))<20:continue
+                  quality=(min(len(vc),len(ve),20),min(len(tc),len(te)),len(tc)+len(te))
+                  if allocation is None or quality>allocation[0]:allocation=(quality,vs,vc,ve,tc,te)
+          print("HIERARCHY_PREFLIGHT",json.dumps(dict(eligible_clean=len(eligible_clean),eligible_error=len(eligible_error),
+              clean_speakers=len(clean_speakers),error_speakers=len(error_speakers),feasible=allocation is not None)),flush=True)
+          if allocation is None:
+              Path("phone-balanced-diagnosis-report.json").write_text(json.dumps(dict(experimental=True,release_approved=False,status="insufficient_eligible_speaker_split"),indent=2))
+              raise SystemExit(0)
+          _,val_speakers,validation,validation_error,train_clean,train_error=allocation
+          selected={"train":train_clean,"train_error":train_error,"validation":validation,
+                    "validation_error":validation_error,"test":choose(clean_pool["test"],100,3),
+                    "error":choose(error_pool["test"],100,3)}
+          speaker_sets=[{r[1] for k in keys for r in selected[k]} for keys in
+                        (("train","train_error"),("validation","validation_error"),("test","error"))]
+          assert not any(speaker_sets[i]&speaker_sets[j] for i in range(3) for j in range(i))
+          print("ENCODER_SELECTION",json.dumps({k:len(v) for k,v in selected.items()}),flush=True)
+          assert len(selected["test"])>=10 and len(selected["error"])>=10
+          examples=defaultdict(list)
+          for split,rows in selected.items():
+              for uid,spk,ref,*rest in rows:
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  pattern=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+                  if not re.fullmatch(pattern,raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  assert re.fullmatch(pattern,raw)
+                  x,sr=sf.read(io.BytesIO(get(raw)),dtype="float32")
+                  if x.ndim==2:x=x.mean(axis=1)
+                  if sr!=16000:
+                      g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype(np.float32)
+                  z=extractor(x,sampling_rate=16000,return_tensors="pt").input_values
+                  ids=[unique[phone(context[p])] for p in ref]
+                  frames=int(model._get_feat_extract_output_lengths(torch.tensor([z.shape[-1]]))[0])
+                  assert frames>=len(ids)+sum(a==b for a,b in zip(ids,ids[1:]))
+                  # Map expected phone positions to known reference word indices.
+                  # No observed error label is used to construct this mapping.
+                  word_indices=[wi for wi,w in enumerate(scores[uid]["words"]) for _ in tokens(w.get("phones"))]
+                  assert len(word_indices)==len(ids)
+                  examples[split].append((z,ids,rest,spk,word_indices))
+          print("ENCODER_FEATURES",json.dumps({k:len(v) for k,v in examples.items()}),flush=True)
+          from safetensors.torch import load_file
+          checkpoint=load_file("previous-checkpoint/encoder-phone-balanced-robustness.safetensors")
+          expected={n for n,_ in model.named_parameters() if any(n.startswith("wav2vec2.encoder.layers."+str(i)+".") for i in range(len(model.wav2vec2.encoder.layers)-4,len(model.wav2vec2.encoder.layers))) or n.startswith("lm_head.")}
+          assert set(checkpoint)==expected,"Unexpected checkpoint keys"
+          status=model.load_state_dict(checkpoint,strict=False)
+          assert not status.unexpected_keys and not (set(status.missing_keys)&expected)
+          model.eval()
+          for p in model.parameters():p.requires_grad=False
+          print("DIAGNOSIS_CHECKPOINT",json.dumps(dict(source_run=47494711180,tensors=len(checkpoint))),flush=True)
+          # Blind ranking evaluates every supported substitution at every
+          # position. No gold position or gold alternative enters inference.
+          from scipy.special import logsumexp
+          def batch_ctc(lp,seqs):
+              seqs=np.asarray(seqs,dtype=np.int64)
+              batch,length=seqs.shape
+              states=np.full((batch,2*length+1),blank,dtype=np.int64);states[:,1::2]=seqs
+              prev=np.full(states.shape,-np.inf);prev[:,0]=0.
+              skip=np.zeros(states.shape,dtype=bool)
+              skip[:,2:]=(states[:,2:]!=blank)&(states[:,2:]!=states[:,:-2])
+              for frame in lp:
+                  step=np.full_like(prev,-np.inf);step[:,1:]=prev[:,:-1]
+                  jump=np.full_like(prev,-np.inf);jump[:,2:]=np.where(skip[:,2:],prev[:,:-2],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+frame[states]
+              return np.logaddexp(prev[:,-1],prev[:,-2])
+          def blind_rank(logits,ids):
+              z=logits[0].detach().cpu().numpy().astype(np.float64)
+              lp=z-logsumexp(z,axis=-1,keepdims=True)
+              ref=float(batch_ctc(lp,[ids])[0]);assert np.isfinite(ref)
+              labels=[];seqs=[]
+              for k,p in enumerate(ids):
+                  for q in sorted(set(unique.values())):
+                      if p==q:continue
+                      alt=list(ids);alt[k]=q
+                      labels.append((k,q));seqs.append(alt)
+              scores=[]
+              for i in range(0,len(seqs),96):scores.extend(batch_ctc(lp,seqs[i:i+96])-ref)
+              return sorted(zip(scores,labels),key=lambda a:a[0],reverse=True)
+          def edit_distance(a,b):
+              prev=list(range(len(b)+1))
+              for i,p in enumerate(a,1):
+                  row=[i]
+                  for j,q in enumerate(b,1):row.append(min(prev[j]+1,row[-1]+1,prev[j-1]+int(p!=q)))
+                  prev=row
+              return prev[-1]
+          def independent_decode(logits):
+              path=logits[0].argmax(-1).tolist()
+              return [p for i,p in enumerate(path) if p!=blank and (i==0 or p!=path[i-1]) and p not in {vocab["|"],vocab[" "]}]
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.pipeline import make_pipeline
+          from sklearn.metrics import average_precision_score
+          # Exact reference-conditioned posterior: approximate occupancy, not gold boundaries.
+          def posterior(lp,ids):
+              states=np.full(2*len(ids)+1,blank,dtype=np.int64);states[1::2]=ids
+              n=len(states);T=len(lp);skip=np.zeros(n,dtype=bool)
+              skip[2:]=(states[2:]!=blank)&(states[2:]!=states[:-2])
+              A=np.full((T,n),-np.inf);prev=np.full(n,-np.inf);prev[0]=0.
+              for t in range(T):
+                  step=np.r_[-np.inf,prev[:-1]]
+                  jump=np.where(skip,np.r_[-np.inf,-np.inf,prev[:-2]],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+lp[t,states];A[t]=prev
+              B=np.full((T,n),-np.inf);B[-1,-2:]=0.
+              for t in range(T-2,-1,-1):
+                  v=B[t+1]+lp[t+1,states]
+                  step=np.r_[v[1:],-np.inf]
+                  jump=np.r_[np.where(skip[2:],v[2:],-np.inf),-np.inf,-np.inf]
+                  B[t]=np.logaddexp(np.logaddexp(v,step),jump)
+              z=np.logaddexp(A[-1,-1],A[-1,-2]);assert np.isfinite(z)
+              p=np.exp(A+B-z)
+              assert np.allclose(p.sum(axis=1),1,atol=1e-6)
+              return p[:,1::2]
+          # Verify with actual blank ID and repeated labels.
+          probe=np.full((3,44),-40.);pid=next(iter(unique.values()))
+          probe[0,pid]=probe[2,pid]=0.;probe[1,blank]=0.
+          assert posterior(probe,[pid,pid])[0,0]>.999
+          assert posterior(probe,[pid,pid])[2,1]>.999
+          pairs=[("IH","IY"),("TH","T"),("DH","D"),("AE","EH"),("W","V"),("R","L"),("S","Z"),("F","V"),("UH","UW"),("P","B"),("K","G"),("SH","CH")]
+          pair_ids={}
+          for u,v in pairs:
+              if phone(canonical[u]) in unique and phone(canonical[v]) in unique:
+                  x,y=unique[phone(canonical[u])],unique[phone(canonical[v])]
+                  pair_ids[(x,y)]=pair_ids[(y,x)]=u+"/"+v
+          from sklearn.ensemble import HistGradientBoostingClassifier
+          rows_by_split=defaultdict(list)
+          @torch.no_grad()
+          def collect():
+              for split,rows in examples.items():
+                  for x,ids,rest,spk,word_indices in rows:
+                      logits=model(x).logits
+                      z=logits[0].detach().cpu().numpy().astype(np.float64)
+                      lp=z-logsumexp(z,axis=-1,keepdims=True)
+                      ranked=[(float(g),lab) for g,lab in blind_rank(logits,ids) if np.isfinite(g)]
+                      if not ranked:continue
+                      ref_post=posterior(lp,ids);decoded=independent_decode(logits)
+                      distance=edit_distance(ids,decoded)
+                      gold=set();is_error=split in ("train_error","validation_error","error")
+                      if is_error:
+                          for pos,expected,actual in rest[0]:
+                              e=phone(canonical[expected]);a=phone(canonical[actual])
+                              if e in unique and a in unique and unique[e]==ids[pos] and unique[a]!=ids[pos]:
+                                  gold.add((pos,unique[a]))
+                          if not gold:continue
+                      rr=[]
+                      for rank,(gain,(k,q)) in enumerate(ranked[:24]):
+                          alt=list(ids);alt[k]=q
+                          rival=ranked[1 if rank==0 else 0][0]
+                          same=max((g for g,(j,p) in ranked if j==k and p!=q),default=gain)
+                          base=[gain,gain-rival,gain-same,gain/len(ids),float(rank),float(len(ids)),
+                                len(lp)/len(ids),float(distance),float(distance-edit_distance(alt,decoded)),
+                                float(ids==decoded),float(len(decoded)-len(ids)),float(k)/len(ids)]
+                          # Symmetric reference/alternative occupancy: not selecting a window using gold.
+                          ap=posterior(lp,alt);l=ref_post[:,k];r=ap[:,k]
+                          lm=float(l.sum());rm=float(r.sum())
+                          if min(lm,rm)<1e-10:continue
+                          lw=l/lm;rw=r/rm;delta=lp[:,q]-lp[:,ids[k]]
+                          mid=(lw+rw)/2;center=int(np.argmax(mid))
+                          window=lp[max(0,center-3):min(len(lp),center+4)]
+                          local=[float(lw@delta),float(rw@delta),float(mid@delta),float(np.log(rm/lm)),
+                                 float(np.minimum(lw,rw).sum()),float(r.max()-l.max()),
+                                 float(np.sum(mid*np.exp(lp[:,q]))),float(np.sum(mid*np.exp(lp[:,ids[k]]))),
+                                 float(np.mean(window[:,q]-window[:,ids[k]])),float(np.max(window[:,q]-window[:,ids[k]])),
+                                 float(np.sum(mid*np.exp(lp[:,blank]))),
+                                 float((ids[k],q) in pair_ids)]
+                          assert np.isfinite(base+local).all()
+                          rr.append((base+local,int((k,q) in gold),(k,q)))
+                      if rr:rows_by_split[split].append((is_error,spk,rr,gold,ids))
+          collect()
+          train=rows_by_split["train"]+rows_by_split["train_error"]
+          val=rows_by_split["validation"]+rows_by_split["validation_error"]
+          test=rows_by_split["test"]+rows_by_split["error"]
+          assert not any({r[1] for r in a}&{r[1] for r in b} for a,b in ((train,val),(train,test),(val,test)))
+          assert min(len(train),len(val),len(test))>=10
+          print("LOCAL_CONTRAST_COHORT",json.dumps({k:dict(rows=len(v),speakers=len({r[1] for r in v})) for k,v in rows_by_split.items()}),flush=True)
+          def fit(width,kind):
+              xx=[];yy=[];ww=[]
+              speakers=Counter(r[1] for r in train)
+              for _,sp,rr,_,_ in train:
+                  for f,y,_ in rr:
+                      xx.append(f[:width]);yy.append(y);ww.append(1/(speakers[sp]*len(rr)))
+              xx=np.asarray(xx);yy=np.asarray(yy);ww=np.asarray(ww);ww*=len(ww)/ww.sum()
+              assert yy.sum()>=5 and len(np.unique(yy))==2
+              if kind=="linear":
+                  m=make_pipeline(StandardScaler(),LogisticRegression(C=.1,max_iter=1000,class_weight="balanced",random_state=762))
+                  m.fit(xx,yy,logisticregression__sample_weight=ww)
+              else:
+                  m=HistGradientBoostingClassifier(max_iter=80,max_leaf_nodes=7,min_samples_leaf=15,l2_regularization=2.,random_state=762)
+                  m.fit(xx,yy,sample_weight=ww)
+              return m
+          def predict(rows,m,width):
+              out=[]
+              for error,sp,rr,gold,ids in rows:
+                  p=m.predict_proba(np.asarray([f[:width] for f,_,_ in rr]))[:,1];i=int(p.argmax())
+                  key=rr[i][2]
+                  supported={pair_ids[(ids[k],q)] for k,q in gold if (ids[k],q) in pair_ids}
+                  exact_pair=pair_ids.get((ids[key[0]],key[1]))
+                  out.append((error,sp,float(p[i]),rr[i][1],rr[0][1],int(any(y for _,y,_ in rr)),supported,exact_pair))
+              return out
+          def measure(rows,t):
+              accepted=[r for r in rows if r[2]>=t]
+              true=sum(r[3] for r in accepted);clean=sum(not r[0] for r in rows)
+              fp=sum(not r[0] for r in accepted);err=len(rows)-clean
+              return dict(rows=len(rows),errors=err,clean=clean,alerts=len(accepted),verified=true,
+                          precision=true/len(accepted) if accepted else None,recall=true/max(1,err),
+                          clean_false_rate=fp/max(1,clean),verified_speakers=len({r[1] for r in accepted if r[3]}),
+                          top1=sum(r[3] for r in rows),raw_top1=sum(r[4] for r in rows),coverage=sum(r[5] for r in rows))
+          variants={}
+          for name,width,kind in (("sentence",12,"linear"),("local",24,"linear"),("local_tree",24,"tree")):
+              m=fit(width,kind);vp=predict(val,m,width)
+              eligible=[]
+              for t in sorted({r[2] for r in vp},reverse=True):
+                  q=measure(vp,t)
+                  if q["verified"]>=5 and q["verified_speakers"]>=3 and q["precision"]>=.90 and q["clean_false_rate"]<=.05:
+                      eligible.append((q["verified"],q["precision"],t))
+              t=max(eligible)[2] if eligible else 1.01
+              q=measure(vp,t);variants[name]=(m,width,t,q)
+              print("LOCAL_CONTRAST_VALIDATION",json.dumps(dict(mode=name,threshold=t,**q)),flush=True)
+          chosen=max(variants,key=lambda k:(variants[k][3]["verified"],variants[k][3]["top1"]))
+          report={}
+          for name,(m,width,t,vq) in variants.items():
+              pred=predict(test,m,width);tq=measure(pred,t)
+              by_pair={}
+              for u,v in pairs:
+                  pair=u+"/"+v;relevant=[r for r in pred if pair in r[6]]
+                  by_pair[pair]=dict(rows=len(relevant),speakers=len({r[1] for r in relevant}),
+                                    top1=sum(r[3] and r[7]==pair for r in relevant),
+                                    verified=sum(r[3] and r[7]==pair and r[2]>=t for r in relevant))
+              report[name]=dict(threshold=t,validation=vq,test=tq,pairs=by_pair)
+              print("BALANCED_DIAGNOSIS_TEST",json.dumps(dict(mode=name,selected=name==chosen,threshold=t,**tq,pairs=by_pair)),flush=True)
+          Path("phone-balanced-diagnosis-report.json").write_text(json.dumps(dict(experimental=True,release_approved=False,
+             checkpoint_run=47494711180,selected=chosen,results=report),indent=2))
+          print("LIMITATION","Blind single-substitution ranking on known reference text. Local occupancy is model-derived and both evidence streams share one encoder. Small repeated Mandarin-L1 cohort; pair breakdowns may have insufficient support and are not Turkish-L1 validation. No Android deployment or compression.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-robust-encoder-blind-diagnosis
+          path: phone-balanced-diagnosis-report.json
+          if-no-files-found: error
