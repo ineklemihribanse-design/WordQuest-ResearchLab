@@ -3,8 +3,9 @@ Dictionary alternatives remain explicit. Unknown or ambiguous references must
 be reviewed before the existing dual acoustic decoder receives them.
 The caller supplies a licensed local CMUdict-formatted dictionary.
 """
-import argparse, collections, hashlib, json, pathlib, re, unittest
+import argparse, collections, hashlib, json, pathlib, re, unittest, sys
 from source_registry import require, valid_id
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from validate_private_phoneme_manifest import phone_list
 
 IPA=dict(AA="ɑ",AE="æ",AH="ʌ",AO="ɔ",AW="aʊ",AY="aɪ",B="b",CH="tʃ",D="d",DH="ð",EH="ɛ",ER="ɝ",EY="eɪ",F="f",G="ɡ",HH="h",IH="ɪ",IY="i",JH="dʒ",K="k",L="l",M="m",N="n",NG="ŋ",OW="oʊ",OY="ɔɪ",P="p",R="ɹ",S="s",SH="ʃ",T="t",TH="θ",UH="ʊ",UW="u",V="v",W="w",Y="j",Z="z",ZH="ʒ")
