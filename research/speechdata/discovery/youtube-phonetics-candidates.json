@@ -4,7 +4,8 @@
   "notes": [
     "No download or audio extraction performed.",
     "Resolve playlist videos individually and review original rights; playlist ownership does not imply content rights.",
-    "Separate demonstrated errors, correct demonstrations, natural learner errors, and acceptable variants. Verify actual phonetic realizations with independent reviewers."
+    "Separate demonstrated errors, correct demonstrations, natural learner errors, and acceptable variants. Verify actual phonetic realizations with independent reviewers.",
+    "2026-12-06 metadata verification: Flora A1-60 video and official lesson pages A1-20 TH/T and A1-23 ship/sheep; Reşat Ören consonants video. Metadata is not permission or a recording."
   ],
   "entries": [
     {
@@ -34,15 +35,16 @@
       "focus": [
         "e_or_epsilon_review"
       ],
-      "url": null,
+      "url": "https://www.youtube.com/watch?v=oxYIoRLn7F8",
       "status": "candidate",
-      "url_status": "unresolved",
+      "url_status": "matched_public_metadata",
       "rights_status": "unverified",
       "acquisition_status": "not_authorized",
       "speaker_consent_status": "unverified",
       "speaker_l1_status": "unknown",
       "label_status": "unverified",
-      "training_eligible": false
+      "training_eligible": false,
+      "review_priority": "vowel_contrast"
     },
     {
       "id": "ufak-ipa",
@@ -156,6 +158,65 @@
       "speaker_l1_status": "unknown",
       "label_status": "unverified",
       "training_eligible": false
+    },
+    {
+      "id": "flora-th-t-lesson20",
+      "title": "Pronunciation & Adjectives",
+      "publisher": "Flora ile İngilizce",
+      "kind": "lesson_page",
+      "focus": [
+        "θ",
+        "t"
+      ],
+      "url": "https://www.floraileingilizce.com/dersler/a1-020-pronunciation-and-adjectives/",
+      "status": "candidate",
+      "url_status": "matched_public_metadata",
+      "rights_status": "unverified",
+      "acquisition_status": "not_authorized",
+      "speaker_consent_status": "unverified",
+      "speaker_l1_status": "unknown",
+      "label_status": "unverified",
+      "training_eligible": false,
+      "review_priority": "minimal_pair_or_coverage"
+    },
+    {
+      "id": "flora-ih-iy-lesson23",
+      "title": "Animals",
+      "publisher": "Flora ile İngilizce",
+      "kind": "lesson_page",
+      "focus": [
+        "ɪ",
+        "iː"
+      ],
+      "url": "https://www.floraileingilizce.com/dersler/a1-023-animals/",
+      "status": "candidate",
+      "url_status": "matched_public_metadata",
+      "rights_status": "unverified",
+      "acquisition_status": "not_authorized",
+      "speaker_consent_status": "unverified",
+      "speaker_l1_status": "unknown",
+      "label_status": "unverified",
+      "training_eligible": false,
+      "review_priority": "minimal_pair_or_coverage"
+    },
+    {
+      "id": "resat-consonants",
+      "title": "İngilizce Sessiz Harfler Nasıl Okunur | ULUSLARARASI FONETİK ALFABE",
+      "publisher": "Reşat Ören",
+      "kind": "video",
+      "focus": [
+        "consonants"
+      ],
+      "url": "https://www.youtube.com/watch?v=TnZwuhjk3wM",
+      "status": "candidate",
+      "url_status": "matched_public_metadata",
+      "rights_status": "unverified",
+      "acquisition_status": "not_authorized",
+      "speaker_consent_status": "unverified",
+      "speaker_l1_status": "unknown",
+      "label_status": "unverified",
+      "training_eligible": false,
+      "review_priority": "minimal_pair_or_coverage"
     }
   ]
 }
