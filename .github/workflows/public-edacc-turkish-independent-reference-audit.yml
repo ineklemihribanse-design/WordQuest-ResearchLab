@@ -1,0 +1,176 @@
+name: Evaluate Turkish L1 English reference agreement on independent EdAcc recordings
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-edacc-turkish-independent-reference-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-edacc-turkish-independent-reference-audit
+  cancel-in-progress: true
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install 'huggingface_hub>=0.30,<2' pyarrow numpy scipy soundfile cmudict safetensors 'transformers>=4.48,<5'
+          python -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
+      - name: Independent test-only corpus inventory
+        run: |
+          python - <<'PY'
+          import json,re
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          from huggingface_hub import HfApi,HfFileSystem
+          import pyarrow.parquet as pq
+          repo="edinburghcstr/edacc";api=HfApi();info=api.dataset_info(repo);rev=info.sha
+          files=[f for f in api.list_repo_files(repo,repo_type="dataset",revision=rev) if re.search(r"(^|/)(validation|test)-.*[.]parquet$",f)]
+          assert files,"No official evaluation parquet shards"
+          fs=HfFileSystem();counts=Counter();speakers=defaultdict(set);picks=[]
+          for file in sorted(files):
+              split="validation" if re.search(r"(^|/)validation-",file) else "test"
+              with fs.open("datasets/"+repo+"@"+rev+"/"+file,"rb",block_size=128*1024) as f:
+                  pf=pq.ParquetFile(f)
+                  assert {"speaker","l1","text","audio"}<=set(pf.schema_arrow.names)
+                  offset=0
+                  for batch in pf.iter_batches(columns=["speaker","l1","text"],batch_size=2048):
+                      for row in batch.to_pylist():
+                          l1=str(row.get("l1") or "").strip()
+                          if re.search(r"\bturkish\b",l1,re.I):
+                              counts[split]+=1
+                              sp=str(row.get("speaker") or "").strip()
+                              txt=str(row.get("text") or "").strip()
+                              if sp:speakers[split].add(sp)
+                              if sp and re.fullmatch(r"[A-Za-z' ]+",txt) and 3<=len(txt.split())<=20 and "IGNORE_TIME_SEGMENT" not in txt:
+                                  picks.append((file,offset,sp,split));counts["eligible_text"]+=1
+                          offset+=1
+          report=dict(source=repo,revision=rev,source_license="CC BY-SA (official University of Edinburgh release)",rows=dict(counts),speakers={k:len(v) for k,v in speakers.items()},test_only=True,expert_phone_labels=False,training_performed=False,
+                      speaker_overlap_between_official_splits=len(speakers["validation"]&speakers["test"]),status="eligible_candidates" if picks else "no_eligible_turkish_recordings")
+          print("EDACC_TURKISH_INVENTORY",json.dumps(report),flush=True)
+          Path("edacc-turkish-independent.json").write_text(json.dumps(report,indent=2))
+          # Private temporary metadata for same job, not included in artifact.
+          Path("edacc-picks-local.json").write_text(json.dumps(dict(revision=rev,picks=picks)))
+          PY
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-phone-balanced-robustness
+          run-id: 47494711180
+          github-token: ${{ github.token }}
+          path: robust
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-allsstar-turkish-adaptation
+          run-id: 47511551336
+          github-token: ${{ github.token }}
+          path: adapted
+      - name: Compare fixed checkpoints without learning or threshold selection
+        run: |
+          python - <<'PY'
+          import io,json,math,hashlib,re
+          from pathlib import Path
+          from collections import Counter,defaultdict
+          import numpy as np
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfFileSystem,hf_hub_download
+          import pyarrow.parquet as pq
+          meta=json.loads(Path("edacc-picks-local.json").read_text())
+          report=json.loads(Path("edacc-turkish-independent.json").read_text())
+          if not meta["picks"]:
+              print("EDACC_NO_EVALUATION","No eligible Turkish L1 metadata rows",flush=True);raise SystemExit(0)
+          import torch,cmudict
+          from transformers import Wav2Vec2ForCTC,Wav2Vec2FeatureExtractor
+          from safetensors.torch import load_file
+          torch.set_num_threads(4)
+          source="vitouphy/wav2vec2-xls-r-300m-timit-phoneme";rev="bef918530717a49a4c5cf20bc4e364e885cb6a5b"
+          vocab=json.loads(Path(hf_hub_download(source,"vocab.json",revision=rev)).read_text())
+          assert vocab["[PAD]"]==41
+          # Explicitly report folded reference tokens; this is a lexical-reference
+          # discrepancy proxy, not an expert transcription of the spoken phones.
+          mapping={"AA":"ɑ","AE":"æ","AH":"ə","AO":"ɑ","AW":"aʊ","AY":"aɪ","B":"b","CH":"ʧ","D":"d","DH":"ð","EH":"ɛ","ER":"ɝ","EY":"eɪ","F":"f","G":"g","HH":"h","IH":"ɪ","IY":"i","JH":"ʤ","K":"k","L":"l","M":"m","N":"n","NG":"ŋ","OW":"oʊ","OY":"ɔɪ","P":"p","R":"ɹ","S":"s","SH":"ʃ","T":"t","TH":"θ","UH":"ʊ","UW":"u","V":"v","W":"w","Y":"j","Z":"z","ZH":"ʃ"}
+          lex=cmudict.dict()
+          def refs(text):
+              seq=[]
+              for word in text.lower().split():
+                  variants=lex.get(word)
+                  if not variants:return None
+                  mapped=set()
+                  for v in variants:
+                      try:mapped.add(tuple(vocab[mapping[re.sub(r"[012]$","",p)]] for p in v))
+                      except KeyError:continue
+                  # Avoid scoring ambiguous lexical pronunciations as mistakes.
+                  if len(mapped)!=1:return None
+                  seq.extend(next(iter(mapped)))
+              return seq
+          def dist(a,b):
+              p=list(range(len(b)+1))
+              for i,x in enumerate(a,1):
+                  c=[i]
+                  for j,y in enumerate(b,1):c.append(min(c[-1]+1,p[j]+1,p[j-1]+int(x!=y)))
+                  p=c
+              return p[-1]
+          fs=HfFileSystem();by_file=defaultdict(set);spk_counts=Counter();skips=Counter();samples=[]
+          for file,idx,sp,split in sorted(meta["picks"],key=lambda r:hashlib.sha256((r[0]+":"+str(r[1])).encode()).hexdigest()):
+              if spk_counts[sp]>=30 or sum(spk_counts.values())>=240:continue
+              by_file[file].add(idx);spk_counts[sp]+=1
+          for file,wanted in by_file.items():
+              with fs.open("datasets/edinburghcstr/edacc@"+meta["revision"]+"/"+file,"rb",block_size=256*1024) as f:
+                  pf=pq.ParquetFile(f);offset=0
+                  for batch in pf.iter_batches(columns=["speaker","l1","text","audio"],batch_size=32):
+                      for row in batch.to_pylist():
+                          i=offset;offset+=1
+                          if i not in wanted:continue
+                          ref=refs(row["text"])
+                          if not ref:skips["ambiguous_or_oov_reference"]+=1;continue
+                          try:
+                              x,sr=sf.read(io.BytesIO(row["audio"]["bytes"]),dtype="float32")
+                          except (KeyError,TypeError,RuntimeError):skips["decode"]+=1;continue
+                          if x.ndim==2:x=x.mean(axis=1)
+                          if not np.isfinite(x).all() or not .5<=len(x)/sr<=12 or x.std()<1e-4:skips["quality"]+=1;continue
+                          if sr!=16000:
+                              g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype(np.float32)
+                          samples.append((str(row["speaker"]),x,ref))
+          report.update(usable_recordings=len(samples),usable_speakers=len({r[0] for r in samples}),seconds=sum(len(r[1])/16000 for r in samples),excluded=dict(skips))
+          if not samples:
+              report["status"]="no_usable_audio"
+          else:
+              model=Wav2Vec2ForCTC.from_pretrained(source,revision=rev,use_safetensors=False);model.eval()
+              extractor=Wav2Vec2FeatureExtractor.from_pretrained(source,revision=rev)
+              allowed=set(vocab.values())-{0,16,40,41}
+              report["checkpoints"]={}
+              for name,path in (("robust","robust/encoder-phone-balanced-robustness.safetensors"),("turkish_adapted","adapted/allsstar-turkish-adaptation.safetensors")):
+                  weights=load_file(path)
+                  expected={n for n,_ in model.named_parameters() if n.startswith("lm_head.") or any(n.startswith("wav2vec2.encoder.layers."+str(i)+".") for i in range(len(model.wav2vec2.encoder.layers)-4,len(model.wav2vec2.encoder.layers)))}
+                  assert set(weights)==expected
+                  state=model.load_state_dict(weights,strict=False)
+                  assert not state.unexpected_keys and not(set(state.missing_keys)&expected)
+                  groups=defaultdict(lambda:[0,0]);exact=0
+                  with torch.no_grad():
+                      for sp,x,ref in samples:
+                          z=extractor(x,sampling_rate=16000,return_tensors="pt").input_values
+                          path=model(z).logits[0].argmax(-1).tolist()
+                          pred=[q for i,q in enumerate(path) if q in allowed and (i==0 or q!=path[i-1])]
+                          groups[sp][0]+=dist(ref,pred);groups[sp][1]+=len(ref);exact+=int(ref==pred)
+                  rows=np.asarray(list(groups.values()),dtype=float);rate=float(rows[:,0].sum()/rows[:,1].sum())
+                  q=dict(reference_discrepancy_rate=rate,exact_lexical_reference_matches=exact,total_reference_phones=int(rows[:,1].sum()),speakers=len(rows))
+                  if len(rows)>=5:
+                      rng=np.random.default_rng(762);ix=rng.integers(0,len(rows),(2000,len(rows)));r=rows[ix].sum(axis=1);q["speaker_bootstrap_95"]=np.quantile(r[:,0]/r[:,1],[.025,.975]).tolist()
+                  report["checkpoints"][name]=q
+              report["status"]="reference_proxy_only"
+          report["release_approved"]=False
+          print("EDACC_INDEPENDENT_RESULT",json.dumps(report),flush=True)
+          Path("edacc-turkish-independent.json").write_text(json.dumps(report,indent=2))
+          print("LIMITATION","EdAcc lexical transcripts are not actual phoneme transcriptions; reference discrepancy is not PER or learner error diagnosis. Age metadata not included in this mirror; no inference of age. No training, no thresholds tuned, no raw audio or speaker identifiers exported. No release approval. Source: University of Edinburgh EdAcc, CC BY-SA.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edacc-turkish-independent-reference-report
+          path: edacc-turkish-independent.json
+          if-no-files-found: error
+          retention-days: 7
