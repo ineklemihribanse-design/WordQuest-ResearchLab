@@ -1,4 +1,4 @@
-name: SpeechData Engine v0.3 personal research policy regression
+name: SpeechData Engine v0.4 unbiased review selection regression
 on:
   push:
     branches: [main]
@@ -24,6 +24,7 @@ jobs:
           python research/speechdata/segment_audio.py --self-test
           python research/speechdata/annotation_queue.py --self-test
           python research/speechdata/export_manifest.py --self-test
+          python research/speechdata/select_review_batch.py --self-test
           python research/validate_private_phoneme_manifest.py --self-test
           python research/audit_turkish_edit_readiness.py --self-test
-          echo 'SpeechData Engine v0.1: synthetic fixtures only; no network media acquisition or real speaker labels.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'SpeechData Engine v0.4: synthetic fixtures only; no network media acquisition or real speaker labels.' >> "$GITHUB_STEP_SUMMARY"
