@@ -1,0 +1,56 @@
+name: Inspect open Harran pronunciation dataset file inventory
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-harran-pronunciation-inventory.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests
+      - name: Inspect public file metadata without downloading voices
+        run: |
+          python - <<'PY'
+          import json, pathlib, requests, collections, urllib.parse
+          endpoints=[
+              "https://data.mendeley.com/public-api/datasets/4bsjj9tctb/files?version=1",
+              "https://api.data.mendeley.com/datasets/publics/4bsjj9tctb?version=1",
+              "https://api.datacite.org/dois/10.17632/4bsjj9tctb.1"
+          ]
+          results=[]; files={}; licenses=set()
+          def walk(x):
+              if isinstance(x,dict):
+                  name=x.get("filename") or x.get("file_name") or x.get("name")
+                  if isinstance(name,str) and pathlib.PurePath(name).suffix.lower() in (".wav",".mp3",".flac",".m4a",".ogg",".wma",".zip",".rar",".7z",".xlsx",".xls",".csv",".pdf",".docx",".doc",".txt",".pptx",".sav",".textgrid"):
+                      # Export extension and byte counts only, not names.
+                      key=str(x.get("id") or x.get("file_id") or name)
+                      size=x.get("size") or x.get("size_bytes")
+                      files[key]=(pathlib.PurePath(name).suffix.lower(),size if isinstance(size,int) else None)
+                  for k,v in x.items():
+                      if k in ("rightsIdentifier","rightsUri","license","licence") and isinstance(v,str):licenses.add(v[:200])
+                      walk(v)
+              elif isinstance(x,list):
+                  for v in x:walk(v)
+          for u in endpoints:
+              try:
+                  r=requests.get(u,headers={"Accept":"application/json","User-Agent":"WordQuest-public-metadata-audit/1.0"},timeout=30)
+                  results.append({"host":urllib.parse.urlparse(u).hostname,"status":r.status_code})
+                  if r.ok:walk(r.json())
+              except (requests.RequestException,ValueError) as e:results.append({"host":urllib.parse.urlparse(u).hostname,"error":type(e).__name__})
+          extensions=collections.Counter(x[0] for x in files.values())
+          report=dict(source="10.17632/4bsjj9tctb.1",endpoints=results,file_extensions=dict(extensions),files_detected=len(files),audio_files=sum(extensions[x] for x in (".wav",".mp3",".flac",".m4a",".ogg",".wma")),archives=sum(extensions[x] for x in (".zip",".rar",".7z")),license_metadata=sorted(licenses),audio_downloaded=False,expert_labels_verified=False,limitation="Metadata only; archive contents and annotation coverage not verified. No raw records downloaded or exported.")
+          print("HARRAN_INVENTORY",json.dumps(report),flush=True)
+          pathlib.Path("harran-inventory.json").write_text(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harran-public-inventory
+          path: harran-inventory.json
+          retention-days: 7
