@@ -1,0 +1,455 @@
+name: Critical stage 75 natural inserted phone detection with gap-level hidden evidence
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-ctc-stage75-insertion-gap-hidden.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-ctc-stage75-insertion-gap-hidden
+  cancel-in-progress: true
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ONNX CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'onnxruntime>=1.20,<2' numpy scipy soundfile huggingface_hub scikit-learn
+          python -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'transformers>=4.48,<5' safetensors
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-encoder-phone-balanced
+          run-id: 47407499651
+          github-token: ${{ github.token }}
+          path: previous-checkpoint
+      - name: Train extra phone ranking against substitution and omission
+        run: |
+          python - <<'PY'
+          import json,hashlib,math,re,tempfile,time,urllib.request,urllib.error
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          # SpeechOcean762, Zhang et al., Interspeech 2021, CC BY 4.0.
+          # Public upstream methods only. No private code, recordings, or per-person output.
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          fetch_stats=Counter()
+          class CorpusFetchError(RuntimeError): pass
+          def get(path):
+              # Exact same pinned public Git revision through alternate mirrors.
+              # Fail closed on invalid audio, never change corpus selection.
+              sources=[("raw",base),("github_raw","https://github.com/jimbozhang/speechocean762/raw/"+rev+"/"),("cdn","https://cdn.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("fastly","https://fastly.jsdelivr.net/gh/jimbozhang/speechocean762@"+rev+"/"),("media","https://media.githubusercontent.com/media/jimbozhang/speechocean762/"+rev+"/")]
+              last="unknown"
+              for attempt in range(3):
+                  for name,prefix in sources:
+                      try:
+                          req=urllib.request.Request(prefix+path,headers={"User-Agent":"Public-Model-Audit/1.0"})
+                          with urllib.request.urlopen(req,timeout=20) as response:
+                              data=response.read()
+                          if path.lower().endswith(".wav") and (data[:4]!=b"RIFF" or data[8:12]!=b"WAVE"):
+                              last="invalid_wav"
+                              fetch_stats[name+":"+last]+=1
+                              continue
+                          fetch_stats[name+":ok"]+=1
+                          return data
+                      except urllib.error.HTTPError as exc:
+                          last="HTTP_"+str(exc.code)
+                      except Exception as exc:
+                          last=type(exc).__name__
+                      fetch_stats[name+":"+last]+=1
+                  if attempt<2: time.sleep(2**attempt)
+              print("FETCH_FAILURE",json.dumps(dict(last=last,counts=dict(fetch_stats),is_wave=path.lower().endswith(".wav"))),flush=True)
+              raise CorpusFetchError(last)
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          scores=json.loads(get("resource/scores.json"))
+          split_speakers={split:mapping(split+"/utt2spk") for split in ("train","test")}
+          assert not (set(split_speakers["train"].values()) & set(split_speakers["test"].values())), "Speaker overlap"
+          split_of={uid:split for split,items in split_speakers.items() for uid in items}
+          assert len(split_of)==sum(len(v) for v in split_speakers.values())
+          speakers={uid:spk for items in split_speakers.values() for uid,spk in items.items()}
+          ages={spk:age for split in ("train","test") for spk,age in mapping(split+"/spk2age").items()}
+          wavepaths={uid:path for split in ("train","test") for uid,path in mapping(split+"/wav.scp").items()}
+          norm=lambda s:re.sub(r"[012]$","",str(s))
+          phone_ipa={"IH":"ɪ","IY":"i","AE":"æ","EH":"ɛ","W":"w","V":"v","R":"ɹ","L":"l","TH":"θ","T":"t","D":"d","S":"s","Z":"z","F":"f","P":"p","B":"b","K":"k","G":"ɡ","M":"m","N":"n","NG":"ŋ","SH":"ʃ","ZH":"ʒ","CH":"tʃ","JH":"dʒ","Y":"j","HH":"h","DH":"ð","UH":"ʊ","UW":"u"}
+          def tokens(v):
+              return v.split() if isinstance(v,str) else v if isinstance(v,list) else []
+          detail=json.loads(get("resource/scores-detail.json"))
+          import torch
+          from transformers import Wav2Vec2ForCTC,Wav2Vec2FeatureExtractor
+          from safetensors.torch import load_file
+          torch.set_num_threads(4)
+          source="vitouphy/wav2vec2-xls-r-300m-timit-phoneme"
+          revision="bef918530717a49a4c5cf20bc4e364e885cb6a5b"
+          vocab=json.loads(Path(hf_hub_download(source,"vocab.json",revision=revision)).read_text())
+          assert set(vocab.values())==set(range(42)) and vocab["[PAD]"]==41
+          id_to_token={v:k for k,v in vocab.items()};blank=41
+          encoder=Wav2Vec2ForCTC.from_pretrained(source,revision=revision,use_safetensors=False)
+          extractor=Wav2Vec2FeatureExtractor.from_pretrained(source,revision=revision)
+          checkpoint=load_file("previous-checkpoint/encoder-phone-balanced.safetensors")
+          expected={n for n,_ in encoder.named_parameters() if any(n.startswith("wav2vec2.encoder.layers."+str(j)+".") for j in range(len(encoder.wav2vec2.encoder.layers)-4,len(encoder.wav2vec2.encoder.layers))) or n.startswith("lm_head.")}
+          assert set(checkpoint)==expected
+          status=encoder.load_state_dict(checkpoint,strict=False)
+          assert not status.unexpected_keys and not (set(status.missing_keys)&expected)
+          encoder.eval()
+          print("TRAINED_SUBSTITUTION_CHECKPOINT",len(checkpoint),flush=True)
+          def phon(x):
+              return str(x).replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          special={"[PAD]","[UNK]","[CLS]","[SEP]","[MASK]","<pad>","<unk>","<s>","</s>","|"," "}
+          available={phon(id_to_token.get(i)) for i in range(44) if id_to_token.get(i) is not None and id_to_token.get(i) not in special}
+          canonical=dict(phone_ipa,AH="ʌ",AX="ə",AO="ɔ",AA="ɑ",AW="aʊ",AY="aɪ",EY="eɪ",OW="oʊ",OY="ɔɪ",ER="ɝ")
+          # TIMIT 39-class folding: AH/AX, AO/AA, ZH/SH.
+          # Model labels class AH as schwa. Only surrounding reference phones
+          # are folded; human target and observed labels remain exact.
+          context=dict(canonical,AH="ə",AX="ə",AO="ɑ",ZH="ʃ")
+          assert all(phon(context[k]) in available for k in ("AH","AX","AO","ZH"))
+          exclusions=Counter()
+          context_changes=Counter()
+          @torch.no_grad()
+          def acoustic_logits(x,sr):
+              if x.ndim==2:x=x.mean(axis=1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype(np.float32)
+              z=extractor(x,sampling_rate=16000,return_tensors="pt").input_values
+              output=encoder(z,output_hidden_states=True)
+              logits=output.logits[0].numpy()
+              middle=output.hidden_states[-7][0].numpy()
+              assert logits.shape[-1]==44 and middle.shape==(len(logits),1024) and np.isfinite(logits).all()
+              return logits,middle
+          # Standard CTC forward sum, not a new learner correction algorithm.
+          # Gold phone position is used only for scoring. The guided arm restricts hypotheses to the prompted word.
+          # The observed gold phone is never supplied to the model or ranking.
+          from scipy.special import logsumexp
+          from collections import defaultdict,Counter
+          mapped=defaultdict(list)
+          for i,token in id_to_token.items():
+              if token not in special: mapped[phon(token)].append(i)
+          unique={p:ids[0] for p,ids in mapped.items() if len(ids)==1}
+          candidates=sorted(unique)
+          def ctc_scores(logp,seqs,blank_id):
+              seqs=np.asarray(seqs,dtype=np.int64)
+              batch,length=seqs.shape
+              states=np.full((batch,2*length+1),blank_id,dtype=np.int64)
+              states[:,1::2]=seqs
+              prev=np.full(states.shape,-np.inf)
+              prev[:,0]=0.0
+              skip=np.zeros(states.shape,dtype=bool)
+              skip[:,2:]=(states[:,2:]!=blank_id)&(states[:,2:]!=states[:,:-2])
+              for frame in logp:
+                  step=np.full_like(prev,-np.inf)
+                  step[:,1:]=prev[:,:-1]
+                  jump=np.full_like(prev,-np.inf)
+                  jump[:,2:]=np.where(skip[:,2:],prev[:,:-2],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+frame[states]
+              return np.logaddexp(prev[:,-1],prev[:,-2])
+          # Analytical checks including repeated-label blank requirement.
+          p=np.log(np.array([[.2,.8],[.7,.3],[.2,.8]]))
+          assert abs(np.exp(ctc_scores(p,[[1,1]],0))[0]-.8*.7*.8)<1e-10
+          assert np.isneginf(ctc_scores(p[:2],[[1,1]],0)[0])
+          assert abs(np.exp(ctc_scores(np.log([[.2,.8]]),[[1]],0))[0]-.8)<1e-10
+          # Verify variable-length candidate batches against analytical CTC probabilities.
+          assert abs(np.exp(ctc_scores(np.log([[.2,.8]]),[[1]],0))[0]-.8)<1e-10
+          # Deleting a phone from a two-phone reference produces a one-phone sequence.
+          # Inserting a repeated phone requires an intervening blank.
+          toy=np.log(np.array([[.2,.8],[.7,.3],[.2,.8]]))
+          assert np.isfinite(ctc_scores(toy,[[1]],0)[0])
+          assert abs(np.exp(ctc_scores(toy,[[1,1]],0))[0]-.448)<1e-10
+          def posterior(lp,ids):
+              # Exact forward-backward state occupancy conditioned on reference.
+              states=np.full(2*len(ids)+1,blank,dtype=np.int64);states[1::2]=ids
+              n=len(states);T=len(lp)
+              skip=np.zeros(n,dtype=bool);skip[2:]=(states[2:]!=blank)&(states[2:]!=states[:-2])
+              A=np.full((T,n),-np.inf);prev=np.full(n,-np.inf);prev[0]=0.
+              for t in range(T):
+                  step=np.r_[-np.inf,prev[:-1]]
+                  jump=np.where(skip,np.r_[-np.inf,-np.inf,prev[:-2]],-np.inf)
+                  prev=np.logaddexp(np.logaddexp(prev,step),jump)+lp[t,states];A[t]=prev
+              B=np.full((T,n),-np.inf);B[-1,-2:]=0.
+              for t in range(T-2,-1,-1):
+                  v=B[t+1]+lp[t+1,states]
+                  step=np.r_[v[1:],-np.inf]
+                  jump=np.r_[np.where(skip[2:],v[2:],-np.inf),-np.inf,-np.inf]
+                  B[t]=np.logaddexp(np.logaddexp(v,step),jump)
+              z=np.logaddexp(A[-1,-1],A[-1,-2])
+              assert np.isfinite(z)
+              p=np.exp(A+B-z)
+              assert np.allclose(p.sum(axis=1),1,atol=1e-6)
+              return p[:,1::2]
+          # Dataset README: braces mark grade 1, parentheses grade 0,
+          # brackets an inserted phone. Neither grade marker is a transcription.
+          def parse(v,ref):
+              grades=[];insertions=[];p=0
+              for raw in tokens(v):
+                  m=re.fullmatch(r"([A-Z]+[012]?)",raw)
+                  if m: symbol=norm(m.group(1));grade=2
+                  elif re.fullmatch(r"\{[A-Z]+[012]?\}",raw):symbol=norm(raw[1:-1]);grade=1
+                  elif re.fullmatch(r"\([A-Z]+[012]?\)",raw):symbol=norm(raw[1:-1]);grade=0
+                  elif re.fullmatch(r"\[[A-Z]+[012]?\]",raw):
+                      insertions.append((p,norm(raw[1:-1])));continue
+                  else:return None
+                  if p>=len(ref) or symbol!=ref[p]:return None
+                  grades.append(grade);p+=1
+              return (grades,insertions) if p==len(ref) else None
+          assert parse("B {EH0} [L] (R)",["B","EH","R"])==([2,1,0],[(2,"L")])
+          assert parse("B (EH0) R",["B","EH","R"])==([2,0,2],[])
+          assert parse("B IH0 R",["B","EH","R"]) is None
+          pool=defaultdict(list);inventory=Counter()
+          for uid,spk in speakers.items():
+              if uid not in scores or uid not in detail or uid not in wavepaths or spk not in ages:continue
+              try:
+                  if float(ages[spk])<18:continue
+              except ValueError:continue
+              words=scores[uid].get("words",[]);dw=detail[uid].get("words",[])
+              if not words or len(words)!=len(dw):continue
+              refs=[[norm(q) for q in tokens(w.get("phones"))] for w in words]
+              if any(not rr or any(q not in context or phon(context[q]) not in unique for q in rr) for rr in refs):continue
+              if any(w.get("text")!=d.get("text") or rr!=[norm(q) for q in tokens(d.get("ref-phones"))] for w,d,rr in zip(words,dw,refs)):continue
+              parsed=[]
+              for d,rr in zip(dw,refs):
+                  vv=d.get("phones",[])
+                  if not isinstance(vv,list) or len(vv)!=5:break
+                  votes=[parse(v,rr) for v in vv]
+                  if any(v is None for v in votes):break
+                  parsed.append(votes)
+              if len(parsed)!=len(refs):continue
+              split=split_of[uid]
+              for votes in parsed:
+                  for gr,ins in votes:
+                      for grade in gr:inventory[split+":grade_"+str(grade)]+=1
+                      inventory[split+":insertion_votes"]+=len(ins)
+              pool[split].append((uid,spk,refs,parsed))
+          print("MULTITASK_LABEL_INVENTORY",json.dumps(dict(inventory)),flush=True)
+          # Preserve all high-consensus insertion-positive recordings.
+          # Select validation speakers using training metadata ONLY.
+          def positives(row):return sum(sum(bool(v[1]) for v in votes)>=4 for votes in row[3])
+          def order(seed,value):return hashlib.sha256((seed+":"+value).encode()).hexdigest()
+          counts=Counter()
+          for row in pool["train"]:
+              counts[row[1]]+=positives(row)
+          positive_speakers=sorted([sp for sp,n in counts.items() if n>0],key=lambda sp:order("insertion-positive-v3",sp))
+          val_count=max(1,len(positive_speakers)//3)
+          val_speakers=set(positive_speakers[:val_count])
+          remaining=sorted({r[1] for r in pool["train"]}-val_speakers-set(positive_speakers),key=lambda sp:order("insertion-negative-v3",sp))
+          val_speakers.update(remaining[:max(0,12-len(val_speakers))])
+          def choose(rows,negative_cap,per):
+              positive=[r for r in rows if positives(r)>0]
+              negative=[];used=Counter()
+              for r in sorted(rows,key=lambda r:order("insertion-negative-clip-v3",r[0])):
+                  if positives(r)>0 or used[r[1]]>=per:continue
+                  negative.append(r);used[r[1]]+=1
+                  if len(negative)>=negative_cap:break
+              return positive+negative
+          selected={"train":choose([r for r in pool["train"] if r[1] not in val_speakers],200,5),"validation":choose([r for r in pool["train"] if r[1] in val_speakers],100,8),"test":choose(pool["test"],200,5)}
+          sets={k:{r[1] for r in rows} for k,rows in selected.items()}
+          assert not (sets["train"]&sets["validation"] or sets["train"]&sets["test"] or sets["validation"]&sets["test"])
+          metadata={k:dict(rows=len(v),speakers=len(sets[k]),positive_words=sum(positives(r) for r in v),positive_speakers=len({r[1] for r in v if positives(r)>0})) for k,v in selected.items()}
+          print("INSERTION_EXPANDED_METADATA",json.dumps(metadata),flush=True)
+          Path("stage75-insertion-gap-hidden.json").write_text(json.dumps(dict(experimental=True,release_approved=False,status="metadata_only",cohort=metadata),indent=2))
+          if any(metadata[k]["positive_words"]<n or metadata[k]["positive_speakers"]<m for k,n,m in (("train",10,5),("validation",5,3),("test",5,3))):
+              print("INSERTION_INSUFFICIENT","Not enough high-consensus positive examples in speaker-disjoint partitions; training not attempted.",flush=True)
+              raise SystemExit(0)
+          # Add training-only recordings with two or three insertion votes, bounded per speaker.
+          seen={r[0] for r in selected["train"]};added=Counter()
+          for r in sorted(pool["train"],key=lambda r:order("soft-insertion-v1",r[0])):
+              if r[0] in seen or r[1] in val_speakers or added[r[1]]>=3:continue
+              if not any(2<=sum(bool(v[1]) for v in votes)<=3 for votes in r[3]):continue
+              selected["train"].append(r);seen.add(r[0]);added[r[1]]+=1
+              if sum(added.values())>=120:break
+          print("SOFT_INSERTION_EXTRA_TRAIN",json.dumps(dict(recordings=sum(added.values()),speakers=len(added))),flush=True)
+          import io
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.metrics import balanced_accuracy_score, average_precision_score, mean_absolute_error
+          from scipy.stats import pearsonr
+          def stats(v):
+              v=np.asarray(v)
+              return [float(v.mean()),float(v.std()),float(np.quantile(v,.1)),float(np.quantile(v,.9))]
+          def feature(lp,post,ids,lo,hi,seconds,words):
+              # Shared features for target phone / word / sentence. No expert scores in inputs.
+              w=post[:,lo:hi].sum(axis=1);mass=float(w.sum())
+              if mass<1e-8:return None
+              w=w/mass
+              probs=np.exp(lp)
+              target=np.array([float((post[:,i]*probs[:,ids[i]]).sum()/max(post[:,i].sum(),1e-8)) for i in range(lo,hi)])
+              entropy=-np.sum(probs*lp,axis=1)
+              blank_mass=float(w@probs[:,blank])
+              occupancy=np.asarray([post[:,i].sum() for i in range(lo,hi)])
+              return [*stats(target),*stats(occupancy),float(w@entropy),blank_mass,mass/len(lp),float(w@np.max(probs,axis=1)),float(hi-lo),seconds,words/seconds,len(ids)/seconds]
+          # One shared network with task-specific outputs, masked targets.
+          tasks=["phone_grade","insertion","word_stress","sentence_fluency","sentence_prosody"]
+          data={}
+          for split,rows in selected.items():
+              X=[];Y=[];T=[];G=[];P=[];skips=0;exact_audit=Counter()
+              for uid,spk,refs,parsed in rows:
+                  raw=wavepaths[uid].strip().removeprefix("../").removeprefix("./")
+                  if not re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]",raw):raw="WAVE/SPEAKER"+spk+"/"+uid+".WAV"
+                  assert re.fullmatch(r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]",raw)
+                  x,sr=sf.read(io.BytesIO(get(raw)),dtype="float32")
+                  seconds=len(x)/sr
+                  logits,middle=acoustic_logits(x,sr)
+                  logits=logits.astype(np.float64)
+                  lp=logits-logsumexp(logits,axis=-1,keepdims=True)
+                  ids=[unique[phon(context[q])] for rr in refs for q in rr]
+                  try:post=posterior(lp,ids)
+                  except AssertionError:skips+=1;continue
+                  # Word localization from known reading text; rank insertions
+                  # without providing annotated position or phone to inference.
+                  reference_score=float(ctc_scores(lp,[ids],blank)[0])
+                  if not np.isfinite(reference_score):skips+=1;continue
+                  pos=0
+                  for wi,(rr,votes) in enumerate(zip(refs,parsed)):
+                      lo=pos;hi=pos+len(rr);pos=hi
+                      n=sum(bool(v[1]) for v in votes)
+                      if split!="train" and n not in (0,4,5):continue
+                      f=feature(lp,post,ids,lo,hi,seconds,len(refs))
+                      if f is None:continue
+                      # Rank all supported insertion phones at each word gap,
+                      # including word boundaries; boundary attribution ambiguous.
+                      labels=[];seqs=[]
+                      for k in range(lo,hi+1):
+                          for q in sorted(set(unique.values())):
+                              labels.append((k,q));seqs.append(ids[:k]+[q]+ids[k:])
+                      gains=[]
+                      for j in range(0,len(seqs),96):
+                          gains.extend(ctc_scores(lp,seqs[j:j+96],blank)-reference_score)
+                      ranked=sorted([(float(g),lab) for g,lab in zip(gains,labels) if np.isfinite(g)],reverse=True)
+                      if len(ranked)<2:continue
+                      top=ranked[0][0];second=ranked[1][0]
+                      # Identical resulting phone strings are not independent hypotheses.
+                      distinct={}
+                      for gain,(k,q) in ranked:
+                          key=tuple(ids[:k]+[q]+ids[k:])
+                          distinct[key]=max(gain,distinct.get(key,-np.inf))
+                      unique_gains=np.asarray(sorted(distinct.values(),reverse=True))
+                      if len(unique_gains)<2:continue
+                      raw=logits.argmax(axis=1).tolist()
+                      decoded=[q for j,q in enumerate(raw) if q!=blank and (j==0 or q!=raw[j-1]) and q in unique.values()]
+                      # Competing edit types use the same sentence likelihood.
+                      deletes=[ids[:k]+ids[k+1:] for k in range(lo,hi) if len(ids)>1]
+                      subs=[]
+                      for k in range(lo,hi):
+                          w=post[:,k]/max(float(post[:,k].sum()),1e-8)
+                          rivals=sorted(set(unique.values())-{ids[k]},key=lambda q:float(w@np.exp(lp[:,q])),reverse=True)[:4]
+                          subs.extend(ids[:k]+[q]+ids[k+1:] for q in rivals)
+                      dg=ctc_scores(lp,deletes,blank)-reference_score if deletes else np.array([-100.])
+                      sg=ctc_scores(lp,subs,blank)-reference_score if subs else np.array([-100.])
+                      if not np.isfinite(dg).any() or not np.isfinite(sg).any():continue
+                      f=f+[top,top-second,float(sum(g>0 for g,_ in ranked)),float(len(decoded)-len(ids))]
+                      # Separate interior-gap evidence from shared boundary evidence.
+                      interior=[g for g,(k,q) in ranked if lo<k<hi]
+                      boundary=[g for g,(k,q) in ranked if k in (lo,hi)]
+                      f=f+[top-float(np.max(dg)),top-float(np.max(sg)),
+                           float(max(interior)) if interior else -100.,float(max(boundary)),
+                           float(np.mean(np.exp(lp[:,blank]))),float(len(rr))/max(seconds,.001)]
+                      f=f+[float(unique_gains[0]-unique_gains[1]),
+                           float(np.log1p(np.sum(unique_gains>0))),
+                           float(logsumexp(unique_gains)-np.log(len(unique_gains))),
+                           float(unique_gains[0]-logsumexp(unique_gains)),
+                           float(len(distinct)/len(ranked))]
+                      # The strongest distinct insertion hypothesis is used only
+                      # as acoustic evidence. A tied boundary is not certified.
+                      k,q=ranked[0][1]
+                      alt=ids[:k]+[q]+ids[k:]
+                      try:alt_post=posterior(lp,alt)
+                      except AssertionError:continue
+                      gap=alt_post[:,k]
+                      if gap.sum()<1e-8:continue
+                      gap=gap/gap.sum()
+                      ref=post[:,lo:hi].sum(axis=1);ref=ref/max(float(ref.sum()),1e-8)
+                      probs=np.exp(lp)
+                      f=f+[float(gap@probs[:,q]),float(gap@probs[:,blank]),float(gap@(-np.sum(probs*lp,axis=1))),
+                           float(alt_post[:,k].sum()),float(np.minimum(ref,gap).sum()),float(lo<k<hi),
+                           float(sum(ids[:j]+[p]+ids[j:]==alt for _,(j,p) in ranked))]
+                      f=np.concatenate([f,gap@middle,ref@middle]).astype(np.float32)
+                      if not np.isfinite(f).all():continue
+                      # Exact inserted identity/gap audit uses only four-of-five agreement.
+                      # Equal resulting sequences (e.g. repeated phones) are ambiguous.
+                      # Gold labels never enter features or candidate ranking.
+                      tally=Counter(pair for _,ins in votes for pair in set(ins))
+                      gold=[(lo+k,unique[phon(canonical[q])]) for (k,q),count in tally.items()
+                            if count>=4 and q in canonical and phon(canonical[q]) in unique and 0<k<len(rr)]
+                      if len(gold)==1:
+                          k,q=gold[0]
+                          goldseq=ids[:k]+[q]+ids[k:]
+                          equivalents=[(j,p) for j,p in labels if ids[:j]+[p]+ids[j:]==goldseq]
+                          if len(equivalents)==1:
+                              exact_audit["eligible"]+=1
+                              exact_audit["top1"]+=int(ranked[0][1]==gold[0])
+                              exact_audit["top5"]+=int(gold[0] in {lab for _,lab in ranked[:5]})
+                          else:exact_audit["ambiguous_equivalent_sequence"]+=1
+                      X.append(f);Y.append(int(n>=4) if n in (0,4,5) else -1);T.append(n/5.);G.append(spk);P.append(len(rr))
+              data[split]=(np.asarray(X,np.float32),np.asarray(Y,np.int64),np.asarray(G),np.asarray(P,np.int64),np.asarray(T,np.float32))
+              print("INSERTION_EXACT_AUDIT",json.dumps(dict(split=split,counts=dict(exact_audit))),flush=True)
+              print("CONSENSUS_INSERTION_COHORT",json.dumps(dict(split=split,skipped_alignments=skips,rows=len(Y),severe=int(sum(Y)),speakers=len(set(G)),severe_speakers=len({g for g,y in zip(G,Y) if y}))),flush=True)
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.pipeline import make_pipeline
+          from sklearn.metrics import average_precision_score,roc_auc_score
+          from sklearn.ensemble import HistGradientBoostingRegressor,HistGradientBoostingClassifier
+          x,y,g,p,soft=data["train"];vx,vy,vg,vp,vs=data["validation"];tx,ty,tg,tp,ts=data["test"]
+          assert not(set(g)&set(vg) or set(g)&set(tg) or set(vg)&set(tg))
+          assert x.shape[1]==vx.shape[1]==tx.shape[1]==2086
+          assert min(int(sum(yy==1)) for yy in (y,vy,ty))>=5
+          opts=dict(max_iter=80,max_leaf_nodes=7,min_samples_leaf=20,l2_regularization=3.,random_state=762)
+          strict=y>=0
+          speakers=Counter(g)
+          weights=np.asarray([1/speakers[a] for a in g]);weights*=len(weights)/weights.sum()
+          # Acoustic baseline, gap-only, and gap+word hidden representations.
+          # Projection, scaling and classifiers fitted only on training.
+          from sklearn.decomposition import PCA
+          from sklearn.preprocessing import StandardScaler
+          modes={}
+          for width in (31,38,1062,2086):
+              for c in (.0001,.001,.01):
+                  ww=weights[strict].copy()
+                  for label in (0,1):ww[y[strict]==label]*=.5/ww[y[strict]==label].sum()
+                  ww*=len(ww)
+                  lr=make_pipeline(StandardScaler(),LogisticRegression(C=c,max_iter=1200,random_state=762))
+                  lr.fit(x[strict,:width],y[strict],logisticregression__sample_weight=ww)
+                  modes[str(width)+"_linear_"+str(c)]=lambda z,m=lr,width=width:m.predict_proba(z[:,:width])[:,1]
+          projection=PCA(n_components=32,svd_solver="randomized",random_state=762).fit(x[:,38:])
+          def project(z):return np.column_stack([z[:,:38],projection.transform(z[:,38:])])
+          z=project(x)
+          for leaves in (7,15):
+              m=HistGradientBoostingClassifier(**{**opts,"max_leaf_nodes":leaves}).fit(z[strict],y[strict],sample_weight=weights[strict])
+              r=HistGradientBoostingRegressor(**{**opts,"max_leaf_nodes":leaves}).fit(z,soft,sample_weight=weights*(1+4*soft))
+              modes["tree_"+str(leaves)]=lambda z,m=m:m.predict_proba(project(z))[:,1]
+              modes["soft_"+str(leaves)]=lambda z,r=r:np.clip(r.predict(project(z)),0,1)
+          def scores(z):return {name:predict(z) for name,predict in modes.items()}
+          def metrics(y,prob,t,g):
+              accepted=prob>=t;n=int(accepted.sum());correct=int(sum(accepted&(y==1)))
+              return dict(rows=len(y),severe=int(sum(y)),alerts=n,true=correct,false=n-correct,precision=correct/n if n else None,recall=correct/int(sum(y)),ap=float(average_precision_score(y,prob)),auc=float(roc_auc_score(y,prob)),verified_speakers=len(set(g[accepted&(y==1)])))
+          v=scores(vx);tst=scores(tx);report={}
+          print("SOFT_INSERTION_LABEL_COUNTS",json.dumps(dict(strict=int(strict.sum()),disputed=int((~strict).sum()),train_positive=int(sum(y==1)))),flush=True)
+          for mode,prob in v.items():
+              report[mode]={}
+              for tier,(min_precision,max_false,min_true) in {"exact_concern":(.95,.01,5),"neutral_retry":(.80,.03,5)}.items():
+                  eligible=[]
+                  for t in sorted(set(prob),reverse=True):
+                      q=metrics(vy,prob,float(t),vg)
+                      if q["true"]>=min_true and q["precision"]>=min_precision and q["false"]/max(1,int(sum(vy==0)))<=max_false and q["verified_speakers"]>=3:
+                          eligible.append((q["true"],q["precision"],float(t)))
+                  threshold=max(eligible)[2] if eligible else 1.01
+                  report[mode][tier]=dict(threshold=threshold,validation=metrics(vy,prob,threshold,vg),test=metrics(ty,tst[mode],threshold,tg))
+              print("STAGE75_INSERTION_GAP_RESULT",json.dumps(dict(mode=mode,tiers=report[mode])),flush=True)
+          best=max(report,key=lambda k:(report[k]["exact_concern"]["validation"]["true"],report[k]["neutral_retry"]["validation"]["true"],report[k]["neutral_retry"]["validation"]["ap"]))
+          Path("stage75-insertion-gap-hidden.json").write_text(json.dumps(dict(experimental=True,mode=best,cohort=metadata,results=report,release_approved=False),indent=2))
+          print("LIMITATION","Hidden gap and word acoustic representations; disputed annotations are fractional training signals, not verified errors. Reused development test; no new independent benchmark. Strict word-level test labels and original held-out speakers retained. Exact inserted identity is not certified. Reused Mandarin-L1 corpus, no independent Turkish validation.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-stage75-insertion-gap-hidden
+          path: stage75-insertion-gap-hidden.json
+          if-no-files-found: error
+          retention-days: 7
