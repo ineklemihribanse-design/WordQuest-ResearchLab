@@ -1,0 +1,67 @@
+name: Discover explicit adult Turkish accent records in public Common Voice subsets
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-common-voice-accent-discovery.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'huggingface_hub>=0.30,<2' pyarrow requests
+      - name: Scan metadata only, no audio downloads or training
+        run: |
+          python - <<'PY'
+          import json,re
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          from huggingface_hub import HfApi,HfFileSystem
+          import pyarrow.parquet as pq
+          api=HfApi();fs=HfFileSystem()
+          sources=["saeedzou/common-voice-17-en-age-gender-accent-sampled","Trelis/cv-en-scripted-test-500"]
+          adults={"twenties","thirties","forties","fourties","fifties","sixties","seventies","eighties","nineties"}
+          reports={}
+          for repo in sources:
+              counts=Counter();speakers=set();accent_matches=Counter()
+              report={"source":repo,"original_license":"Common Voice CC0; verify mirror provenance and current terms before ingest","audio_read":False,"train":False,"L1_verified":False}
+              try:
+                  revision=api.dataset_info(repo).sha
+                  report["revision"]=revision
+                  files=[f for f in api.list_repo_files(repo,repo_type="dataset",revision=revision) if f.endswith(".parquet")]
+                  report["shards"]=len(files)
+                  for file in sorted(files):
+                      with fs.open("datasets/"+repo+"@"+revision+"/"+file,"rb",block_size=128*1024) as f:
+                          pf=pq.ParquetFile(f);names=set(pf.schema_arrow.names)
+                          ac="accents" if "accents" in names else "accent" if "accent" in names else None
+                          if not ac or not {"age","client_id"}<=names:
+                              counts["shards_missing_metadata"]+=1;continue
+                          for batch in pf.iter_batches(columns=[ac,"age","client_id"],batch_size=2048):
+                              for row in batch.to_pylist():
+                                  counts["scanned"]+=1
+                                  value=str(row.get(ac) or "").strip().casefold()
+                                  if not re.search(r"(?<!\w)(turkish|türkçe|turkce)(?!\w)",value):continue
+                                  counts["explicit_accent"]+=1
+                                  if str(row.get("age") or "").strip().lower() not in adults:
+                                      counts["excluded_unknown_or_nonadult"]+=1;continue
+                                  if not row.get("client_id"):
+                                      counts["excluded_no_speaker"]+=1;continue
+                                  counts["eligible_adult_accent"]+=1;speakers.add(row["client_id"])
+                          counts["shards_scanned"]+=1
+                  report.update(counts=dict(counts),eligible_speakers=len(speakers),status="complete")
+              except Exception as e:report.update(status="incomplete",error=type(e).__name__,counts=dict(counts),eligible_speakers=len(speakers))
+              reports[repo]=report
+              print("CV_TURKISH_DISCOVERY",json.dumps(report),flush=True)
+          Path("common-voice-turkish-discovery.json").write_text(json.dumps(reports,indent=2))
+          print("LIMITATION","Self-reported accent is not verified first language or phoneme error annotation. Count metadata only. No identities, raw voices or transcripts exported. No automatic training or validation approval.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: common-voice-turkish-discovery
+          path: common-voice-turkish-discovery.json
+          retention-days: 7
