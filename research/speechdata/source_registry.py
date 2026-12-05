@@ -29,8 +29,13 @@ def validate(rows):
         # Approval records are assertions, not automated legal verification.
         for k in ("rights_evidence_id","speaker_permission_id","reviewer_id","acquisition_permission_id"):
             require(valid_id(r.get(k)),"missing documented permission evidence")
-        for k in ("adult_confirmed","self_reported_l1_confirmed","research_permission","commercial_training_permission","acquisition_permission","rights_reviewed"):
+        for k in ("adult_confirmed","self_reported_l1_confirmed","research_permission","acquisition_permission","rights_reviewed"):
             require(r.get(k) is True,"required permission or provenance missing")
+        scope=r.get("use_scope","commercial_allowed")
+        require(scope in ("personal_research_only","commercial_allowed"),"invalid use scope")
+        require(type(r.get("commercial_training_permission")) is bool,"commercial permission must be explicit")
+        require(scope=="personal_research_only" or r["commercial_training_permission"] is True,"commercial permission missing")
+        counts["personal_research_only" if scope=="personal_research_only" else "commercial_allowed"]+=1
         require(isinstance(r.get("self_reported_l1"),str) and r["self_reported_l1"].strip(),"missing L1")
         require(valid_id(r.get("speaker_id")),"missing private speaker ID")
         require(r.get("acquisition_method") in ("creator_original","authorized_export","licensed_corpus_download"),"unapproved acquisition route")
@@ -61,6 +66,11 @@ class Tests(unittest.TestCase):
         for field in ("speaker_permission_id","acquisition_permission","commercial_training_permission","adult_confirmed","rights_reviewed"):
             r=self.approved();r.pop(field)
             with self.assertRaises(ValueError):validate([r])
+    def test_personal_research_only(self):
+        r=dict(self.approved(),use_scope="personal_research_only",commercial_training_permission=False)
+        self.assertEqual(report([r])["source_counts"]["personal_research_only"],1)
+        with self.assertRaises(ValueError):validate([dict(r,research_permission=False)])
+        with self.assertRaises(ValueError):validate([dict(r,use_scope="commercial_allowed")])
     def test_wrong_acquisition(self):
         r=self.approved();r["acquisition_method"]="scrape"
         with self.assertRaises(ValueError):validate([r])
