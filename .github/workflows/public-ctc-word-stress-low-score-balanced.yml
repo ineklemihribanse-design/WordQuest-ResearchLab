@@ -315,7 +315,7 @@ jobs:
                   if q["true"]>=5 and q["verified_speakers"]>=3 and q["precision"]>=.90 and q["false_rate"]<=.02:candidates.append((q["true"],q["precision"],float(t)))
               t=max(candidates)[2] if candidates else 1.01
               p=m.predict_proba(tx[:,:width])[:,1];sc,lr=m[0],m[1]
-              report.update(status="trained",width=width,C=c,threshold=t,validation=metrics(vy,v,vg,t),test=metrics(ty,p,t),model=dict(mean=sc.mean_.tolist(),scale=sc.scale_.tolist(),coef=lr.coef_[0].tolist(),intercept=float(lr.intercept_[0])))
+              report.update(status="trained",width=width,C=c,threshold=t,validation=metrics(vy,v,vg,t),test=metrics(ty,p,tg,t),model=dict(mean=sc.mean_.tolist(),scale=sc.scale_.tolist(),coef=lr.coef_[0].tolist(),intercept=float(lr.intercept_[0])))
           print("LOW_STRESS_RESULT",json.dumps({k:v for k,v in report.items() if k!="model"},allow_nan=False),flush=True)
           Path("word-stress-low-score.json").write_text(json.dumps(report,indent=2,allow_nan=False))
           print("LIMITATION","Rare low expert stress-score screening, not exact syllable-level stress diagnosis. Test cohort not enriched. Known text and model-derived alignment; reused Mandarin-L1 corpus; independent Turkish test needed.")
