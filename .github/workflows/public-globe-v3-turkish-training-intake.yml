@@ -1,0 +1,80 @@
+name: Locate eligible self-reported Turkish-accent English training recordings
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-globe-v3-turkish-training-intake.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-globe-v3-turkish-training-intake
+  cancel-in-progress: true
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'huggingface_hub>=0.30,<2' pyarrow requests
+      - name: Inspect original accent metadata in training shards only
+        run: |
+          python - <<'PY'
+          import json,re,concurrent.futures
+          from collections import Counter
+          from pathlib import Path
+          import pyarrow.parquet as pq
+          from huggingface_hub import HfApi,HfFileSystem
+          repo="MushanW/GLOBE_V3"
+          api=HfApi();info=api.dataset_info(repo);rev=info.sha
+          license=getattr(info.card_data,"license",None)
+          assert license=="cc0-1.0",f"Unapproved license {license}"
+          files=[f for f in api.list_repo_files(repo,repo_type="dataset",revision=rev) if re.search(r"(^|/)train-.*[.]parquet$",f)]
+          assert files,"No train shards"
+          def adult(age):
+              return str(age or "").strip().lower() in {"twenties","thirties","forties","fourties","fifties","sixties","seventies","eighties","nineties"}
+          def original_turkish(accent):
+              # Only explicit self-reported Turkish accent; never predicted labels,
+              # nationality, place of birth, speaker identification or inferred L1.
+              return bool(re.fullmatch(r"(turkish|turkish accent|turkish english|turkish-accented english|english with (a )?turkish accent|türkçe aksan)",str(accent or "").strip(),re.I))
+          def scan(file):
+              counts=Counter();labels=Counter();fs=HfFileSystem()
+              with fs.open("datasets/"+repo+"@"+rev+"/"+file,"rb",block_size=128*1024) as f:
+                  pf=pq.ParquetFile(f)
+                  columns=["common_voice_accents","common_voice_age","common_voice_sentence"]
+                  assert set(columns)<=set(pf.schema_arrow.names)
+                  for batch in pf.iter_batches(columns=columns,batch_size=4096):
+                      for row in batch.to_pylist():
+                          counts["rows"]+=1
+                          label=str(row.get("common_voice_accents") or "").strip()
+                          if not re.search(r"turk|türk",label,re.I):continue
+                          # Do not publish free-form metadata or speaker identifiers.
+                          counts["turkish_related_metadata"]+=1
+                          if not original_turkish(label):
+                              counts["ambiguous_excluded"]+=1;continue
+                          counts["explicit_accent"]+=1
+                          if not adult(row.get("common_voice_age")):
+                              counts["unknown_or_nonadult_excluded"]+=1;continue
+                          if not str(row.get("common_voice_sentence") or "").strip():
+                              counts["missing_text_excluded"]+=1;continue
+                          counts["eligible_acoustic_candidate"]+=1
+                  counts["speaker_id_available"]=int(any(c in pf.schema_arrow.names for c in ("client_id","speaker_id","common_voice_client_id")))
+              return counts
+          counts=Counter();failures=0;done=0
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+              for file,future in zip(files,ex.map(lambda f: scan(f),files)):
+                  counts.update(future);done+=1
+                  if done%20==0:print("TRAIN_INTAKE_PROGRESS",json.dumps(dict(shards=done,total=len(files),eligible=counts["eligible_acoustic_candidate"])),flush=True)
+          result=dict(source=repo,revision=rev,license=license,split="train",shards=done,counts=dict(counts),phoneme_ground_truth=False,verified_turkish_L1=False,raw_audio_exported=False,training_performed=False,
+              speaker_group_metadata_available=counts["speaker_id_available"]==done,eligible_for_acoustic_pretraining_only=counts["eligible_acoustic_candidate"]>0,release_approved=False)
+          print("TURKISH_TRAIN_INTAKE",json.dumps(result),flush=True)
+          Path("turkish-training-intake.json").write_text(json.dumps(result,indent=2))
+          print("LIMITATION","Original accent metadata is self-reported, not verified native language. Only original train shards examined. No audio training or phoneme-error labels. Do not use as validation/test; independent speaker-group metadata needed before claiming held-out performance. No personal data exported.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: turkish-training-intake
+          path: turkish-training-intake.json
+          if-no-files-found: error
+          retention-days: 7
