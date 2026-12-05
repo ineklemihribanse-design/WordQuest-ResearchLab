@@ -1,0 +1,103 @@
+name: Lena public pace and phrase continuity benchmark
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-kokoro-pace-naturalness.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-kokoro-pace-naturalness
+  cancel-in-progress: true
+jobs:
+  tts:
+    name: Compare voice speeds and phrase segmentation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONNX_PROVIDER: CPUExecutionProvider
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng libsndfile1
+          python -m pip install 'kokoro-onnx==0.6.1' soundfile
+      - name: Fetch and verify public model
+        run: |
+          base=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1
+          curl --fail --location --retry 3 "$base/kokoro-v1.0.int8.onnx" -o model.onnx
+          curl --fail --location --retry 3 "$base/voices-v1.0.bin" -o voices.bin
+          echo 'ae315a79b623f244700e4afb9246c46a26066782e049ba174bf3ba433970ee9c  model.onnx' | sha256sum -c -
+          echo 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d  voices.bin' | sha256sum -c -
+      - name: Compare Nicole and Emma at three speaking speeds
+        run: |
+          python - <<'PY'
+          import json,time,re,statistics
+          import numpy as np
+          import onnxruntime as ort
+          from kokoro_onnx import Kokoro
+          opts=ort.SessionOptions()
+          opts.intra_op_num_threads=4
+          opts.inter_op_num_threads=1
+          sess=ort.InferenceSession("model.onnx",sess_options=opts,providers=["CPUExecutionProvider"])
+          engine=Kokoro.from_session(sess,"voices.bin")
+          texts=[
+              "Hello! How are you today?",
+              "Listen carefully, repeat the sentence, and then try saying it in your own words.",
+              "I was going to the library after lunch, but my friend called me, so we decided to meet at the station instead."
+          ]
+          def parts(text,limit):
+              result=[]
+              while len(text)>limit:
+                  cut=text.rfind(" ",0,limit+1)
+                  if cut<=0:raise ValueError("Unsplit word")
+                  clause=[m.end() for m in re.finditer(r"[,;:] ",text[:limit+1]) if m.end()>=limit//2]
+                  if clause:cut=clause[-1]
+                  result.append(text[:cut].strip());text=text[cut:].strip()
+              if text:result.append(text)
+              return result
+          def signal_metrics(x,sr):
+              assert sr==24000 and len(x)>100 and np.isfinite(x).all()
+              rms=np.sqrt(np.mean(x*x))
+              peak=float(np.max(np.abs(x)))
+              assert rms>1e-5 and peak>0
+              n=sr//50
+              blocks=x[:len(x)//n*n].reshape(-1,n)
+              active=np.sqrt(np.mean(blocks*blocks,axis=1))>max(.001,rms*.08)
+              if not active.any():raise ValueError("No active audio")
+              idx=np.flatnonzero(active)
+              return dict(duration=len(x)/sr,peak=peak,clipping=float(np.mean(np.abs(x)>=.999)),
+                  leading_silence=float(idx[0]*.02),trailing_silence=float((len(active)-1-idx[-1])*.02),
+                  inactive_fraction=float(1-active.mean()))
+          for voice,lang in [("af_nicole","en-us"),("bf_emma","en-gb")]:
+              engine.create("Ready.",voice=voice,speed=1.,lang=lang)
+              for rate in (.85,1.,1.15):
+                  for cap in (80,120,240):
+                      records=[]
+                      for text_id,text in enumerate(texts):
+                          chunks=parts(text,cap)
+                          assert " ".join(chunks)==text
+                          durations=[];times=[];stats=[]
+                          for chunk in chunks:
+                              t=time.perf_counter()
+                              x,sr=engine.create(chunk,voice=voice,speed=rate,lang=lang)
+                              elapsed=time.perf_counter()-t
+                              m=signal_metrics(np.asarray(x,dtype=np.float64),sr)
+                              durations.append(m["duration"]);times.append(elapsed);stats.append(m)
+                          t=0.;end=0.;gap=0.
+                          for j,(gen,duration) in enumerate(zip(times,durations)):
+                              t+=gen
+                              if j:gap+=max(0.,t-end)
+                              end=max(t,end)+duration
+                          joins=sum(stats[j-1]["trailing_silence"]+stats[j]["leading_silence"] for j in range(1,len(stats)))
+                          records.append(dict(text_id=text_id,parts=len(chunks),first_generation=times[0],duration=sum(durations),rtf=sum(times)/sum(durations),
+                              simulated_gap=gap,join_silence_proxy=joins,max_clipping=max(m["clipping"] for m in stats)))
+                      print("LENA_PACE_RESULT",json.dumps(dict(voice=voice,speed=rate,chunk_limit=cap,records=records,
+                          median_rtf=statistics.median(m["rtf"] for m in records),
+                          median_first_generation=statistics.median(m["first_generation"] for m in records))),flush=True)
+          print("LIMITATION","Public INT8 Kokoro CPU benchmark, not Android FP32 performance or perceptual naturalness. Pauses are amplitude proxies; listening validation required. No audio artifacts.",flush=True)
+          PY
