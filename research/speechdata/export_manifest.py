@@ -42,7 +42,7 @@ def assemble(sources,segments,labels,assignments,salt,root):
         require(y.get("quality_status")=="usable","unusable label")
         # IDs refer to private evidence; they do not establish permission by themselves.
         rows.append(dict(schema="wq-phoneme-intake-v1",speaker_id=r["speaker_id"],consent_record_id=r["speaker_permission_id"],
-          adult_confirmed=True,self_reported_l1=r["self_reported_l1"],research_permission=True,commercial_training_permission=True,
+          adult_confirmed=True,self_reported_l1=r["self_reported_l1"],research_permission=True,commercial_training_permission=r["commercial_training_permission"],use_scope=r.get("use_scope","commercial_allowed"),
           split=frozen[r["speaker_id"]]["split"],session_id=r["source_id"],prompt_id=k,audio_path=s["audio_path"],sha256=s["sha256"],sample_rate=16000,
           reference_phones=y["reference_phones"],actual_phone_sequence=y["actual_phone_sequence"],annotator_1=y["annotator_1"],annotator_2=y["annotator_2"],
           adjudication_status=y["adjudication_status"],acceptable_variant=y["acceptable_variant"],quality_status="usable"))
@@ -75,13 +75,14 @@ class Tests(unittest.TestCase):
                 f.setnchannels(1);f.setsampwidth(2);f.setframerate(16000)
                 f.writeframes(array.array("h",[int(4000*math.sin(2*math.pi*200*i/16000)) for i in range(8000)]).tobytes())
             sha=hashlib.sha256(audio.read_bytes()).hexdigest()
-            r=RegistryTests().approved();salt=b"a"*32
+            r=dict(RegistryTests().approved(),use_scope="personal_research_only",commercial_training_permission=False);salt=b"a"*32
             s=dict(segment_id="s",source_id=r["source_id"],speaker_id=r["speaker_id"],sha256=sha,audio_path="s.wav",quality={"status":"review"},annotation_status="unverified")
             y=dict(segment_id="s",segment_sha256=sha,label_status="human_reviewed",adjudication_status="agreed",quality_status="usable",
                 reference_phones=["θ"],actual_phone_sequence=["t"],annotator_1="h1",annotator_2="h2",acceptable_variant=False)
             a=dict(speaker_id=r["speaker_id"],split=assign(r["speaker_id"],salt))
             rows,report=assemble([r],[s],[y],[a],salt,root)
             self.assertEqual(len(rows),1);self.assertFalse(report["release_approved"])
+            self.assertFalse(rows[0]["commercial_training_permission"]);self.assertEqual(rows[0]["use_scope"],"personal_research_only")
             bad=dict(a,split="test" if a["split"]!="test" else "train")
             with self.assertRaises(ValueError):assemble([r],[s],[y],[bad],salt,root)
 
