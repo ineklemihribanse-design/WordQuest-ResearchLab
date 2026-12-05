@@ -1,0 +1,27 @@
+name: SpeechData Engine v0.1 private pipeline regression
+on:
+  push:
+    branches: [main]
+    paths: ['research/speechdata/**','.github/workflows/speechdata-engine.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test source permission, audio quality, and independent labeling
+        run: |
+          set -euo pipefail
+          python research/speechdata/source_registry.py --self-test
+          python research/speechdata/segment_audio.py --self-test
+          python research/speechdata/annotation_queue.py --self-test
+          python research/audit_turkish_edit_readiness.py --self-test
+          echo 'SpeechData Engine v0.1: synthetic fixtures only; no network media acquisition or real speaker labels.' >> "$GITHUB_STEP_SUMMARY"
