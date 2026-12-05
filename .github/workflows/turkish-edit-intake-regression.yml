@@ -1,0 +1,26 @@
+name: Turkish natural edit intake regression
+on:
+  push:
+    branches: [main]
+    paths: ['research/audit_turkish_edit_readiness.py','research/validate_private_phoneme_manifest.py','research/run_private_turkish_phone_benchmark.py','.github/workflows/turkish-edit-intake-regression.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify privacy-safe intake and edit metrics using synthetic fixtures only
+        run: |
+          set -euo pipefail
+          python research/validate_private_phoneme_manifest.py --self-test
+          python research/run_private_turkish_phone_benchmark.py --self-test
+          python research/audit_turkish_edit_readiness.py --self-test
+          echo 'Synthetic fixtures only; no Turkish accuracy claim, no private recordings or artifacts.' >> "$GITHUB_STEP_SUMMARY"
