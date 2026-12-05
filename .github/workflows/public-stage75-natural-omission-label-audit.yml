@@ -1,0 +1,72 @@
+name: Audit natural missing-phone annotation support without loading audio
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-stage75-natural-omission-label-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python - <<'PY'
+          import json,re,urllib.request
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          revision="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+revision+"/"
+          def get(path):
+              with urllib.request.urlopen(base+path,timeout=40) as r:return r.read().decode("utf8")
+          def mapping(path):return dict(l.split(maxsplit=1) for l in get(path).splitlines() if l.strip())
+          scores=json.loads(get("resource/scores.json"))
+          detail=json.loads(get("resource/scores-detail.json"))
+          report={}
+          # Explicit missing-value markers are only candidates for review.
+          # A parenthesized phone or grade zero alone is NOT an omission label.
+          markers={"","<eps>","<del>","del","deletion","deleted","omission","omitted","null","none","-","*"}
+          for split in ("train","test"):
+              speakers=mapping(split+"/utt2spk")
+              ages=mapping(split+"/spk2age")
+              counts=Counter();support=defaultdict(set);keys=Counter()
+              for uid,sp in speakers.items():
+                  try:
+                      if float(ages[sp])<18:continue
+                  except (ValueError,KeyError):continue
+                  counts["adult_utterances"]+=1
+                  words=scores.get(uid,{}).get("words",[])
+                  dw=detail.get(uid,{}).get("words",[])
+                  for w in words:
+                      for m in w.get("mispronunciations",[]):
+                          if not isinstance(m,dict):continue
+                          counts["mispronunciation_records"]+=1
+                          keys.update(m.keys())
+                          if "pronounced-phone" not in m:kind="missing_pronounced_field"
+                          else:
+                              val=m["pronounced-phone"]
+                              kind="explicit_empty_or_marker" if val is None or (isinstance(val,str) and val.strip().casefold() in markers) else "nonempty_pronounced_value"
+                          counts[kind]+=1;support[kind].add(sp)
+                          if any(k in m for k in ("deletion","omission","deleted","omitted","error-type","type")):
+                              counts["possible_type_field"]+=1;support["possible_type_field"].add(sp)
+                  for w in dw:
+                      votes=w.get("phones",[])
+                      if not isinstance(votes,list) or len(votes)!=5:continue
+                      # Raw marker syntax inventory only; no inferred deletions.
+                      n=sum(bool(re.search(r"(?:<eps>|<del>|\\bOMISSION\\b|\\bDELETION\\b)",str(v),re.I)) for v in votes)
+                      if n:counts["words_with_candidate_missing_markers"]+=1
+                      if n>=4:counts["words_with_four_marker_votes"]+=1;support["four_marker_votes"].add(sp)
+              report[split]={"counts":dict(counts),"speaker_support":{k:len(v) for k,v in support.items()},"mispronunciation_field_counts":dict(keys)}
+          result=dict(revision=revision,source="SpeechOcean762",metadata_only=True,audio_downloaded=False,natural_omissions_verified=False,release_approved=False,partitions=report,limitation="Potential marker counts are not verified natural omissions; verify annotation documentation before treating any field as deletion. No speaker IDs, audio or utterance contents exported.")
+          print("NATURAL_OMISSION_LABEL_AUDIT",json.dumps(result),flush=True)
+          Path("natural-omission-label-audit.json").write_text(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: natural-omission-label-audit
+          path: natural-omission-label-audit.json
+          retention-days: 7
