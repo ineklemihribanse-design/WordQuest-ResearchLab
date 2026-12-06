@@ -1,38 +1,75 @@
-"""Inventory word-level expert agreement; no raw speech or identifiers exported.
-Do not interpret missing consensus as a clean word. Insertions at word edges
-are excluded because adjoining words cannot determine ownership independently."""
-import argparse, collections, hashlib, json, re, sys, urllib.request
+"""SpeechOcean762 documented score notation, not observed-phone transcripts.
+Reference (P) means incorrect OR missing; never treat it as a deletion.
+[P] is an annotated insertion, {P} an accented realization. No raw export.
+Source: https://github.com/jimbozhang/speechocean762#metadata
+"""
+import argparse,collections,json,re,sys,urllib.request
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from validate_private_phoneme_manifest import edits
 from reference_phones import IPA
 
 def phone(p):
-    base=re.sub(r"[012]$","",p)
-    return IPA[base].replace("ɡ","g").replace("ɹ","r")
+    return IPA[re.sub(r"[012]$","",p)].replace("ɡ","g").replace("ɹ","r")
 
 def tokens(value):
-    xs=value.split() if isinstance(value,str) else value
-    if not isinstance(xs,list) or not xs:raise ValueError("empty or invalid sequence")
-    return [phone(x) for x in xs]
+    v=value.split() if isinstance(value,str) else value
+    if not isinstance(v,list) or not v:raise ValueError("invalid reference")
+    return [phone(x) for x in v]
 
-def word_consensus(reference,votes,min_votes=4):
+def parse_vote(reference,vote):
+    if not isinstance(vote,str):raise ValueError("invalid expert score string")
+    ref=tokens(reference);grades=[];insertions=[];pos=0
+    for raw in vote.split():
+        match=re.fullmatch(r"([A-Z]+[012]?|\{[A-Z]+[012]?\}|\([A-Z]+[012]?\)|\[[A-Z]+[012]?\])",raw)
+        if not match:raise ValueError("unsupported notation")
+        mark=raw[0];p=phone(raw[1:-1] if mark in "{([" else raw)
+        if mark=="[":
+            insertions.append((pos,p));continue
+        if pos>=len(ref) or ref[pos]!=p:raise ValueError("reference mismatch")
+        grades.append(0 if mark=="(" else 1 if mark=="{" else 2);pos+=1
+    if pos!=len(ref):raise ValueError("incomplete scored reference")
+    return grades,tuple(insertions)
+
+def word_labels(w,d):
+    ref=tokens(w["phones"])
+    if w["text"]!=d["text"] or ref!=tokens(d["ref-phones"]):return None
+    votes=d["phones"]
     if not isinstance(votes,list) or len(votes)!=5:return None
-    try:
-        ref=tokens(reference)
-        choices=[tuple(tokens(v)) for v in votes]
-    except (ValueError,KeyError,TypeError):return None
-    observed,n=collections.Counter(choices).most_common(1)[0]
-    if n<min_votes:return None
-    _,mandatory,possible=edits(ref,list(observed))
-    # Boundary insertions are unscored even if the isolated word agrees.
-    keep=lambda e:e[0]!="insertion" or 0<e[1]<len(ref)
-    return ref, {e for e in mandatory if keep(e)}, {e for e in possible if keep(e)},n
+    # Retain valid scored phones even when the experts disagree.
+    parsed=[]
+    for vote in votes:
+        try:parsed.append(parse_vote(w["phones"],vote))
+        except (ValueError,TypeError,KeyError):parsed.append(None)
+    valid=[x for x in parsed if x is not None]
+    if len(valid)<4:return None
+    clean=set();severe=set();accented=set();explicit=set();insertions=set();edge=set()
+    for i,p in enumerate(ref):
+        gs=[x[0][i] for x in valid]
+        if len(gs)==5 and all(g==2 for g in gs):clean.add(i)
+        if sum(g==0 for g in gs)>=4:severe.add(i)
+        if sum(g==1 for g in gs)>=4:accented.add(i)
+    # Explicit substitution identity requires consistent canonical label and
+    # severe aggregated grade. Unknown and accented variants stay untyped.
+    grades=w.get("phones-accuracy",[])
+    for m in w.get("mispronunciations",[]):
+        try:
+            i=m["index"];e=phone(m["canonical-phone"]);o=phone(m["pronounced-phone"])
+            if type(i) is int and 0<=i<len(ref) and len(grades)==len(ref) and float(grades[i])<.5 and ref[i]==e and o!=e:explicit.add((i,e,o))
+        except (KeyError,TypeError,ValueError,IndexError):continue
+    # A repeated identical insertion within a gap is ambiguous for exact
+    # identity. Count only singleton patterns endorsed by >=4 experts.
+    tallies=collections.Counter()
+    for _,ins in valid:
+        per=collections.Counter(ins)
+        for event,n in per.items():
+            if n==1:tallies[event]+=1
+    for (gap,p),n in tallies.items():
+        if n>=4:
+            (insertions if 0<gap<len(ref) else edge).add((gap,p))
+    return dict(ref=ref,clean=clean,severe=severe,accented=accented,explicit=explicit,insertions=insertions,edge=edge,valid_votes=len(valid))
 
 def scan(scores,detail,spk,ages):
-    report=collections.Counter()
-    counts=collections.defaultdict(collections.Counter)
-    speakers=collections.defaultdict(set)
+    report=collections.Counter();counts=collections.Counter();speakers=collections.defaultdict(set)
     for uid,s in spk.items():
         try:
             if float(ages[s])<18:continue
@@ -41,32 +78,32 @@ def scan(scores,detail,spk,ages):
         except (KeyError,ValueError,TypeError):continue
         report["adult_utterances"]+=1
         for w,d in zip(a,b):
-            try:
-                if w["text"]!=d["text"] or tokens(w["phones"])!=tokens(d["ref-phones"]):
-                    report["reference_mismatch"]+=1;continue
-                row=word_consensus(w["phones"],d["phones"])
-                if row is None:report["no_word_consensus"]+=1;continue
-                ref,gold,possible,n=row
-                report["consensus_words"]+=1
-                report["consensus_phones"]+=len(ref)
-                report["ambiguous_events"]+=len(possible-gold)
-                if not gold and not possible and n==5:report["unanimous_no_scored_interior_difference_words"]+=1
-                for e in gold:
-                    kind=e[0];counts[kind]["events"]+=1;speakers[kind].add(s)
-                    if kind=="substitution":counts[kind]["explicit_grade_support"]+=int(any(
-                        m.get("index")==e[1] and phone(m.get("canonical-phone",""))==e[2] and phone(m.get("pronounced-phone",""))==e[3]
-                        for m in w.get("mispronunciations",[]) if m.get("canonical-phone") and m.get("pronounced-phone") and re.sub(r"[012]$","",m["canonical-phone"]) in IPA and re.sub(r"[012]$","",m["pronounced-phone"]) in IPA))
-            except (KeyError,TypeError,ValueError):report["invalid_word"]+=1
-    return dict(counts=dict(report),events={k:dict(counts[k],speakers=len(speakers[k])) for k in ("substitution","deletion","insertion")})
+            try:row=word_labels(w,d)
+            except (KeyError,ValueError,TypeError):row=None
+            if row is None:report["unparseable_word"]+=1;continue
+            report["parsed_words"]+=1;report["reference_phones"]+=len(row["ref"])
+            for k in ("clean","severe","accented","explicit","insertions","edge"):
+                counts[k]+=len(row[k])
+                if row[k]:speakers[k].add(s)
+            typed={i for i,_,_ in row["explicit"]}
+            untyped=row["severe"]-typed
+            counts["severe_untyped"]+=len(untyped)
+            if untyped:speakers["severe_untyped"].add(s)
+    return dict(counts=dict(report),labels={k:dict(events=counts[k],speakers=len(speakers[k])) for k in ("clean","severe","accented","explicit","insertions","edge","severe_untyped")},exact_deletions_available=False)
 
 def selftest():
-    assert word_consensus("SH IH P",["SH IY P"]*4+["SH IH P"])[1]=={("substitution",1,"ɪ","i")}
-    assert word_consensus("S T R",["S R"]*5)[1]=={("deletion",1,"t","")}
-    assert word_consensus("S T",["S IH T"]*5)[1]=={("insertion",1,"","ɪ")}
-    assert not word_consensus("S T",["IH S T"]*5)[1]
-    assert word_consensus("S T",["S T"]*3+["T"]*2) is None
-    assert not word_consensus("T T",["T"]*5)[1]
-    print("WORD_CONSENSUS_SELFTEST_OK")
+    assert parse_vote("B EH0 R","B (EH0) {R}")==([2,0,1],())
+    assert parse_vote("B EH0 R","B EH0 [L] R")==([2,2,2],((2,"l"),))
+    w=dict(text="BEAR",phones="B EH0 R",**{"phones-accuracy":[2,0,2]})
+    d=dict(text="BEAR",**{"ref-phones":"B EH0 R"},phones=["B (EH0) [L] R"]*4+["B EH0 R"])
+    row=word_labels(w,d)
+    assert row["severe"]=={1} and row["insertions"]=={(2,"l")} and row["clean"]=={0,2} and not row["explicit"]
+    # Four severe votes never prove an omission.
+    assert "deletions" not in row
+    try:parse_vote("B EH0 R","B R")
+    except ValueError:pass
+    else:raise AssertionError("unmarked missing score accepted")
+    print("SCORE_NOTATION_SELFTEST_OK",flush=True)
 
 if __name__=="__main__":
     selftest()
@@ -81,4 +118,4 @@ if __name__=="__main__":
         train=mapping("train/utt2spk");test=mapping("test/utt2spk")
         assert not set(train.values())&set(test.values())
         result={split:scan(scores,detail,rows,mapping(split+"/spk2age")) for split,rows in (("train",train),("test",test))}
-        print("WORD_CONSENSUS_INVENTORY",json.dumps(dict(revision=rev,results=result,release_approved=False,limitation="Word-level expert agreement, not model accuracy; no Turkish expert labels; boundary insertions and ambiguous edits excluded.")),flush=True)
+        print("SCORE_NOTATION_INVENTORY",json.dumps(dict(revision=rev,results=result,release_approved=False,limitation="Expert scores and explicit substitution annotations; zero grade means incorrect OR missed, not exact deletion. Edge insertions separate, no Turkish labels.")),flush=True)
