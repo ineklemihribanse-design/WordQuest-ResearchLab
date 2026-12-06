@@ -1,0 +1,23 @@
+name: SpeechLab WavLM second-opinion experiment
+on:
+  push:
+    branches: [speechlab-wavlm-confirm-20261206]
+    paths: ['.github/workflows/public-wavlm-confirm-substitution.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'numpy>=1.26,<3' 'onnxruntime>=1.20,<2' 'huggingface_hub>=0.30,<2' pyarrow soundfile scipy scikit-learn 'transformers==4.51.3'
+      - run: python -m pip install 'torch==2.6.0' --index-url https://download.pytorch.org/whl/cpu
+      - name: Train and compare Q4/Buddy versus WavLM confirmation
+        run: python research/wavlm_confirm_substitution.py
