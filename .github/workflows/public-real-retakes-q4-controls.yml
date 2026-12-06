@@ -2,7 +2,7 @@ name: SpeechLab real independent retakes Q4 controls
 on:
   push:
     branches: [speechlab-real-retakes-20261206]
-    paths: ['.github/workflows/public-real-retakes-q4-controls.yml']
+    paths: ['.github/workflows/public-real-retakes-q4-controls.yml', 'research/real_retakes_q4_controls.py']
   workflow_dispatch:
 permissions:
   contents: read

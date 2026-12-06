@@ -39,7 +39,8 @@ def main():
     from scipy.special import logsumexp
     selftest()
     meta=HfApi().dataset_info(DATA,revision=REV)
-    assert meta.sha==REV and meta.card_data.license=="cc-by-4.0"
+    license_id=meta.card_data.license
+    assert meta.sha==REV and license_id in ("cc-by-4.0",["cc-by-4.0"])
     def download(repo,rev,name,kind="model"):
         return Path(hf_hub_download(repo,name,revision=rev,repo_type=kind))
     checkpoint=download(QREPO,QREV,"onnx/model_q4.onnx")
