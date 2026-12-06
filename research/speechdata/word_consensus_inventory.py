@@ -50,7 +50,7 @@ def scan(scores,detail,spk,ages):
                 report["consensus_words"]+=1
                 report["consensus_phones"]+=len(ref)
                 report["ambiguous_events"]+=len(possible-gold)
-                if not gold and not possible and n==5:report["unanimous_no_difference_words"]+=1
+                if not gold and not possible and n==5:report["unanimous_no_scored_interior_difference_words"]+=1
                 for e in gold:
                     kind=e[0];counts[kind]["events"]+=1;speakers[kind].add(s)
                     if kind=="substitution":counts[kind]["explicit_grade_support"]+=int(any(
