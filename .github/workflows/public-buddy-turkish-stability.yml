@@ -113,16 +113,21 @@ jobs:
           def norm(p):
               return "ʌ" if p=="ə" else "ɝ" if p=="ɚ" else normalize(p)
           def reference(text):
-              if not re.fullmatch(r"[A-Za-z' ,.!?;:-]+",text):return None
-              phones=[]
-              for word in re.findall(r"[A-Za-z']+",text.lower()):
-                  variants=lex.get(word,[])
-                  if not variants:return None
+              # Compare a bounded set of legitimate lexical alternatives, not
+              # one arbitrarily chosen variant. This remains a lexical proxy.
+              text=text.replace("’","'").strip()
+              if not re.fullmatch(r"[A-Za-z' ,.!?;:-]+",text):
+                  skips["reference_unsupported_text"]+=1;return None
+              seqs={()}
+              for word in re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)*",text.lower()):
+                  variants=lex.get(word.lower(),[])
+                  if not variants:skips["reference_oov"]+=1;return None
                   try:choices={tuple(norm(convert(p)) for p in v) for v in variants}
-                  except ValueError:return None
-                  if len(choices)!=1:return None
-                  phones.extend(next(iter(choices)))
-              return phones if 0<len(phones)<=160 else None
+                  except ValueError:skips["reference_phone_unsupported"]+=1;return None
+                  seqs={a+b for a in seqs for b in choices}
+                  if len(seqs)>128:skips["reference_variant_limit"]+=1;return None
+              if any(not 0<len(x)<=160 for x in seqs):skips["reference_length"]+=1;return None
+              return sorted(seqs)
           for shard in sorted(shards):
               table=pq.ParquetFile(hf_hub_download(dataset,shard,repo_type="dataset",revision=rev))
               cols=["audio","transcript","speaker","talkerL1","age"]
@@ -156,7 +161,11 @@ jobs:
                   if not p:m["abstain"]+=1
                   else:p=list(map(norm,p))
                   if ref:
-                      m["lexical_reference_phones"]+=len(ref);m["lexical_discrepancies"]+=edits(ref,p)[0] if p else len(ref)
+                      m["lexical_eligible_recordings"]+=1
+                      # The best legitimate variant is an optimistic
+                      # discrepancy proxy, not independently observed truth.
+                      dist,n=min(((edits(list(q),p)[0] if p else len(q),len(q)) for q in ref),key=lambda z:(z[0]/z[1],z[0],z[1]))
+                      m["lexical_reference_phones"]+=n;m["lexical_discrepancies"]+=dist
                   if not p:continue
                   x=pcm.astype(np.float32)
                   for snr in (20,10):
