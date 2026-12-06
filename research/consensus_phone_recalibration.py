@@ -110,8 +110,18 @@ def main():
     with path.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==MODEL
     opts=ort.SessionOptions();opts.intra_op_num_threads=2;opts.inter_op_num_threads=1
     sess=ort.InferenceSession(str(path),sess_options=opts,providers=["CPUExecutionProvider"])
+    # The Q4 vocabulary lacks some stressed vowel classes. Evaluate a
+    # deliberately reduced, stress-neutral inventory, not those contrasts.
     def seq(values):
-        return [phone[norm(convert(p))] for p in values]
+        out=[]
+        for p in values:
+            base=re.sub(r"[012]$","",p)
+            if base not in IPA:raise ValueError("unsupported phone")
+            label=norm(IPA[base])
+            if base=="AH" and "ə" in phone:label="ə"
+            if base=="ER" and "ɚ" in phone:label="ɚ"
+            out.append(phone[label])
+        return out
     pools=collections.defaultdict(list);skip=collections.Counter();groups={}
     for uid,sp in train.items():
         try:
@@ -200,6 +210,6 @@ def main():
     result=dict(selection_baseline=base,selection_chosen=v,C=c,blend=blend,
         holdout_baseline=measure(rows["holdout"],None,0,known),
         holdout_chosen=measure(rows["holdout"],m,blend,known),release_approved=False,
-        limitation="Internal speaker-disjoint SpeechOcean train-only development; supported exact inventory only; no Turkish L1 or clinical pronunciation claim; no learned deployment threshold. Gold is conservative expert consensus.")
+        limitation="Internal speaker-disjoint SpeechOcean train-only development; reduced stress-neutral AH and ER classes only; other unsupported sequences excluded; no Turkish L1 or clinical pronunciation claim; no learned deployment threshold. Gold is conservative expert consensus.")
     log("CONSENSUS_RECALIBRATION_RESULT",result)
 if __name__=="__main__":main()
