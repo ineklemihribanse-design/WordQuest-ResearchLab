@@ -21,13 +21,13 @@ jobs:
       - name: Compare alternative blank contracts against independent expert transcriptions
         run: |
           python - <<'PY'
-          import hashlib,io,json,sys,urllib.request,wave,array,concurrent.futures
+          import hashlib,io,json,sys,urllib.request,wave,array,concurrent.futures,re
           from collections import Counter
           sys.path.insert(0,"research/speechdata")
           from segment_audio import quality
           from propose_phones import decode
           from annotation_queue import build_queue
-          from reference_phones import convert
+          from reference_phones import convert, IPA, VOWELS
           import numpy as np, onnxruntime as ort
           from huggingface_hub import HfApi,hf_hub_download
           from pathlib import Path
@@ -55,7 +55,12 @@ jobs:
                       seqs=[tuple(v.split() if isinstance(v,str) else v) for v in votes]
                       seq,n=Counter(seqs).most_common(1)[0]
                       if n<4 or not seq:return None
-                      observed.extend(normalize(convert(p)) for p in seq)
+                      # Stress-neutral comparison: the expert transcript may
+                      # omit lexical stress. Do not guess missing stress.
+                      for p in seq:
+                          base_phone=re.sub(r"[012]$","",p)
+                          if base_phone not in IPA:return None
+                          observed.append(normalize(IPA[base_phone]))
                   return observed if 0<len(observed)<=160 else None
               except (KeyError,ValueError,TypeError):return None
           count=Counter();pool=[];used=Counter()
@@ -163,6 +168,7 @@ jobs:
               m=metrics[name];m["utterances"]+=1;m["phones"]+=len(truth)
               # All abstentions count as missing every reference phone.
               if pred is None:m["edits"]+=len(truth);return
+              pred=[p.replace("ə","ʌ") if p=="ə" else "ɝ" if p=="ɚ" else p for p in pred]
               d,_,_=edits(truth,pred)
               m["decoded"]+=1;m["edits"]+=d;m["decoded_phones"]+=len(truth);m["decoded_edits"]+=d
           speakers=set()
@@ -190,6 +196,6 @@ jobs:
               m["decoded_per"]=m["decoded_edits"]/max(1,m["decoded_phones"]) if m["decoded"] else None
           assert metrics["q4_control"]["utterances"]>=20 and len(speakers)>=15
           print("BUDDY_BLANK_CONTRACT_RESULT",json.dumps(dict(attempted=len(pool),speakers=len(speakers),quality_counts=dict(count),
-              expert_consensus="four of five actual phone transcriptions",metrics=metrics,release_approved=False,
+              expert_consensus="four of five actual phone transcriptions; stress-neutral and schwa/rhotic vowel equivalences",metrics=metrics,release_approved=False,
               limitation="Research selection only on official train subset. Requires fresh speaker-held-out validation; not a verified alternate blank contract or Turkish L1 benchmark.")),flush=True)
           PY
