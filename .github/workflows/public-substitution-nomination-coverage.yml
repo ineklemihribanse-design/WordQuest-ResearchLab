@@ -1,0 +1,23 @@
+name: SpeechLab broaden substitution nomination without WavLM
+on:
+  push:
+    branches: [speechlab-shortlist-coverage-20261206]
+    paths: ['.github/workflows/public-substitution-nomination-coverage.yml', 'research/substitution_nomination_coverage.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shortlist:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'numpy>=1.26,<3' 'onnxruntime>=1.20,<2' 'huggingface_hub>=0.30,<2' pyarrow soundfile scipy
+      - run: python research/substitution_nomination_coverage.py
