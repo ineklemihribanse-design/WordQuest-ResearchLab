@@ -1,4 +1,4 @@
-name: SpeechData Engine v0.8 reference generation and end-to-end pipeline
+name: SpeechData Engine v0.9 exact edit consensus and end-to-end pipeline
 on:
   push:
     branches: [main]
@@ -30,7 +30,8 @@ jobs:
           python research/speechdata/partition_origins.py --self-test
           python research/speechdata/propose_phones.py --self-test
           python research/speechdata/reference_phones.py --self-test
+          python research/speechdata/consensus_edits.py
           python research/speechdata/test_pipeline_e2e.py
           python research/validate_private_phoneme_manifest.py --self-test
           python research/audit_turkish_edit_readiness.py --self-test
-          echo 'SpeechData Engine v0.8: synthetic fixtures only; no network media acquisition or real speaker labels.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'SpeechData Engine v0.9: synthetic fixtures only; no network media acquisition or real speaker labels.' >> "$GITHUB_STEP_SUMMARY"
