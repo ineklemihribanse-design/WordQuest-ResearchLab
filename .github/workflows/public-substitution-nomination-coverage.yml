@@ -1,4 +1,4 @@
-name: SpeechLab broaden substitution nomination without WavLM
+name: SpeechLab one targeted phoneme candidate at model disagreement
 on:
   push:
     branches: [speechlab-shortlist-coverage-20261206]

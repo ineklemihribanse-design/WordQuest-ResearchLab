@@ -215,14 +215,39 @@ def rank_shortlist(canonical,candidates):
 def stats(picked,gold,clean):
     return (len(picked),len(picked & gold),sum(pos in clean for pos,_ in picked))
 
+def targeted_choice(baseline,decoded,votes):
+    # At most one new candidate. Never replace the established baseline.
+    if set(decoded)!={"q4","buddy"}:return None
+    a,b=decoded["q4"],decoded["buddy"]
+    candidates=[]
+    for (model,i,p),values in votes.items():
+        if model!="q4" or (i,p) in baseline or (i in a and i in b and a[i]==b[i]):continue
+        if i not in a and i not in b:continue
+        other=votes.get(("buddy",i,p))
+        if not other:continue
+        score=min(max(values),max(other))
+        if score<=0:continue
+        candidates.append((score,i,p))
+    if not candidates:return None
+    _,i,p=min(candidates,key=lambda x:(-x[0],x[1],x[2]))
+    return i,p
+
 def check():
     canonical=("t","r","i")
     scores={(0,"d"):.5,(0,"θ"):.7,(2,"ɪ"):.1}
     assert rank_shortlist(canonical,scores)==[(0,"θ"),(0,"d"),(2,"ɪ")]
     assert stats(set(scores),{(0,"θ")},{2})==(3,1,1)
+    votes={("q4",0,"θ"):[2.0],("buddy",0,"θ"):[1.0],("q4",2,"ɪ"):[9.0],("buddy",2,"ɪ"):[9.0]}
+    disagreement={"q4":{0:"t",2:"i"},"buddy":{0:"d",2:"i"}}
+    assert targeted_choice(set(),disagreement,votes)==(0,"θ")
+    assert targeted_choice({(0,"θ")},disagreement,votes) is None
+    assert targeted_choice(set(),{"q4":{0:"t"}},votes) is None
+    votes[("buddy",0,"θ")]=[-1.]
+    assert targeted_choice(set(),disagreement,votes) is None
 
 def compute(pcm,reference):
     baseline=set()
+    decoded={}
     votes=defaultdict(list)
     for name,sha,model,labels,blank,sep in models:
         blank=124 if name=="buddy" else blank
@@ -231,6 +256,7 @@ def compute(pcm,reference):
         lp,ids=project(raw,labels,blank,sep)
         if len(lp)!=(len(pcm)-400)//320+1:continue
         weights={}
+        decoded[name]={}
         pred=decode(raw,labels,blank,sep)
         if pred:
             pred=stress_neutral(pred)
@@ -238,6 +264,7 @@ def compute(pcm,reference):
                 _,pp=posterior(lp,[ids[p] for p in pred])
                 if pp is not None:
                     for i,j in unique_links(reference,pred).items():
+                        decoded[name][i]=pred[j]
                         if pred[j]!=reference[i]:baseline.add((i,pred[j]))
                         weights[i]=[pp[:,2*j+1]]
         if all(p in ids for p in reference):
@@ -267,7 +294,7 @@ def compute(pcm,reference):
     union={event:float(np.mean(v))-(.5 if len(v)==1 else 0.) for event,v in across.items()}
     # Greedy candidates that lack local evidence remain eligible but ranked below acoustic alternates.
     for event in baseline:union.setdefault(event,-30.)
-    return baseline,rank_shortlist(reference,union)
+    return baseline,rank_shortlist(reference,union),targeted_choice(baseline,decoded,votes)
 
 def evaluate(rows):
     total_gold=total_clean=0
@@ -282,10 +309,12 @@ def evaluate(rows):
         clean={i for i,e,o,_,_ in slots if e==o and e in inventory}
         known={i for i,_,_,_,_ in slots}
         # Never pass slot annotations or labels into candidate generation.
-        base,ordered=compute(pcm,ref)
+        base,ordered,targeted=compute(pcm,ref)
         rows_used+=1;speakers.add(sp);total_gold+=len(gold);total_clean+=len(clean)
         arms={"greedy":base, "expanded_equal_budget":set(ordered[:len(base)])}
         arms.update({"greedy_plus_"+str(k):base|set([x for x in ordered if x not in base][:k]) for k in BUDGETS})
+        arms["greedy_plus_disagreement"]=base|({targeted} if targeted is not None else set())
+        arms["same_rows_plus_unrestricted"]=base|set([x for x in ordered if x not in base][:int(targeted is not None)])
         for k,picks in arms.items():
             n,h,noise=stats(picks,gold,clean)
             counts[k].update(dict(nominated=n,covered=h,clean_candidates=noise,
