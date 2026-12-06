@@ -3,7 +3,6 @@ from collections import Counter
 sys.path.insert(0,"research/speechdata")
 from segment_audio import quality
 from propose_phones import decode
-from annotation_queue import build_queue
 from reference_phones import convert, IPA, VOWELS
 import numpy as np, onnxruntime as ort
 from huggingface_hub import HfApi,hf_hub_download
@@ -78,7 +77,6 @@ def infer(samples,session,labels,blank,sep,name):
     return raw
 import pyarrow.parquet as pq
 import soundfile as sf
-from validate_private_phoneme_manifest import edits
 assert bv.get("[PAD]")==124
 def stress_neutral(seq):
     return ["ʌ" if p=="ə" else "ɝ" if p=="ɚ" else p for p in seq]
@@ -149,10 +147,6 @@ for shard in sorted(groups["train"]+groups["validation"]):
 assert len(pool)>=30 and len({r[1] for r in pool})>=10
 from collections import defaultdict
 from scipy.special import logsumexp
-from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import make_pipeline
-from sklearn.metrics import average_precision_score
 kinds=("substitution","deletion","insertion")
 def neutral(p):return "ʌ" if p=="ə" else "ɝ" if p=="ɚ" else p
 def project(raw,labels,blank,sep):

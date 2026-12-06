@@ -4,6 +4,9 @@ on:
     branches: [speechlab-shortlist-coverage-20261206]
     paths: ['.github/workflows/public-substitution-nomination-coverage.yml', 'research/substitution_nomination_coverage.py']
   workflow_dispatch:
+concurrency:
+  group: speechlab-shortlist-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
