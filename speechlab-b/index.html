@@ -1,0 +1,71 @@
+<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>SpeechLab B • Okuma kaydı</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf3f3;color:#132f37;font:16px/1.5 system-ui,sans-serif}main{max-width:640px;margin:auto;padding:24px 16px 48px}header,.line{display:flex;align-items:center;justify-content:space-between;gap:10px}header{font-size:14px;font-weight:700;letter-spacing:.08em;color:#116657;margin-bottom:20px}
+section{padding:clamp(18px,5vw,32px);border-radius:22px;background:white;box-shadow:0 6px 28px #12343a0a}h1{font-size:26px;line-height:1.2;margin:0 0 14px}p{margin:12px 0}small,.sub{font-size:14px;color:#465e66}button,.pick,select{display:block;border:0;padding:14px 16px;font:inherit;font-weight:650;border-radius:13px;background:#105f57;color:white;text-align:center;width:100%;cursor:pointer;margin:9px 0}button:disabled{opacity:.45;cursor:default}.alt,.pick,select{background:#e5efee;color:#124d49}.check{display:flex;gap:10px;margin:16px 0}input[type=checkbox]{width:22px;height:22px;flex-shrink:0}progress{width:100%;height:10px;accent-color:#138078}h2{font-size:clamp(29px,6vw,39px);line-height:1.22;min-height:100px;margin:22px 0;display:flex;align-items:center}audio{width:100%;margin:6px 0}#status{min-height:24px;color:#7d3c14;font-weight:550}#erase{background:transparent;color:#7b4240;font-size:14px}#stop{background:#9d382e}footer{padding:15px 5px}[hidden]{display:none!important}#start{margin-top:22px}label:focus-within{outline:2px solid #166c65}
+</style>
+<main><header><span>SPEECHLAB &nbsp; / &nbsp; B</span><span>TR • EN</span></header>
+<section id="intro"><h1>İngilizce okuma kaydı</h1>
+<p>16 kısa cümleyi doğal hızında, her birini ayrı kaydet. Taklit yapmana veya belirli bir sesi yanlış söylemene gerek yok.</p>
+<p class="sub">Bu form seslerini yalnız bu sayfada tutar. Kendiliğinden yükleme yapmaz. Çalışma sorumlusundan amacını, saklama süresini ve silme yöntemini öğrenmeden kayıt paylaşma.</p>
+<label class="check"><input type="checkbox" id="adult">18 yaşındayım veya daha büyüğüm. Ana dilim Türkçe ve gönüllü olarak kayıt yapıyorum.</label>
+<label for="group">Sana verilen grup</label><select id="group"><option value="fit">A · Eğitim</option><option value="cal">B · Eşik ayarı</option><option value="eval">C · Kör test</option></select>
+<p class="sub">Grup verilmediyse A ile başla. Aynı kişi başka grupta tekrar kayıt yapmamalı. Grup adı B planının model seçimini değiştirmez.</p>
+<label for="device">Kayıt cihazı</label><select id="device"><option>Telefon</option><option>Tablet</option><option>Bilgisayar</option></select>
+<p id="micinfo" class="sub" role="status"></p><button id="start" disabled>Kayda başla</button></section>
+<section id="work" hidden><div class="line"><strong id="index"></strong><small id="count"></small></div><progress id="bar" value="0" max="16"></progress>
+<h2 id="prompt" lang="en"></h2>
+<button id="record">Mikrofonu aç ve kaydet</button><button id="stop" hidden>Kaydı bitir</button>
+<label id="pick" class="pick">Ses dosyası seç veya kaydet<input hidden id="file" type="file" accept="audio/*,.m4a,.wav,.webm,.ogg,.mp3,.aac,.3gp"></label>
+<p id="status" role="status"></p><audio id="play" controls hidden></audio>
+<div class="line"><button class="alt" id="prev">Geri</button><button id="next">Sonraki</button></div>
+<button id="save" class="alt" disabled>ZIP indir</button><button id="erase">Bu oturumu sil</button></section>
+<footer class="sub">Sessiz bir yerde, mikrofonu sabit tutarak oku. Mikrofon açılmazsa cihazın ses kaydedicisini kullanıp dosyayı seç. Sayfayı kapatmadan önce ZIP’i indir. Bu form puan vermez. Kayıtlar yalnızca sen paylaşırsan cihazdan çıkar.</footer></main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),lines={"fit": ["It was a bad day.", "Go to bed.", "The ship is here.", "The sheep is here.", "I counted three.", "I saw a tree.", "I can ride.", "I can write.", "They heard a loud sound.", "They walked out.", "Think about it.", "Take a break.", "The cat is here.", "The pen is here.", "Please sit down.", "Please take a seat."], "cal": ["That looks bad.", "The bed is soft.", "We saw a ship.", "We saw a sheep.", "Three people came.", "The tree grew tall.", "Read the code.", "Bring your coat.", "I need a bag of seed.", "Please take a seat.", "It looks thin.", "We need a tin.", "She had a map.", "She had a red dress.", "This is a bit much.", "We heard a beat."], "eval": ["The bad news came early.", "I left it on the bed.", "A ship crossed the bay.", "A sheep crossed the road.", "She chose three books.", "We sat under a tree.", "She took the lead.", "The room was lit.", "He found the card.", "He pushed the cart.", "She thanked me.", "He filled the tank.", "Pick up the black bag.", "Pick up the red bell.", "The lid fell off.", "The team stayed late."]},enc=new TextEncoder(),rows=new Map();
+let pos=0,run,group,session,rec,stream,timer,url,active=false;
+function micHint(){if(!window.isSecureContext)return 'Bu sayfa güvenli bağlantıda değil. HTTPS adresini doğrudan Chrome ile aç.';if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)return 'Bu tarayıcı ses kaydını desteklemiyor. Güncel Chrome ile aç.';if(window.top!==window.self)return 'Önizleme mikrofonu engelleyebilir. Sayfayı doğrudan Chrome sekmesinde aç.';return 'Mikrofon hazır olduğunda kayıt sırasında izin istenecek.'}
+$('micinfo').textContent=micHint();
+function micError(e){const details={NotAllowedError:'Mikrofon izni reddedildi veya açılış ortamı engelliyor. Chrome site izinlerini ve Android mikrofon erişimini kontrol et.',NotFoundError:'Kullanılabilir mikrofon bulunamadı.',NotReadableError:'Mikrofon başka bir uygulamada kullanılıyor veya cihaz erişimi engellendi.',SecurityError:'Tarayıcı güvenlik ayarları mikrofonu engelliyor.',AbortError:'Mikrofon başlatılamadı. Tekrar dene.',NotSupportedError:'Bu tarayıcı ses kaydını desteklemiyor. Chrome ile aç.'};return (details[e?.name]||'Kayıt başlatılamadı. Chrome ile tekrar dene.')+' ('+(e?.name||'Bilinmeyen hata')+')'}
+$('adult').onchange=()=>$('start').disabled=!$('adult').checked;
+$('start').onclick=()=>{if(!$('adult').checked)return;group=$('group').value;run=lines[group];session=Array.from(crypto.getRandomValues(new Uint8Array(8)),v=>v.toString(16).padStart(2,'0')).join('');$('intro').hidden=true;$('work').hidden=false;render()};
+function render(msg=''){
+ const item=rows.get(pos);$('prompt').textContent=run[pos];$('index').textContent=(pos+1)+' / '+run.length;$('bar').value=rows.size;$('count').textContent=rows.size+' kayıt hazır';
+ $('prev').disabled=active||!pos;$('next').disabled=active||!item||pos===run.length-1;$('save').disabled=active||!rows.size;$('erase').disabled=active;
+ $('record').hidden=active;$('record').disabled=!window.isSecureContext||!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder;$('pick').hidden=active;$('stop').hidden=!active||!rec||rec.state!=='recording';
+ $('save').textContent=rows.size===run.length?'Tüm kayıtları ZIP indir':'Hazır kayıtları ZIP indir ('+rows.size+')';
+ $('play').pause();if(url)URL.revokeObjectURL(url);$('play').hidden=!item||active;if(item&&!active){url=URL.createObjectURL(item);$('play').src=url}
+ $('status').textContent=msg||(item?'Kaydı dinleyebilirsin. Yeni kayıt bunun yerini alır.':($('record').disabled?micHint():'Cümleyi bir kez oku.'));
+}
+function add(b){if(!b||b.size<500||b.size>8*1024*1024)return render('Geçerli bir ses seç. Dosya en fazla 8 MB olabilir.');rows.set(pos,b);render(rows.size===run.length?'16 kayıt hazır. ZIP dosyanı indir.':'Kayıt hazır. Dinle ve sonraki cümleye geç.')}
+$('file').onchange=e=>{let b=e.target.files[0];e.target.value='';if(!b)return;if(!/\.(wav|webm|ogg|opus|aac|mp3|3gp|m4a|mp4|flac)$/i.test(b.name))return render('Desteklenen bir ses dosyası seç.');add(b)};
+function closeMic(){clearTimeout(timer);stream?.getTracks().forEach(t=>t.stop());stream=null;active=false}
+$('record').onclick=async()=>{if(active)return;active=true;render('Mikrofon izni bekleniyor…');try{
+ stream=await navigator.mediaDevices.getUserMedia({audio:true});const chunks=[];const preferred=['audio/webm;codecs=opus','audio/mp4','audio/ogg;codecs=opus'].find(t=>MediaRecorder.isTypeSupported?.(t));rec=preferred?new MediaRecorder(stream,{mimeType:preferred}):new MediaRecorder(stream);let failed=false;
+ rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+ rec.onerror=()=>{failed=true;closeMic();render('Kayıt kesildi. Ses dosyası seçebilirsin.')};
+ rec.onstop=()=>{closeMic();if(!failed)add(new Blob(chunks,{type:chunks[0]?.type||rec.mimeType}))};
+ rec.start();render('Kayıt sürüyor. Okuyunca kaydı bitir.');timer=setTimeout(()=>$('stop').click(),15000);
+ }catch(e){closeMic();render(micError(e)+' Ses dosyası seçeneğini de kullanabilirsin.')}};
+$('stop').onclick=()=>{if(rec?.state==='recording'){rec.stop();$('stop').hidden=true}};
+$('next').onclick=()=>{if(pos<run.length-1){pos++;render()}};$('prev').onclick=()=>{if(pos>0){pos--;render()}};
+$('erase').onclick=()=>{if(confirm('Sayfadaki tüm kayıtlar silinsin mi? İndirdiğin dosya korunur.')){rows.clear();location.reload()}};
+window.addEventListener('pagehide',closeMic);
+function crc(bytes){let v=-1;for(const b of bytes){v^=b;for(let j=0;j<8;j++)v=(v>>>1)^((v&1)?0xedb88320:0)}return (v^-1)>>>0}
+function zip(files){
+ let local=[],central=[],offset=0,size=0;
+ const u16=v=>[v&255,v>>>8&255],u32=v=>[...u16(v),...u16(v>>>16)];
+ for(const [name,data] of files){const n=enc.encode(name),base=[...u16(20),...u16(0),...u16(0),...u16(0),...u16(33),...u32(crc(data)),...u32(data.length),...u32(data.length),...u16(n.length),0,0];
+ const a=new Uint8Array([...u32(0x04034b50),...base,...n]),c=new Uint8Array([...u32(0x02014b50),...u16(20),...base,...Array(10).fill(0),...u32(offset),...n]);
+ local.push(a,data);central.push(c);offset+=a.length+data.length;size+=c.length}
+ const end=new Uint8Array([...u32(0x06054b50),0,0,0,0,...u16(files.length),...u16(files.length),...u32(size),...u32(offset),0,0]);return new Blob([...local,...central,end],{type:'application/zip'})}
+$('save').onclick=async()=>{if(active)return;active=true;render('ZIP hazırlanıyor…');try{
+const files=[],clips=[];for(const [i,b] of [...rows].sort((a,b)=>a[0]-b[0])){
+ const suffix=b.name?b.name.split('.').pop().toLowerCase():b.type.includes('mp4')?'m4a':b.type.includes('ogg')?'ogg':'webm';
+ const path='read_'+String(i+1).padStart(2,'0')+'.'+suffix;files.push([path,new Uint8Array(await b.arrayBuffer())]);clips.push({path,prompt_id:group+'-'+(i+1),text:run[i],mime:b.type,observed_phones:null})}
+ files.push(['manifest.json',enc.encode(JSON.stringify({schema:'speechlab-b-intake-1',session,group,device:$('device').value,adult_self_reported:true,l1_self_reported:'tr',training_permission_verified:false,requires_review:true,clips},null,2))]);
+ const a=document.createElement('a');a.href=URL.createObjectURL(zip(files));a.download='SpeechLab_'+group+'_'+session+'.zip';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);active=false;render('İndirme başlatıldı. Dosyanı kontrol et.')}
+ catch{active=false;render('İndirme başarısız oldu. Kayıtların bu sayfada duruyor.')}};
+</script></html>
