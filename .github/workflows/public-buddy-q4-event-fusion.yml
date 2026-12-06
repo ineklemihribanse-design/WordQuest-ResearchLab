@@ -45,34 +45,52 @@ jobs:
           detail=json.loads(get("resource/scores-detail.json"))
           def normalize(t):
               return t.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
-          def actual(uid):
+          def label_phone(p):
+              return normalize(IPA[re.sub(r"[012]$","",p)])
+          def words(v):return v.split() if isinstance(v,str) else v
+          def labeled(uid):
+              # Explicit expert error annotations are not contingent on
+              # whole-utterance four-of-five agreement. Other positions remain
+              # unknown unless unanimous clean evidence exists.
               try:
-                  observed=[]
-                  words=detail[uid]["words"]
-                  for w in words:
-                      votes=w["phones"]
-                      if not isinstance(votes,list) or len(votes)!=5:return None
-                      seqs=[tuple(v.split() if isinstance(v,str) else v) for v in votes]
-                      seq,n=Counter(seqs).most_common(1)[0]
-                      if n<4 or not seq:return None
-                      # Stress-neutral comparison: the expert transcript may
-                      # omit lexical stress. Do not guess missing stress.
-                      for p in seq:
-                          base_phone=re.sub(r"[012]$","",p)
-                          if base_phone not in IPA:return None
-                          observed.append(normalize(IPA[base_phone]))
-                  return observed if 0<len(observed)<=160 else None
+                  ref=[];gold=set();clean=set()
+                  ws=scores[uid]["words"];ds=detail[uid]["words"]
+                  if len(ws)!=len(ds) or not ws:return None
+                  for w,d in zip(ws,ds):
+                      ps=words(w["phones"]);grades=w["phones-accuracy"]
+                      if w["text"]!=d["text"] or ps!=words(d["ref-phones"]) or len(ps)!=len(grades):return None
+                      votes=d["phones"]
+                      unanimous=isinstance(votes,list) and len(votes)==5 and all(words(v)==ps for v in votes)
+                      for i,p in enumerate(ps):
+                          position=len(ref)+i;expected=label_phone(p)
+                          matches=[m for m in w.get("mispronunciations",[]) if m.get("index")==i and re.sub(r"[012]$","",str(m.get("canonical-phone","")))==re.sub(r"[012]$","",p)]
+                          if len(matches)==1 and float(grades[i])<.5:
+                              obs=label_phone(matches[0]["pronounced-phone"])
+                              if obs!=expected:gold.add(("substitution",position,expected,obs))
+                          elif unanimous and float(grades[i])==2 and not matches:clean.add(position)
+                      ref.extend(label_phone(p) for p in ps)
+                  if not 0<len(ref)<=160 or not (gold or clean):return None
+                  return ref,gold,clean
               except (KeyError,ValueError,TypeError):return None
-          count=Counter();pool=[];used=Counter()
-          for uid in sorted(train,key=lambda v:hashlib.sha256(("event-fusion-v1:"+v).encode()).hexdigest()):
+          count=Counter();pool=[];used=Counter();eligible=[]
+          for uid in sorted(train,key=lambda v:hashlib.sha256(("event-fusion-v2:"+v).encode()).hexdigest()):
               sp=train[uid]
               try:adult=float(ages[sp])>=18
               except (KeyError,ValueError):continue
-              if not adult or uid not in scores or uid not in paths or actual(uid) is None:continue
-              if used[sp]>=12:continue
-              pool.append((uid,sp));used[sp]+=1
-              if len(pool)>=360:break
-          assert len(pool)>=30 and len(used)>=15
+              if not adult or uid not in paths:continue
+              info=labeled(uid)
+              if info is not None:eligible.append((uid,sp,info))
+          print("EXPLICIT_LABEL_INVENTORY",json.dumps(dict(rows=len(eligible),error_rows=sum(bool(r[2][1]) for r in eligible),gold=sum(len(r[2][1]) for r in eligible),error_speakers=len({r[1] for r in eligible if r[2][1]}))),flush=True)
+          # Error-bearing recordings first; clean controls supplement rather
+          # than displace them. Cap each speaker separately in each class.
+          for want_error,cap in ((True,240),(False,120)):
+              n=0
+              for uid,sp,info in eligible:
+                  if bool(info[1])!=want_error or used[(sp,want_error)]>=12:continue
+                  pool.append((uid,sp));used[(sp,want_error)]+=1;n+=1
+                  if n>=cap:break
+          assert len(pool)>=30 and len({sp for _,sp in pool})>=15
+          assert sum(len(labeled(uid)[1]) for uid,_ in pool)>=30,"no sufficient explicit positive labels; stop before model extraction"
           import re
           api=HfApi()
           def pinned(repo,revision,name,known_sha=None):
@@ -210,10 +228,12 @@ jobs:
           for (uid,sp),(reason,d,pcm) in zip(pool,out):
               count[reason]+=1
               if reason!="reviewable":continue
-              truth=actual(uid);ref=reference(uid)
-              if not truth or not ref:continue
-              ref=list(map(neutral,ref));truth=list(map(neutral,truth))
-              _,gold,possible=edits(ref,truth)
+              info=labeled(uid)
+              if info is None:continue
+              ref,gold,clean=info
+              ref=list(map(neutral,ref))
+              gold={ (k,i,neutral(e),neutral(o)) for k,i,e,o in gold if neutral(e)!=neutral(o) }
+              known_positions={i for _,i,_,_ in gold}|clean
               evidence=[]
               for name,sha,model,labels,blank,sep in models:
                   raw=infer(pcm,model,labels,blank,sep,name)
@@ -229,7 +249,7 @@ jobs:
               # positives; retain denominator for all unambiguous gold.
               candidates=[]
               for ev in sorted(union):
-                  if ev in possible and ev not in gold:continue
+                  if ev[0]!="substitution" or ev[1] not in known_positions:continue
                   k,i,e,o=ev;f=[float(k==kind) for kind in ("substitution","deletion","insertion")]
                   f += [i/max(1,len(ref)),float(len(ref))]
                   alt=alternative(ref,ev)
@@ -254,7 +274,8 @@ jobs:
               for f,y,k in cs:
                   X.append(f);Y.append(y);W.append(1/(spcount[sp]*max(1,len(cs))))
           X=np.asarray(X);Y=np.asarray(Y);W=np.asarray(W)
-          assert len(set(Y))==2 and Y.sum()>=10
+          assert len(set(Y))==2 and Y.sum()>=10,"insufficient covered expert positives"
+          assert all(sum(len(r[1]) for r in data[n])>=10 for n in names),"insufficient actual error labels per speaker partition"
           for lab in (0,1):W[Y==lab]*=.5/W[Y==lab].sum()
           W*=len(W)
           def scored(rows,mode,model=None):
@@ -279,7 +300,7 @@ jobs:
                       tp+=y;fp+=1-y;kinds[e[0]]["alerts"]+=1;kinds[e[0]]["true"]+=y
                       if y:spk.add(sp)
               return dict(gold=gold,tp=tp,fp=fp,precision=tp/(tp+fp) if tp+fp else None,
-                  recall=tp/max(1,gold),no_unambiguous_gold_utterances=clean,alert_rate_no_unambiguous_gold=clean_fp/max(1,clean),
+                  recall=tp/max(1,gold),no_labeled_substitution_utterances=clean,alert_rate_no_labeled_substitution=clean_fp/max(1,clean),
                   true_speakers=len(spk),by_kind={k:dict(v) for k,v in kinds.items()})
           choices=[]
           for c in (.001,.01,.1,1.):
@@ -296,5 +317,5 @@ jobs:
               result["learned"]=dict(C=c,threshold=t,calibration=val,holdout=metrics(scored(data["holdout"],"learned",m),t))
           else:result["learned"]=dict(threshold=None,status="no_calibration_pass; no alerts authorized")
           print("EVENT_FUSION_RESULT",json.dumps(dict(results=result,release_approved=False,
-              limitation="Train-only speaker partitions on reused SpeechOcean corpus. Reduced inventory, ambiguous expert positions excluded; exact event candidate screen, not independent Turkish validation. No release.")),flush=True)
+              limitation="Train-only speaker partitions on reused SpeechOcean corpus. Reduced inventory; explicit severe substitution labels and unanimous clean positions only; unannotated positions and insertion/deletion unscored; exact event candidate screen, not independent Turkish validation. No release.")),flush=True)
           PY
