@@ -1,0 +1,553 @@
+name: SpeechLab observed-context alignment and phone-specific ranker
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-buddy-observed-context-ranker.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'numpy>=1.26,<3' 'onnxruntime>=1.20,<2' 'huggingface_hub>=0.30,<2' scipy scikit-learn
+      - name: Train local exact-event fusion on speaker-disjoint development subsets
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,sys,urllib.request,wave,array,concurrent.futures,re
+          from collections import Counter
+          sys.path.insert(0,"research/speechdata")
+          from segment_audio import quality
+          from propose_phones import decode
+          from annotation_queue import build_queue
+          from reference_phones import convert, IPA, VOWELS
+          import numpy as np, onnxruntime as ort
+          from huggingface_hub import HfApi,hf_hub_download
+          from pathlib import Path
+          rev="613968e3b0b789fc33936fb5eba1973176ba7d11"
+          base="https://raw.githubusercontent.com/jimbozhang/speechocean762/"+rev+"/"
+          def get(path):
+              with urllib.request.urlopen(base+path,timeout=25) as r:return r.read()
+          def mapping(path):
+              return dict(line.split(maxsplit=1) for line in get(path).decode().splitlines() if line.strip())
+          # Public CC BY 4.0 SpeechOcean762, not a Turkish L1 corpus.
+          train=mapping("train/utt2spk");test=mapping("test/utt2spk")
+          assert not set(train.values())&set(test.values())
+          ages=mapping("train/spk2age");paths=mapping("train/wav.scp")
+          scores=json.loads(get("resource/scores.json"))
+          detail=json.loads(get("resource/scores-detail.json"))
+          def normalize(t):
+              return t.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          def label_phone(p):
+              return normalize(IPA[re.sub(r"[012]$","",p)])
+          def words(v):return v.split() if isinstance(v,str) else v
+          from word_consensus_inventory import word_labels
+          def labeled(uid):
+              try:
+                  ref=[];gold=set();clean=set();severe=set()
+                  ws=scores[uid]["words"];ds=detail[uid]["words"]
+                  if len(ws)!=len(ds) or not ws:return None
+                  for w,d in zip(ws,ds):
+                      row=word_labels(w,d)
+                      if row is None:
+                          # Unknown word labels do not imply a clean word.
+                          ps=[label_phone(p) for p in words(w["phones"])]
+                          ref.extend(ps);continue
+                      offset=len(ref)
+                      # Exclude adjacent scored positions from the clean
+                      # control pool when an insertion is explicitly present.
+                      adjacent={i for gap,p in row["insertions"]|row["edge"] for i in (gap-1,gap)}
+                      clean.update(offset+i for i in row["clean"]-adjacent)
+                      severe.update(offset+i for i in row["severe"])
+                      gold.update(("substitution",offset+i,e,o) for i,e,o in row["explicit"])
+                      ref.extend(row["ref"])
+                  typed={i for _,i,_,_ in gold}
+                  clean-=severe|typed
+                  if not 0<len(ref)<=160 or not(gold or clean or severe):return None
+                  return ref,gold,clean,severe-typed
+              except (KeyError,ValueError,TypeError):return None
+          count=Counter();pool=[];used=Counter();eligible=[]
+          for uid in sorted(train,key=lambda v:hashlib.sha256(("event-fusion-v2:"+v).encode()).hexdigest()):
+              sp=train[uid]
+              try:adult=float(ages[sp])>=18
+              except (KeyError,ValueError):continue
+              if not adult or uid not in paths:continue
+              info=labeled(uid)
+              if info is not None:eligible.append((uid,sp,info))
+          print("EXPLICIT_LABEL_INVENTORY",json.dumps(dict(rows=len(eligible),error_rows=sum(bool(r[2][1]) for r in eligible),gold=sum(len(r[2][1]) for r in eligible),error_speakers=len({r[1] for r in eligible if r[2][1]}))),flush=True)
+          # Error-bearing recordings first; clean controls supplement rather
+          # than displace them. Cap each speaker separately in each class.
+          for want_error,cap in ((True,240),(False,120)):
+              n=0
+              for uid,sp,info in eligible:
+                  if bool(info[1])!=want_error or used[(sp,want_error)]>=12:continue
+                  pool.append((uid,sp));used[(sp,want_error)]+=1;n+=1
+                  if n>=cap:break
+          extra=0;selected_ids={uid for uid,sp in pool}
+          for uid,sp,info in eligible:
+              if uid in selected_ids or not info[3]:continue
+              if int(hashlib.sha256(("event-fusion-speaker-v1:"+sp).encode()).hexdigest(),16)%100>=60:continue
+              if used[(sp,"untyped")]>=8:continue
+              pool.append((uid,sp));used[(sp,"untyped")]+=1;extra+=1
+              if extra>=120:break
+          print("UNTYPED_SEVERE_FIT_EXTRA",extra,flush=True)
+          assert len(pool)>=30 and len({sp for _,sp in pool})>=15
+          assert sum(len(labeled(uid)[1]) for uid,_ in pool)>=30,"no sufficient explicit positive labels; stop before model extraction"
+          import re
+          api=HfApi()
+          def pinned(repo,revision,name,known_sha=None):
+              info=api.model_info(repo,revision=revision,files_metadata=True)
+              assert info.sha==revision
+              m=next(x for x in info.siblings if x.rfilename==name)
+              p=Path(hf_hub_download(repo,name,revision=revision))
+              with p.open("rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
+              if known_sha:assert sha==known_sha
+              if m.lfs:assert sha==m.lfs.sha256
+              assert m.size==p.stat().st_size
+              return p,sha
+          qrepo="kita0811/eigo-phoneme-lite";qrev="64127cf26a0e7a731bd2db09e01eb2dded33a7ab"
+          qpath,qsha=pinned(qrepo,qrev,"onnx/model_q4.onnx","f151e16df4b8fa10650c03eb8908a3a0dddc8936171be23adce72f5ef059fb0e")
+          vpath,_=pinned("vitouphy/wav2vec2-xls-r-300m-timit-phoneme","bef918530717a49a4c5cf20bc4e364e885cb6a5b","vocab.json")
+          qv=json.loads(vpath.read_text())
+          assert len(qv)==42 and set(qv.values())==set(range(42)) and qv["[PAD]"]==41
+          brepo="asingingbird/buddy-pronunciation-onnx";brev="bbc37113ff91fdda6b2b1a79f44fbb78bdc4c588"
+          bpath,bsha=pinned(brepo,brev,"en/v1/model.int8.onnx")
+          bvp,_=pinned(brepo,brev,"en/v1/vocab.json")
+          bv=json.loads(bvp.read_text())
+          assert len(bv)==125 and set(bv.values())==set(range(125))
+          assert next(k for k,v in bv.items() if v==0) in (" ","_","<pad>","[PAD]","<blank>","[BLANK]")
+          # Keep all unrecognised output channels as unknown, never drop them.
+          def normalize(t):
+              return t.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          allowed={normalize(p) for p in ["ɑ","æ","ʌ","ɔ","aʊ","aɪ","b","tʃ","d","ð","ɛ","ɝ","eɪ","f","ɡ","h","ɪ","i","dʒ","k","l","m","n","ŋ","oʊ","ɔɪ","p","ɹ","s","ʃ","t","θ","ʊ","u","v","w","j","z","ʒ","ə","ɚ"]}
+          qlabels=[None]*44;blabels=[None]*127
+          qsep={v for k,v in qv.items() if k in (" ","|") and v!=41}
+          bsep={v for k,v in bv.items() if k in (" ","|") and v!=0}
+          for k,v in qv.items():
+              if normalize(k) in allowed:qlabels[v]=normalize(k)
+          for k,v in bv.items():
+              try:blabels[v]=normalize(convert(k))
+              except ValueError:pass
+          opts=ort.SessionOptions();opts.intra_op_num_threads=2;opts.inter_op_num_threads=1
+          models=[("q4",qsha,ort.InferenceSession(str(qpath),sess_options=opts,providers=["CPUExecutionProvider"]),qlabels,41,qsep),
+                  ("buddy",bsha,ort.InferenceSession(str(bpath),sess_options=opts,providers=["CPUExecutionProvider"]),blabels,0,bsep)]
+          channel_counts=Counter();unknown_utterances=Counter();diagnostic_counts=Counter()
+          def infer(samples,session,labels,blank,sep,name):
+              x=np.asarray(samples,dtype=np.float32)/32768.
+              if x.var()<1e-9:return None
+              x=((x-x.mean())/np.sqrt(x.var()+1e-7))[None,:]
+              feed={}
+              for v in session.get_inputs():
+                  if v.name=="input_values" and v.type=="tensor(float)":feed[v.name]=x
+                  elif v.name=="attention_mask" and v.type in ("tensor(int32)","tensor(int64)"):
+                      feed[v.name]=np.ones(x.shape,dtype=np.int32 if v.type=="tensor(int32)" else np.int64)
+                  else:raise ValueError("unsupported input")
+              matches=[z for z in session.run(None,feed) if z.ndim==3 and z.shape[0]==1 and z.shape[2]==len(labels)]
+              assert len(matches)==1
+              raw=matches[0][0]
+              path=np.argmax(raw,axis=1)
+              collapsed=[int(p) for i,p in enumerate(path) if i==0 or p!=path[i-1]]
+              unknown=[v for v in collapsed if v!=blank and v not in sep and labels[v] is None]
+              if unknown:
+                  unknown_utterances[name]+=1
+                  channel_counts.update(name+":"+str(v) for v in unknown)
+              # Diagnostic only: compare folded separator probability with
+              # the original greedy decoder, without relabeling unknowns.
+              folded=raw.copy()
+              if sep:
+                  folded[:,blank]=np.logaddexp.reduce(folded[:,[blank,*sorted(sep)]],axis=1)
+                  folded[:,list(sep)]=-1e30
+              p=decode(raw,labels,blank,sep)
+              q=decode(folded,labels,blank,sep)
+              diagnostic_counts[name+":raw_"+("decoded" if p else "abstain")]+=1
+              diagnostic_counts[name+":folded_"+("decoded" if q else "abstain")]+=1
+              return raw
+          def inspect(item):
+              uid,sp=item
+              raw=paths[uid].strip().removeprefix("../").removeprefix("./")
+              pat=r"WAVE/SPEAKER[0-9]+/[0-9]+[.][Ww][Aa][Vv]"
+              if not re.fullmatch(pat,raw):raw="WAVE/SPEAKER"+sp+"/"+uid+".WAV"
+              if not re.fullmatch(pat,raw):return ("invalid_path",0.,0)
+              try:
+                  with wave.open(io.BytesIO(get(raw)),"rb") as f:
+                      if f.getframerate()!=16000 or f.getsampwidth()!=2 or f.getnchannels()!=1 or f.getcomptype()!="NONE":return ("unsupported_format",0.,0)
+                      if f.getnframes()>128000:return ("too_long",0.,0)
+                      pcm=array.array("h",f.readframes(f.getnframes()))
+                      if sys.byteorder!="little":pcm.byteswap()
+                  q=quality(pcm,16000)
+                  return ("reviewable",q["duration_seconds"],pcm) if q["status"]=="review" else ("quality_rejected",q["duration_seconds"],0)
+              except Exception:return ("fetch_or_decode_failed",0.,0)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:out=list(ex.map(inspect,pool))
+          # Research-only reduced stress-neutral inventory. No stress or
+          # schwa-vowel contrast decisions can be claimed with this mapping.
+          from scipy.special import logsumexp
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.pipeline import make_pipeline
+          from collections import defaultdict
+          from validate_private_phoneme_manifest import edits
+          assert bv.get("[PAD]")==124
+          def neutral(p):return "ʌ" if p=="ə" else "ɝ" if p=="ɚ" else p
+          def reference(uid):
+              try:
+                  out=[]
+                  for w in scores[uid]["words"]:
+                      ps=w["phones"]
+                      out.extend(normalize(IPA[re.sub(r"[012]$","",p)]) for p in (ps.split() if isinstance(ps,str) else ps))
+                  return out if 0<len(out)<=160 else None
+              except (KeyError,ValueError,TypeError):return None
+          def project(raw,labels,blank,sep):
+              # Aggregate competing known channels only for the experimental
+              # stress-neutral CTC score. Unknown mass remains in denominator.
+              groups=defaultdict(list)
+              for i,p in enumerate(labels):
+                  if p is not None and i!=blank and i not in sep:groups[neutral(p)].append(i)
+              order=sorted(groups);ids={p:i+1 for i,p in enumerate(order)}
+              lp=raw-logsumexp(raw,axis=1,keepdims=True)
+              z=np.column_stack([logsumexp(lp[:,[blank,*sorted(sep)]],axis=1)]+[logsumexp(lp[:,groups[p]],axis=1) for p in order])
+              return z,ids
+          def ctc(lp,ids,seq):
+              if not seq or any(p not in ids for p in seq):return None
+              seq=[ids[p] for p in seq]
+              if len(lp)<len(seq)+sum(a==b for a,b in zip(seq,seq[1:])):return None
+              states=np.zeros(2*len(seq)+1,dtype=int);states[1::2]=seq
+              skip=np.zeros(len(states),dtype=bool);skip[2:]=(states[2:]!=0)&(states[2:]!=states[:-2])
+              prev=np.full(len(states),-np.inf);prev[0]=0.
+              for frame in lp:
+                  prev=frame[states]+np.logaddexp(np.logaddexp(prev,np.r_[-np.inf,prev[:-1]]),np.where(skip,np.r_[-np.inf,-np.inf,prev[:-2]],-np.inf))
+              z=float(np.logaddexp(prev[-1],prev[-2]))
+              return z if np.isfinite(z) else None
+          def batched_ctc(lp,ids,ref,pos,alts):
+              # Each row independently scores a full reference with exactly
+              # one substitution, with all other reference phones unchanged.
+              if lp is None or any(p not in ids for p in ref):return {}
+              valid=[p for p in alts if p in ids]
+              if not valid:return {}
+              seq=np.tile(np.array([ids[p] for p in ref],dtype=int),(len(valid),1))
+              seq[:,pos]=[ids[p] for p in valid]
+              states=np.zeros((len(valid),2*len(ref)+1),dtype=int);states[:,1::2]=seq
+              skip=np.zeros_like(states,dtype=bool);skip[:,2:]=(states[:,2:]!=0)&(states[:,2:]!=states[:,:-2])
+              prev=np.full(states.shape,-np.inf);prev[:,0]=0
+              for frame in lp:
+                  one=np.full_like(prev,-np.inf);one[:,1:]=prev[:,:-1]
+                  two=np.full_like(prev,-np.inf);two[:,2:]=prev[:,:-2]
+                  prev=frame[states]+np.logaddexp(np.logaddexp(prev,one),np.where(skip,two,-np.inf))
+              z=np.logaddexp(prev[:,-1],prev[:,-2])
+              return {p:float(v) for p,v in zip(valid,z) if np.isfinite(v)}
+          def local_slot(lp,ids,ref,pos):
+              # Relax only the target slot to any known phone, while
+              # preserving all surrounding reference phones. This is a
+              # soft localization heuristic, not a CTC transcription.
+              if lp is None or any(p not in ids for p in ref):return None
+              wildcard=lp.shape[1]
+              seq=[ids[p] for p in ref];seq[pos]=wildcard
+              states=np.zeros(2*len(seq)+1,dtype=int);states[1::2]=seq
+              emit=np.column_stack((lp,logsumexp(lp[:,1:],axis=1)))[:,states]
+              skip=np.zeros(len(states),dtype=bool);skip[2:]=(states[2:]!=0)&(states[2:]!=states[:-2])
+              n=len(emit);m=len(states)
+              forward=np.full((n,m),-np.inf)
+              prev=np.full(m,-np.inf);prev[0]=0.
+              for t in range(n):
+                  prev=emit[t]+np.logaddexp(np.logaddexp(prev,np.r_[-np.inf,prev[:-1]]),np.where(skip,np.r_[-np.inf,-np.inf,prev[:-2]],-np.inf))
+                  forward[t]=prev
+              z=float(np.logaddexp(prev[-1],prev[-2]))
+              if not np.isfinite(z):return None
+              backward=np.full((n,m),-np.inf);backward[-1,-2:]=0.
+              for t in range(n-2,-1,-1):
+                  nxt=backward[t+1]+emit[t+1]
+                  backward[t]=np.logaddexp(np.logaddexp(nxt,np.r_[nxt[1:],-np.inf]),np.r_[np.where(skip[2:],nxt[2:],-np.inf),-np.inf,-np.inf])
+              j=2*pos+1
+              w=np.exp(np.minimum(0.,forward[:,j]+backward[:,j]-z))
+              total=float(w.sum())
+              if total<1e-7:return None
+              weights=w/total
+              # Frame conditional known-phone probability, plus absolute
+              # emission mass so blank/unknown-dominated intervals cannot
+              # masquerade as strong phone evidence.
+              local=lp[:,1:]-logsumexp(lp[:,1:],axis=1,keepdims=True)
+              mean=np.sum(weights[:,None]*np.exp(local),axis=0)
+              absolute=np.sum(weights[:,None]*np.exp(lp[:,1:]),axis=0)
+              center=float(weights@np.arange(n))
+              width=float(np.sqrt(weights@((np.arange(n)-center)**2)))
+              return mean,absolute,total,center/max(1,n),width/max(1,n)
+          def slot_features(slot,ids,expected,observed):
+              if slot is None or expected not in ids or observed not in ids:return [0.]*9
+              mean,absolute,total,center,width=slot
+              e=ids[expected]-1;o=ids[observed]-1
+              return [1.,float(mean[o]),float(mean[e]),float(np.log(max(mean[o],1e-9)/max(mean[e],1e-9))),
+                      float(absolute[o]),float(absolute[e]),float(total),center,width]
+          def unique_links(ref,pred):
+              # Consider ALL minimum edit paths. A diagonal connection is
+              # accepted only if no alternative index or deletion is optimal.
+              n,m=len(ref),len(pred)
+              a=np.zeros((n+1,m+1),dtype=int);b=np.zeros_like(a)
+              a[:,0]=np.arange(n+1);a[0,:]=np.arange(m+1)
+              for i in range(1,n+1):
+                  for j in range(1,m+1):
+                      a[i,j]=min(a[i-1,j]+1,a[i,j-1]+1,a[i-1,j-1]+int(ref[i-1]!=pred[j-1]))
+              b[:,m]=np.arange(n,-1,-1);b[n,:]=np.arange(m,-1,-1)
+              for i in range(n-1,-1,-1):
+                  for j in range(m-1,-1,-1):
+                      b[i,j]=min(b[i+1,j]+1,b[i,j+1]+1,b[i+1,j+1]+int(ref[i]!=pred[j]))
+              cost=a[n,m];links={}
+              for i in range(n):
+                  targets=[j for j in range(m) if a[i,j]+int(ref[i]!=pred[j])+b[i+1,j+1]==cost]
+                  deleted=any(a[i,j]+1+b[i+1,j]==cost for j in range(m+1))
+                  if len(targets)==1 and not deleted:links[i]=targets[0]
+              return links
+          def observed_slots(lp,ids,ref,pred):
+              if lp is None or not pred or any(p not in ids for p in pred):return {}
+              links=unique_links(ref,pred)
+              seq=[ids[p] for p in pred]
+              states=np.zeros(2*len(seq)+1,dtype=int);states[1::2]=seq
+              skip=np.zeros(len(states),dtype=bool);skip[2:]=(states[2:]!=0)&(states[2:]!=states[:-2])
+              emit=lp[:,states];n,m=emit.shape
+              forward=np.full_like(emit,-np.inf);prev=np.full(m,-np.inf);prev[0]=0.
+              for t in range(n):
+                  prev=emit[t]+np.logaddexp(np.logaddexp(prev,np.r_[-np.inf,prev[:-1]]),np.where(skip,np.r_[-np.inf,-np.inf,prev[:-2]],-np.inf))
+                  forward[t]=prev
+              z=float(np.logaddexp(prev[-1],prev[-2]))
+              if not np.isfinite(z):return {}
+              backward=np.full_like(emit,-np.inf);backward[-1,-2:]=0.
+              for t in range(n-2,-1,-1):
+                  nxt=backward[t+1]+emit[t+1]
+                  backward[t]=np.logaddexp(np.logaddexp(nxt,np.r_[nxt[1:],-np.inf]),np.r_[np.where(skip[2:],nxt[2:],-np.inf),-np.inf,-np.inf])
+              local=lp[:,1:]-logsumexp(lp[:,1:],axis=1,keepdims=True)
+              conditional=np.exp(local);absolute_p=np.exp(lp[:,1:])
+              out={}
+              for i,j in links.items():
+                  w=np.exp(np.minimum(0.,forward[:,2*j+1]+backward[:,2*j+1]-z))
+                  total=float(w.sum())
+                  if total<1e-7:continue
+                  # Soft context window, including adjacent frames.
+                  w=np.convolve(w,[.15,.7,.15],mode="full")[1:-1];w/=max(1e-9,w.sum())
+                  mean=w@conditional;absolute=w@absolute_p
+                  center=float(w@np.arange(n));width=float(np.sqrt(w@((np.arange(n)-center)**2)))
+                  out[i]=(mean,absolute,total,center/max(1,n),width/max(1,n))
+              return out
+          assert unique_links(["t","t"],["t"])=={}
+          assert unique_links(["s","i","p"],["s","ɪ","p"])=={0:0,1:1,2:2}
+          assert unique_links(["s","t"],["s","i","t"])=={0:0,1:2}
+          # Fixed phonetic categories, independent of corpus labels.
+          classes=[set("i ɪ eɪ ɛ æ".split()),set("ɑ ɔ ʌ ə ɝ ɚ oʊ u ʊ aʊ aɪ ɔɪ".split()),set("p b t d k g".split()),set("f v θ ð s z ʃ ʒ h".split()),set("m n ŋ".split()),set("r l w j".split()),set("tʃ dʒ".split())]
+          voiced=set("b d g v ð z ʒ dʒ m n ŋ r l w j".split())|classes[0]|classes[1]
+          def phone_features(expected,observed):
+              a=[float(expected in c) for c in classes];b=[float(observed in c) for c in classes]
+              return a+b+[float(any(x and y for x,y in zip(a,b))),float((expected in voiced)==(observed in voiced))]
+          def partition(sp):
+              p=int(hashlib.sha256(("event-fusion-speaker-v1:"+sp).encode()).hexdigest(),16)%100
+              return "fit" if p<60 else "calibration" if p<80 else "holdout"
+          demo=np.log(np.array([[.1,.8,.1],[.1,.2,.7],[.8,.1,.1]],dtype=float))
+          check=local_slot(demo,{"x":1,"y":2},["x"],0)
+          assert check is not None and np.isfinite(check[0]).all() and abs(check[0].sum()-1)<1e-6
+          print("LOCAL_SLOT_SELFTEST_OK",flush=True)
+          data=defaultdict(list);gate_only=[]
+          for (uid,sp),(reason,d,pcm) in zip(pool,out):
+              count[reason]+=1
+              if reason!="reviewable":continue
+              info=labeled(uid)
+              if info is None:continue
+              ref,gold,clean,untyped=info
+              ref=list(map(neutral,ref))
+              gold={ (k,i,neutral(e),neutral(o)) for k,i,e,o in gold if neutral(e)!=neutral(o) }
+              typed={i for _,i,_,_ in gold}
+              # Do not score collapsed stress-neutral replacements as clean.
+              untyped=set(untyped)-typed
+              clean=set(clean)-typed-untyped
+              known_positions=typed|clean
+              if partition(sp)=="fit":known_positions|=untyped
+              evidence=[];observed_context=[]
+              for name,sha,model,labels,blank,sep in models:
+                  raw=infer(pcm,model,labels,blank,sep,name)
+                  b=124 if name=="buddy" else blank
+                  pred=decode(raw,labels,b,sep) if raw is not None else None
+                  pred=list(map(neutral,pred)) if pred else None
+                  dist,events,_=edits(ref,pred) if pred else (len(ref),set(),set())
+                  if raw is None:
+                      evidence.append((None,None,None,events,dist,False));observed_context.append({});continue
+                  lp,ids=project(raw,labels,b,sep)
+                  evidence.append((lp,ids,ctc(lp,ids,ref),events,dist,pred is not None))
+                  observed_context.append(observed_slots(lp,ids,ref,pred))
+              union=evidence[0][3]|evidence[1][3]
+              candidates=[]
+              # Candidate identities come only from the fixed acoustic
+              # inventories and scores, never from an expert's actual label.
+              # Only labeled positions are scored offline; all other positions
+              # remain unassessed, not negative.
+              for i in sorted(known_positions):
+                  expected=ref[i]
+                  alternatives=sorted(set().union(*(set(x[1] or {}) for x in evidence))-{expected})
+                  ranks=[];gains=[];slots=[]
+                  for lp,ids,base,events,dist,valid in evidence:
+                      slots.append(local_slot(lp,ids,ref,i) if base is not None else None)
+                      scores_i=batched_ctc(lp,ids,ref,i,alternatives) if base is not None else {}
+                      gain={p:v-base for p,v in scores_i.items()}
+                      ordered=sorted(gain,key=lambda p:(-gain[p],p))
+                      gains.append(gain);ranks.append({p:j+1 for j,p in enumerate(ordered)})
+                  # Fixed top 3 from each acoustic model, plus greedy edits.
+                  # Full candidate pool coverage and top-k recall are distinct.
+                  pool_i=set().union(*(set(sorted(g,key=lambda p:(-g[p],p))[:3]) for g in gains))
+                  pool_i.update(o for k,pos,e,o in union if k=="substitution" and pos==i)
+                  for o in sorted(pool_i):
+                      ev=("substitution",i,expected,o)
+                      f=[1.,0.,0.,i/max(1,len(ref)),float(len(ref))]
+                      for j,(lp,ids,base,events,dist,valid) in enumerate(evidence):
+                          gain=gains[j].get(o,0.);available=o in gains[j]
+                          f += [float(ev in events),float(valid),float(available),
+                                float(np.clip(gain,-80,80)),float(np.clip(gain/max(1,len(ref)),-20,20)),dist/max(1,len(ref))]
+                      for j in range(len(evidence)):
+                          g=gains[j];rank=ranks[j].get(o,99);best_other=max((v for p,v in g.items() if p!=o),default=g.get(o,0.))
+                          f += [1./rank,float(np.clip(g.get(o,0.)-best_other,-80,80))]
+                      for j,(lp,ids,base,events,dist,valid) in enumerate(evidence):
+                          f+=slot_features(slots[j],ids or {},expected,o)
+                      for j,(lp,ids,base,events,dist,valid) in enumerate(evidence):
+                          f+=slot_features(observed_context[j].get(i),ids or {},expected,o)
+                      f+=phone_features(expected,o)
+                      candidates.append((np.asarray(f),int(ev in gold),ev))
+              if partition(sp)=="fit":
+                  for pos in sorted(untyped):
+                      items=[c for c in candidates if c[2][1]==pos]
+                      if items:gate_only.append((sp,pos,1,items))
+              candidates=[c for c in candidates if c[2][1] not in untyped]
+              data[partition(sp)].append((sp,gold,candidates))
+          names=("fit","calibration","holdout")
+          for name in names:
+              rows=data[name]
+              print("EXPANDED_SUBSTITUTION_COHORT",json.dumps(dict(split=name,utterances=len(rows),speakers=len({r[0] for r in rows}),
+                  gold=sum(len(r[1]) for r in rows),candidates=sum(len(r[2]) for r in rows),covered=sum(sum(c[1] for c in r[2]) for r in rows))),flush=True)
+          assert all(len(data[n])>=15 and len({r[0] for r in data[n]})>=5 for n in names),"insufficient speakers"
+          assert all(not {r[0] for r in data[a]}&{r[0] for r in data[b]} for a,b in (("fit","calibration"),("fit","holdout"),("calibration","holdout")))
+          from sklearn.metrics import average_precision_score
+          # All positions presented to the ranker have acoustic candidates.
+          # The verified expert identity is never used as a model feature.
+          def groups(rows):
+              out=[]
+              for sp,gold,cs in rows:
+                  by=defaultdict(list)
+                  for f,y,ev in cs:by[ev[1]].append((f,y,ev))
+                  true_positions={e[1] for e in gold}
+                  for pos,items in by.items():
+                      out.append((sp,pos,int(pos in true_positions),items))
+              return out
+          def model_for(c):
+              return make_pipeline(StandardScaler(),LogisticRegression(C=c,max_iter=500,random_state=762))
+          def fit_model(x,y,w,c):
+              x=np.asarray(x);y=np.asarray(y);w=np.asarray(w,dtype=float)
+              assert len(set(y))==2
+              for lab in (0,1):w[y==lab]*=.5/w[y==lab].sum()
+              w*=len(w)
+              if c==10.:
+                  from sklearn.ensemble import HistGradientBoostingClassifier
+                  m=HistGradientBoostingClassifier(max_iter=100,max_leaf_nodes=7,min_samples_leaf=15,l2_regularization=3.,random_state=762)
+                  m.fit(x,y,sample_weight=w)
+              else:
+                  m=model_for(c)
+                  m.fit(x,y,logisticregression__sample_weight=w)
+              return m
+          def position_vector(items):
+              x=np.stack([f for f,_,_ in items])
+              # Full candidate summaries, with unavailable gains masked
+              # explicitly; no gold-specific score or label enters x.
+              vec=[len(x),x[0,3],x[0,4]]
+              for offset in (5,11):
+                  available=x[:,offset+2]>0
+                  gain=sorted(x[available,offset+3],reverse=True)
+                  vec.extend([float(x[:,offset].max()),float(x[:,offset+1].max()),float(available.any()),
+                              float(gain[0]) if gain else -80.,
+                              float(gain[0]-gain[1]) if len(gain)>1 else 0.,
+                              float(x[0,offset+5])])
+              for offset in (21,30,39,48):
+                  a=x[:,offset]>0
+                  if not a.any():vec.extend([0.]*8);continue
+                  q=x[a,offset:offset+9]
+                  vec.extend([1.,float(q[:,1].max()),float(q[0,2]),float(q[:,3].max()),
+                              float(q[:,4].max()),float(q[0,5]),float(q[0,6]),float(q[0,8])])
+              vec.extend(x[0,57:64].tolist())
+              return np.array(vec)
+          def rank_vector(items,index):
+              x=np.stack([f for f,_,_ in items]);f=x[index]
+              # Conditional gain relative to the best competing candidate;
+              # fixed phone classes and acoustic scores only; no actual expert label in the features.
+              rel=[]
+              for offset in (5,11):
+                  valid=x[:,offset+2]>0
+                  others=[v for j,v in enumerate(x[:,offset+3]) if j!=index and valid[j]]
+                  rel.extend([float(f[offset+3]-max(others)) if others and valid[index] else 0.,
+                              float(np.sum(valid & (x[:,offset+3]>f[offset+3]))) if valid[index] else 99.])
+              return np.r_[f,rel]
+          fit=groups(data["fit"])+gate_only;cal=groups(data["calibration"]);test=groups(data["holdout"])
+          print("UNTYPED_SEVERE_GATE_ONLY",json.dumps(dict(positions=len(gate_only),speakers=len({r[0] for r in gate_only}))),flush=True)
+          assert len({sp for sp,_,_,_ in fit})>=10
+          gx=[];gy=[];gw=[];rx=[];ry=[];rw=[]
+          counts=Counter(sp for sp,_,_,_ in fit)
+          for sp,pos,wrong,items in fit:
+              gx.append(position_vector(items));gy.append(wrong);gw.append(1/counts[sp])
+              # Train identity conditional on an annotated substitution and
+              # its identity being represented. Missing identities remain
+              # missed in evaluation, not synthetic correct labels.
+              if wrong and any(y for _,y,_ in items):
+                  for i,(_,y,_) in enumerate(items):
+                      rx.append(rank_vector(items,i));ry.append(y);rw.append(1/(counts[sp]*len(items)))
+          assert sum(gy)>=15 and sum(ry)>=15
+          def score(rows,gate,rank):
+              result=[]
+              for sp,pos,wrong,items in rows:
+                  pg=float(gate.predict_proba(position_vector(items)[None,:])[0,1])
+                  rv=rank.predict_proba(np.stack([rank_vector(items,i) for i in range(len(items))]))[:,1]
+                  order=sorted(range(len(rv)),key=lambda i:(-rv[i],items[i][2]))
+                  j=order[0];second=rv[order[1]] if len(order)>1 else 0.
+                  # Combined score is a ranking signal, NOT a calibrated
+                  # posterior. Ties have zero identity separation.
+                  p=float(pg*rv[j]);gap=float(rv[j]-second)
+                  result.append((sp,wrong,items[j][1],p,gap,items[j][2]))
+              return result
+          def evaluate(rows,source,t,gap):
+              gold=sum(len(g) for _,g,_ in source)
+              accepted=[r for r in rows if r[3]>=t and r[4]>=gap]
+              tp=sum(r[2] for r in accepted);fp=len(accepted)-tp
+              # Count clean-position alarms separately; labeled positions
+              # only, not whole-utterance specificity.
+              clean_positions=sum(not r[1] for r in rows)
+              clean_fp=sum(not r[1] for r in accepted)
+              return dict(gold=gold,tp=tp,fp=fp,precision=tp/(tp+fp) if tp+fp else None,
+                 recall=tp/max(1,gold),clean_positions=clean_positions,clean_position_alert_rate=clean_fp/max(1,clean_positions),
+                 true_speakers=len({r[0] for r in accepted if r[2]}),
+                 identity_top1=sum(r[2] for r in rows),position_candidates=len(rows))
+          choices=[]; frontier=[]; best_dev=None
+          for cg in (.01,.1,1.,10.):
+              gate=fit_model(gx,gy,gw,cg)
+              for cr in (.01,.1,1.,10.):
+                  rank=fit_model(rx,ry,rw,cr)
+                  pred=score(cal,gate,rank)
+                  ap=float(average_precision_score([r[2] for r in pred],[r[3] for r in pred]))
+                  if best_dev is None or ap>best_dev[0]:best_dev=(ap,cg,cr,gate,rank)
+                  for t in (.10,.20,.30,.40,.50,.60,.70,.80,.90,.95):
+                      for gap in (0.,.05,.15,.30):
+                          q=evaluate(pred,data["calibration"],t,gap)
+                          if q["tp"]>=5:frontier.append(dict(C_gate=cg,C_rank=cr,threshold=t,identity_gap=gap,**q))
+                          if q["tp"]>=10 and q["true_speakers"]>=5 and q["precision"]>=.9 and q["clean_position_alert_rate"]<=.01:
+                              choices.append((q["tp"],q["precision"],cg,cr,t,gap,gate,rank,q))
+          frontier=sorted(frontier,key=lambda q:(-q["precision"],-q["tp"]))[:5]
+          result=dict(calibration_frontier=frontier,calibration_pass=bool(choices),release_approved=False)
+          if choices:
+              _,_,cg,cr,t,gap,gate,rank,q=max(choices,key=lambda x:x[:2])
+              result.update(C_gate=cg,C_rank=cr,threshold=t,identity_gap=gap,calibration=q,
+                            holdout=evaluate(score(test,gate,rank),data["holdout"],t,gap))
+          else:
+              ap,cg,cr,gate,rank=best_dev
+              # Fixed AP-selected model, no threshold tuned on holdout.
+              # This only quantifies diagnostic ranking potential.
+              pred=score(test,gate,rank)
+              result.update(status="no_calibration_pass",C_gate=cg,C_rank=cr,calibration_ap=ap,
+                  holdout_ungated=evaluate(pred,data["holdout"],0.,0.),
+                  holdout_ap=float(average_precision_score([r[2] for r in pred],[r[3] for r in pred])))
+          result["limitation"]="Speaker-disjoint reused SpeechOcean development; observed-context posterior features require unique reference-to-decoder links across all minimum alignments. No expert identity used as a feature; exact identity scored on typed substitutions only. No insertion/deletion or Turkish expert-label validation; no production threshold authorized."
+          print("BUDDY_OBSERVED_CONTEXT_RESULT",json.dumps(result),flush=True)
+          PY
