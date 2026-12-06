@@ -1,0 +1,249 @@
+name: SpeechLab repeated acoustic evidence and exact edit veto
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-l2arctic-repeatability-veto.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'numpy>=1.26,<3' 'onnxruntime>=1.20,<2' 'huggingface_hub>=0.30,<2' pyarrow soundfile scipy scikit-learn
+      - name: Measure exact edit stability under nonsemantic audio perturbations
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,sys,urllib.request,wave,array,concurrent.futures,re
+          from collections import Counter
+          sys.path.insert(0,"research/speechdata")
+          from segment_audio import quality
+          from propose_phones import decode
+          from annotation_queue import build_queue
+          from reference_phones import convert, IPA, VOWELS
+          import numpy as np, onnxruntime as ort
+          from huggingface_hub import HfApi,hf_hub_download
+          from pathlib import Path
+          api=HfApi()
+          def pinned(repo,revision,name,known_sha=None):
+              info=api.model_info(repo,revision=revision,files_metadata=True)
+              assert info.sha==revision
+              m=next(x for x in info.siblings if x.rfilename==name)
+              p=Path(hf_hub_download(repo,name,revision=revision))
+              with p.open("rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
+              if known_sha:assert sha==known_sha
+              if m.lfs:assert sha==m.lfs.sha256
+              assert m.size==p.stat().st_size
+              return p,sha
+          qrepo="kita0811/eigo-phoneme-lite";qrev="64127cf26a0e7a731bd2db09e01eb2dded33a7ab"
+          qpath,qsha=pinned(qrepo,qrev,"onnx/model_q4.onnx","f151e16df4b8fa10650c03eb8908a3a0dddc8936171be23adce72f5ef059fb0e")
+          vpath,_=pinned("vitouphy/wav2vec2-xls-r-300m-timit-phoneme","bef918530717a49a4c5cf20bc4e364e885cb6a5b","vocab.json")
+          qv=json.loads(vpath.read_text())
+          assert len(qv)==42 and set(qv.values())==set(range(42)) and qv["[PAD]"]==41
+          brepo="asingingbird/buddy-pronunciation-onnx";brev="bbc37113ff91fdda6b2b1a79f44fbb78bdc4c588"
+          bpath,bsha=pinned(brepo,brev,"en/v1/model.int8.onnx")
+          bvp,_=pinned(brepo,brev,"en/v1/vocab.json")
+          bv=json.loads(bvp.read_text())
+          assert len(bv)==125 and set(bv.values())==set(range(125))
+          assert next(k for k,v in bv.items() if v==0) in (" ","_","<pad>","[PAD]","<blank>","[BLANK]")
+          # Keep all unrecognised output channels as unknown, never drop them.
+          def normalize(t):
+              return t.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          allowed={normalize(p) for p in ["ɑ","æ","ʌ","ɔ","aʊ","aɪ","b","tʃ","d","ð","ɛ","ɝ","eɪ","f","ɡ","h","ɪ","i","dʒ","k","l","m","n","ŋ","oʊ","ɔɪ","p","ɹ","s","ʃ","t","θ","ʊ","u","v","w","j","z","ʒ","ə","ɚ"]}
+          qlabels=[None]*44;blabels=[None]*127
+          qsep={v for k,v in qv.items() if k in (" ","|") and v!=41}
+          bsep={v for k,v in bv.items() if k in (" ","|") and v!=0}
+          for k,v in qv.items():
+              if normalize(k) in allowed:qlabels[v]=normalize(k)
+          for k,v in bv.items():
+              try:blabels[v]=normalize(convert(k))
+              except ValueError:pass
+          opts=ort.SessionOptions();opts.intra_op_num_threads=2;opts.inter_op_num_threads=1
+          models=[("q4",qsha,ort.InferenceSession(str(qpath),sess_options=opts,providers=["CPUExecutionProvider"]),qlabels,41,qsep),
+                  ("buddy",bsha,ort.InferenceSession(str(bpath),sess_options=opts,providers=["CPUExecutionProvider"]),blabels,0,bsep)]
+          channel_counts=Counter();unknown_utterances=Counter();diagnostic_counts=Counter()
+          def infer(samples,session,labels,blank,sep,name):
+              x=np.asarray(samples,dtype=np.float32)/32768.
+              if x.var()<1e-9:return None
+              x=((x-x.mean())/np.sqrt(x.var()+1e-7))[None,:]
+              feed={}
+              for v in session.get_inputs():
+                  if v.name=="input_values" and v.type=="tensor(float)":feed[v.name]=x
+                  elif v.name=="attention_mask" and v.type in ("tensor(int32)","tensor(int64)"):
+                      feed[v.name]=np.ones(x.shape,dtype=np.int32 if v.type=="tensor(int32)" else np.int64)
+                  else:raise ValueError("unsupported input")
+              matches=[z for z in session.run(None,feed) if z.ndim==3 and z.shape[0]==1 and z.shape[2]==len(labels)]
+              assert len(matches)==1
+              raw=matches[0][0]
+              path=np.argmax(raw,axis=1)
+              collapsed=[int(p) for i,p in enumerate(path) if i==0 or p!=path[i-1]]
+              unknown=[v for v in collapsed if v!=blank and v not in sep and labels[v] is None]
+              if unknown:
+                  unknown_utterances[name]+=1
+                  channel_counts.update(name+":"+str(v) for v in unknown)
+              # Diagnostic only: compare folded separator probability with
+              # the original greedy decoder, without relabeling unknowns.
+              folded=raw.copy()
+              if sep:
+                  folded[:,blank]=np.logaddexp.reduce(folded[:,[blank,*sorted(sep)]],axis=1)
+                  folded[:,list(sep)]=-1e30
+              p=decode(raw,labels,blank,sep)
+              q=decode(folded,labels,blank,sep)
+              diagnostic_counts[name+":raw_"+("decoded" if p else "abstain")]+=1
+              diagnostic_counts[name+":folded_"+("decoded" if q else "abstain")]+=1
+              return raw
+          import pyarrow.parquet as pq
+          import soundfile as sf
+          from validate_private_phoneme_manifest import edits
+          assert bv.get("[PAD]")==124
+          def stress_neutral(seq):
+              return ["ʌ" if p=="ə" else "ɝ" if p=="ɚ" else p for p in seq]
+          dataset="chikingsley/l2-arctic-manual-v5.0-16k"
+          rev="b7261545bc4e4a02910e9c85c659eb866e00db7a";info=api.dataset_info(dataset,revision=rev);assert info.sha==rev
+          assert re.fullmatch(r"[a-f0-9]{40}",rev)
+          assert getattr(info.card_data,"license",None)=="cc-by-nc-4.0","research license not verified"
+          files=api.list_repo_files(dataset,repo_type="dataset",revision=rev)
+          groups={k:[f for f in files if re.search(r"(^|/)"+k+r"-.*[.]parquet$",f)] for k in ("train","validation","test")}
+          assert all(groups.values()),"expected scripted split shards absent"
+          # Validate all three partition speaker memberships without decoding
+          # the train or reserved final-test audio.
+          speakers_by_split={}
+          for split,shards in groups.items():
+              ids=set()
+              for shard in shards:
+                  pf=pq.ParquetFile(hf_hub_download(dataset,shard,repo_type="dataset",revision=rev))
+                  for batch in pf.iter_batches(columns=["speaker_id"],batch_size=1024):
+                      ids.update(str(x["speaker_id"]) for x in batch.to_pylist())
+              speakers_by_split[split]=ids
+          assert all(not speakers_by_split[x]&speakers_by_split[y] for x,y in (("train","validation"),("train","test"),("validation","test")))
+          count=Counter();pool=[];used=Counter()
+          def seq(items):
+              if not isinstance(items,list) or not items:raise ValueError("empty")
+              return [normalize(IPA[re.sub(r"[012]$","",str(x["phoneme"]))]) for x in items]
+          def annotated(row):
+              # Refuse opaque events omitted by the derivative's normalized
+              # sequence fields; do not turn them into deletions.
+              events=row["manual_events"]
+              if not isinstance(events,list) or not events:return None
+              for e in events:
+                  raw=[str(e.get(k) or "").strip().lower() for k in ("canonical_raw","perceived_raw")]
+                  if any(re.search(r"\berr\b",v) for v in raw):return None
+                  for k in ("canonical_phoneme","perceived_phoneme"):
+                      p=e.get(k)
+                      if p is not None and re.sub(r"[012]$","",str(p)) not in IPA:return None
+              ref=seq(row["canonical_phonemes"]);truth=seq(row["phonemes"])
+              if not(0<len(ref)<=160 and 0<len(truth)<=160):return None
+              return ref,truth
+          fit_sp=sorted(speakers_by_split["train"],key=lambda sp:hashlib.sha256(("l2-three-edit-v1:"+sp).encode()).hexdigest())[:8]
+          cal_sp=speakers_by_split["train"]-set(fit_sp)
+          assert len(fit_sp)==8 and len(cal_sp)==4
+          for shard in sorted(groups["train"]+groups["validation"]):
+              pf=pq.ParquetFile(hf_hub_download(dataset,shard,repo_type="dataset",revision=rev))
+              cols=["speaker_id","utterance_id","subset","audio","phonemes","canonical_phonemes","manual_events"]
+              assert set(cols)<=set(pf.schema_arrow.names)
+              for batch in pf.iter_batches(columns=cols,batch_size=16):
+                  for row in batch.to_pylist():
+                      if row["subset"]!="scripted_manual":continue
+                      sp=str(row["speaker_id"])
+                      if sp in fit_sp:continue
+                      key=hashlib.sha256(("l2arctic-baseline-v1:"+sp+":"+str(row["utterance_id"])).encode()).hexdigest()
+                      # Deterministic sampling independent of error labels.
+                      if int(key[:8],16)%4:continue
+                      if used[sp]>=24:continue
+                      used[sp]+=1;count["attempted"]+=1
+                      try:
+                          pair=annotated(row)
+                          if pair is None:count["opaque_or_unsupported"]+=1;continue
+                          x,sr=sf.read(io.BytesIO(row["audio"]["bytes"]),dtype="float32")
+                          if sr!=16000 or x.ndim!=1 or not np.isfinite(x).all() or not 4000<=len(x)<=128000:count["audio_format_or_length"]+=1;continue
+                          pcm=np.round(np.clip(x,-1,1)*32767).astype(np.int16)
+                          if quality(pcm.tolist(),16000)["status"]!="review":count["quality"]+=1;continue
+                          ref,truth=pair
+                          part="fit" if sp in fit_sp else "calibration" if sp in cal_sp else "development"
+                          pool.append((part,sp,pcm,ref,truth))
+                      except (ValueError,KeyError,TypeError,RuntimeError):count["invalid_record"]+=1
+          assert len(pool)>=30 and len({r[1] for r in pool})>=8
+          from collections import defaultdict
+          kinds=("substitution","deletion","insertion")
+          # Views preserve the spoken words; fixed independently of labels.
+          # Stability is NOT proof of correctness. Keep noisy views out of
+          # ground truth, and never treat an abstention as confirmation.
+          def views(pcm):
+              x=pcm.astype(np.float64)
+              yield "original",pcm
+              yield "shift_80ms",np.pad(pcm,(1280,0))
+              rng=np.random.default_rng(762)
+              noise=rng.standard_normal(len(x))
+              noise*=np.sqrt(np.mean(x*x))/10**(25/20)
+              yield "noise_25db",np.clip(np.rint(x+noise),-32768,32767).astype(np.int16)
+          data=defaultdict(list);view_stats=Counter()
+          for part,sp,pcm,ref,truth in pool:
+              ref=stress_neutral(ref);truth=stress_neutral(truth)
+              _,gold,possible=edits(ref,truth)
+              supports=defaultdict(set);possible_support=defaultdict(set);original=set();valid=set()
+              for name,sha,model,labels,blank,sep in models:
+                  blank=124 if name=="buddy" else blank
+                  for tag,x in views(pcm):
+                      if len(x)>128000:continue
+                      raw=infer(x,model,labels,blank,sep,name)
+                      pred=decode(raw,labels,blank,sep) if raw is not None else None
+                      view_stats[part+":"+name+":"+tag+":attempted"]+=1
+                      if not pred:continue
+                      view_stats[part+":"+name+":"+tag+":decoded"]+=1
+                      valid.add((name,tag))
+                      pred=stress_neutral(pred)
+                      _,must,may=edits(ref,pred)
+                      if tag=="original":original.update(may)
+                      for ev in must:supports[ev].add((name,tag))
+                      for ev in may:possible_support[ev].add((name,tag))
+              # Every accepted event must occur in at least one original
+              # decoder path; perturbed audio cannot invent new alerts.
+              ambiguous=possible-gold
+              uncertain={(ev[0],ev[1]) for ev in ambiguous}
+              rows=[]
+              for ev in sorted(original):
+                  if (ev[0],ev[1]) in uncertain and ev not in gold:continue
+                  v=supports[ev];q=possible_support[ev]
+                  rows.append((ev,int(ev in gold),len(v),len(q),len({m for m,t in v}),sum(t=="original" for m,t in v),len(valid)))
+              data[part].append((sp,gold,rows))
+          assert set(data)=={"calibration","development"}
+          assert not {r[0] for r in data["calibration"]}&{r[0] for r in data["development"]}
+          def metrics(rows,kind,rule):
+              must,model_count,orig=rule
+              gold=sum(sum(e[0]==kind for e in g) for _,g,_ in rows)
+              tp=fp=without=without_alert=0;hit=set();covered=0
+              for sp,g,cs in rows:
+                  selected=[(ev,y) for ev,y,n,p,m,o,v in cs if ev[0]==kind and n>=must and m>=model_count and o>=orig]
+                  tp+=sum(y for ev,y in selected);fp+=sum(1-y for ev,y in selected)
+                  if any(y for ev,y in selected):hit.add(sp)
+                  if not any(e[0]==kind for e in g):
+                      without+=1;without_alert+=int(bool(selected))
+                  covered+=sum(y for ev,y,*_ in cs if ev[0]==kind)
+              return dict(gold=gold,original_candidate_coverage=covered/max(1,gold),tp=tp,fp=fp,
+                  precision=tp/(tp+fp) if tp+fp else None,recall=tp/max(1,gold),
+                  no_mandatory_kind_utterances=without,alert_rate_no_mandatory_kind=without_alert/max(1,without),true_speakers=len(hit))
+          rules=[(n,m,o) for n in range(1,7) for m in (1,2) for o in (0,1,2) if n>=m and n>=o]
+          results={}
+          for kind in kinds:
+              eligible=[];frontier=[]
+              for rule in rules:
+                  q=metrics(data["calibration"],kind,rule)
+                  if q["tp"]>=3:frontier.append(dict(rule=list(rule),**q))
+                  if q["tp"]>=10 and q["true_speakers"]>=3 and q["precision"]>=.90 and q["alert_rate_no_mandatory_kind"]<=.05:eligible.append((q["tp"],q["precision"],rule,q))
+              result=dict(calibration_frontier=sorted(frontier,key=lambda r:(-r["precision"],-r["tp"]))[:5])
+              if eligible:
+                  _,_,rule,q=max(eligible,key=lambda x:x[:2])
+                  result.update(calibration_pass=True,rule=list(rule),calibration=q,development=metrics(data["development"],kind,rule))
+              else:result.update(calibration_pass=False,status="no_rule_authorized")
+              # Predeclared comparison, not selected from development.
+              result["fixed_development_comparison"]={str(rule):metrics(data["development"],kind,rule) for rule in ((1,1,1),(2,2,2),(3,1,1),(4,2,1),(6,2,2))}
+              results[kind]=result
+          print("L2ARCTIC_REPEATABILITY_VETO_RESULT",json.dumps(dict(source=dataset,revision=rev,cohorts={k:dict(utterances=len(v),speakers=len({r[0] for r in v})) for k,v in data.items()},views=dict(view_stats),excluded=dict(count),results=results,release_approved=False,limitation="CC BY-NC research only. 4 train-partition calibration speakers, reused 6 development speakers, final test untouched. No independence claim for repeated views; stable model errors can persist. Rule=(minimum mandatory votes out of six, minimum distinct models, minimum original votes). No Turkish validation or deployment.")),flush=True)
+          PY
