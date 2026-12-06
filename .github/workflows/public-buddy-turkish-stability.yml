@@ -1,0 +1,173 @@
+name: SpeechLab Buddy Turkish L1 real-recording stability audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-buddy-turkish-stability.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'numpy>=1.26,<3' 'onnxruntime>=1.20,<2' 'huggingface_hub>=0.30,<2' scipy soundfile pyarrow cmudict
+      - name: Compare fixed models on actual adult Turkish L1 recordings and controlled noise
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,sys,urllib.request,wave,array,concurrent.futures,re
+          from collections import Counter
+          sys.path.insert(0,"research/speechdata")
+          from segment_audio import quality
+          from propose_phones import decode
+          from annotation_queue import build_queue
+          from reference_phones import convert, IPA, VOWELS
+          import numpy as np, onnxruntime as ort
+          from huggingface_hub import HfApi,hf_hub_download
+          from pathlib import Path
+          def normalize(t):
+              return t.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          api=HfApi()
+          def pinned(repo,revision,name,known_sha=None):
+              info=api.model_info(repo,revision=revision,files_metadata=True)
+              assert info.sha==revision
+              m=next(x for x in info.siblings if x.rfilename==name)
+              p=Path(hf_hub_download(repo,name,revision=revision))
+              with p.open("rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
+              if known_sha:assert sha==known_sha
+              if m.lfs:assert sha==m.lfs.sha256
+              assert m.size==p.stat().st_size
+              return p,sha
+          qrepo="kita0811/eigo-phoneme-lite";qrev="64127cf26a0e7a731bd2db09e01eb2dded33a7ab"
+          qpath,qsha=pinned(qrepo,qrev,"onnx/model_q4.onnx","f151e16df4b8fa10650c03eb8908a3a0dddc8936171be23adce72f5ef059fb0e")
+          vpath,_=pinned("vitouphy/wav2vec2-xls-r-300m-timit-phoneme","bef918530717a49a4c5cf20bc4e364e885cb6a5b","vocab.json")
+          qv=json.loads(vpath.read_text())
+          assert len(qv)==42 and set(qv.values())==set(range(42)) and qv["[PAD]"]==41
+          brepo="asingingbird/buddy-pronunciation-onnx";brev="bbc37113ff91fdda6b2b1a79f44fbb78bdc4c588"
+          bpath,bsha=pinned(brepo,brev,"en/v1/model.int8.onnx")
+          bvp,_=pinned(brepo,brev,"en/v1/vocab.json")
+          bv=json.loads(bvp.read_text())
+          assert len(bv)==125 and set(bv.values())==set(range(125))
+          assert next(k for k,v in bv.items() if v==0) in (" ","_","<pad>","[PAD]","<blank>","[BLANK]")
+          # Keep all unrecognised output channels as unknown, never drop them.
+          def normalize(t):
+              return t.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          allowed={normalize(p) for p in ["ɑ","æ","ʌ","ɔ","aʊ","aɪ","b","tʃ","d","ð","ɛ","ɝ","eɪ","f","ɡ","h","ɪ","i","dʒ","k","l","m","n","ŋ","oʊ","ɔɪ","p","ɹ","s","ʃ","t","θ","ʊ","u","v","w","j","z","ʒ","ə","ɚ"]}
+          qlabels=[None]*44;blabels=[None]*127
+          qsep={v for k,v in qv.items() if k in (" ","|") and v!=41}
+          bsep={v for k,v in bv.items() if k in (" ","|") and v!=0}
+          for k,v in qv.items():
+              if normalize(k) in allowed:qlabels[v]=normalize(k)
+          for k,v in bv.items():
+              try:blabels[v]=normalize(convert(k))
+              except ValueError:pass
+          opts=ort.SessionOptions();opts.intra_op_num_threads=2;opts.inter_op_num_threads=1
+          models=[("q4",qsha,ort.InferenceSession(str(qpath),sess_options=opts,providers=["CPUExecutionProvider"]),qlabels,41,qsep),
+                  ("buddy",bsha,ort.InferenceSession(str(bpath),sess_options=opts,providers=["CPUExecutionProvider"]),blabels,0,bsep)]
+          channel_counts=Counter();unknown_utterances=Counter();diagnostic_counts=Counter()
+          def infer(samples,session,labels,blank,sep,name):
+              x=np.asarray(samples,dtype=np.float32)/32768.
+              if x.var()<1e-9:return None
+              x=((x-x.mean())/np.sqrt(x.var()+1e-7))[None,:]
+              feed={}
+              for v in session.get_inputs():
+                  if v.name=="input_values" and v.type=="tensor(float)":feed[v.name]=x
+                  elif v.name=="attention_mask" and v.type in ("tensor(int32)","tensor(int64)"):
+                      feed[v.name]=np.ones(x.shape,dtype=np.int32 if v.type=="tensor(int32)" else np.int64)
+                  else:raise ValueError("unsupported input")
+              matches=[z for z in session.run(None,feed) if z.ndim==3 and z.shape[0]==1 and z.shape[2]==len(labels)]
+              assert len(matches)==1
+              raw=matches[0][0]
+              path=np.argmax(raw,axis=1)
+              collapsed=[int(p) for i,p in enumerate(path) if i==0 or p!=path[i-1]]
+              unknown=[v for v in collapsed if v!=blank and v not in sep and labels[v] is None]
+              if unknown:
+                  unknown_utterances[name]+=1
+                  channel_counts.update(name+":"+str(v) for v in unknown)
+              # Diagnostic only: compare folded separator probability with
+              # the original greedy decoder, without relabeling unknowns.
+              folded=raw.copy()
+              if sep:
+                  folded[:,blank]=np.logaddexp.reduce(folded[:,[blank,*sorted(sep)]],axis=1)
+                  folded[:,list(sep)]=-1e30
+              p=decode(raw,labels,blank,sep)
+              q=decode(folded,labels,blank,sep)
+              diagnostic_counts[name+":raw_"+("decoded" if p else "abstain")]+=1
+              diagnostic_counts[name+":folded_"+("decoded" if q else "abstain")]+=1
+              return raw
+          import math, soundfile as sf, pyarrow.parquet as pq, cmudict
+          from scipy.signal import resample_poly
+          from validate_private_phoneme_manifest import edits
+          dataset="NathanRoll/ALLSSTAR"
+          rev="715da478ee99d240a4048222b1f86341e685514e"
+          info=api.dataset_info(dataset,revision=rev);assert info.sha==rev
+          shards=[f for f in api.list_repo_files(dataset,repo_type="dataset",revision=rev) if re.search(r"(^|/)train-.*[.]parquet$",f)]
+          assert shards
+          skips=Counter();used=Counter();samples=[];lex=cmudict.dict()
+          def norm(p):
+              return "ʌ" if p=="ə" else "ɝ" if p=="ɚ" else normalize(p)
+          def reference(text):
+              if not re.fullmatch(r"[A-Za-z' ,.!?;:-]+",text):return None
+              phones=[]
+              for word in re.findall(r"[A-Za-z']+",text.lower()):
+                  variants=lex.get(word,[])
+                  if not variants:return None
+                  try:choices={tuple(norm(convert(p)) for p in v) for v in variants}
+                  except ValueError:return None
+                  if len(choices)!=1:return None
+                  phones.extend(next(iter(choices)))
+              return phones if 0<len(phones)<=160 else None
+          for shard in sorted(shards):
+              table=pq.ParquetFile(hf_hub_download(dataset,shard,repo_type="dataset",revision=rev))
+              cols=["audio","transcript","speaker","talkerL1","age"]
+              assert set(cols)<=set(table.schema_arrow.names)
+              for batch in table.iter_batches(columns=cols,batch_size=32):
+                  for row in batch.to_pylist():
+                      if str(row["talkerL1"]).strip().upper()!="TUR":continue
+                      try:age=float(row["age"])
+                      except (TypeError,ValueError):skips["unknown_age"]+=1;continue
+                      if not np.isfinite(age) or age<18:continue
+                      sp=str(row["speaker"] or "").strip()
+                      if not sp or used[sp]>=8:continue
+                      audio=row["audio"]
+                      if not isinstance(audio,dict) or not audio.get("bytes"):continue
+                      try:x,sr=sf.read(io.BytesIO(audio["bytes"]),dtype="float32")
+                      except Exception:skips["decode"]+=1;continue
+                      if x.ndim==2:x=x.mean(axis=1)
+                      if sr!=16000:
+                          g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g)
+                      if not np.isfinite(x).all() or not 4000<=len(x)<=128000:skips["duration"]+=1;continue
+                      pcm=np.round(np.clip(x,-1,1)*32767).astype(np.int16)
+                      if quality(pcm.tolist(),16000)["status"]!="review":skips["quality"]+=1;continue
+                      samples.append((sp,pcm,reference(str(row["transcript"] or ""))));used[sp]+=1
+          assert len(samples)>=10 and len(used)>=5
+          report={}
+          for name,sha,model,labels,blank,sep in models:
+              m=Counter();b=124 if name=="buddy" else blank
+              for i,(sp,pcm,ref) in enumerate(samples):
+                  raw=infer(pcm,model,labels,b,sep,name);p=decode(raw,labels,b,sep) if raw is not None else None
+                  m["recordings"]+=1
+                  if not p:m["abstain"]+=1
+                  else:p=list(map(norm,p))
+                  if ref:
+                      m["lexical_reference_phones"]+=len(ref);m["lexical_discrepancies"]+=edits(ref,p)[0] if p else len(ref)
+                  if not p:continue
+                  x=pcm.astype(np.float32)
+                  for snr in (20,10):
+                      rng=np.random.default_rng(762+i*10+snr)
+                      noise=rng.standard_normal(len(x))
+                      z=x+noise*np.sqrt(np.mean(x*x))/10**(snr/20)
+                      z=np.clip(z,-32768,32767).astype(np.int16)
+                      raw=infer(z,model,labels,b,sep,name);q=decode(raw,labels,b,sep) if raw is not None else None
+                      m[f"clean_phones_{snr}"]+=len(p);m[f"noise_disagreement_{snr}"]+=edits(p,list(map(norm,q)))[0] if q else len(p)
+              report[name]=dict(m,lexical_discrepancy=m["lexical_discrepancies"]/m["lexical_reference_phones"] if m["lexical_reference_phones"] else None,
+                  noise_disagreement_20=m["noise_disagreement_20"]/max(1,m["clean_phones_20"]),noise_disagreement_10=m["noise_disagreement_10"]/max(1,m["clean_phones_10"]))
+          print("BUDDY_TURKISH_STABILITY_RESULT",json.dumps(dict(source=dataset,revision=rev,recordings=len(samples),speakers=len(used),excluded=dict(skips),models=report,release_approved=False,
+              limitation="ALLSSTAR adult Turkish L1; corpus used previously in project; no expert observed phone labels. Lexical discrepancy and noise stability are not pronunciation error accuracy. No training or release; no individual audio, text or speaker identities exported.")),flush=True)
+          PY
