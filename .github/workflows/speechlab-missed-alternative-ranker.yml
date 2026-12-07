@@ -56,6 +56,7 @@ jobs:
           import onnxruntime as ort
           from collections import defaultdict
           from scipy.special import logsumexp
+          sys.path.insert(0,str(Path("research/speechdata").resolve()))
           from propose_phones import decode
           from reference_phones import convert
           def pinned(repo,revision,name,known_sha=None):
@@ -152,7 +153,6 @@ jobs:
               return z,np.exp(np.minimum(0.,forward+backward-z))
           engine="crottc"
           weight=os.environ["CTC_WEIGHT"]
-          sys.path.insert(0,"research/speechdata")
           from phone_edit_consensus import align as edit_align
           ds="chikingsley/l2-arctic-manual-v5.0-16k"
           rev="b7261545bc4e4a02910e9c85c659eb866e00db7a"
