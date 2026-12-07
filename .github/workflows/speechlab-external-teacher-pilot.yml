@@ -35,7 +35,8 @@ jobs:
           python -m pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cpu
           # The published requirements pin hub 0.33.2, incompatible with transformers 4.57.
           sed -i -E 's/^huggingface[_-]hub==0\.33\.2[[:space:]]*$/huggingface_hub==0.36.0/I' /tmp/crottc-requirements.txt
-          python -m pip install -r /tmp/crottc-requirements.txt
+          python -m pip install -r /tmp/crottc-requirements.txt 'ruamel.yaml==0.18.6'
+          python -c 'from hyperpyyaml import load_hyperpyyaml; import io; assert load_hyperpyyaml(io.StringIO("test: 1"))["test"] == 1'
           python -m pip check
       - name: Evaluate actual audio against human labels
         run: |
