@@ -171,6 +171,8 @@ jobs:
                       except (ValueError,KeyError,TypeError,RuntimeError):count["invalid_record"]+=1
           assert len(pool)>=30 and len({r[1] for r in pool})>=12
           from collections import defaultdict
+          from scipy.special import logsumexp
+          assert bv.get("[PAD]")==124
           def neutral(p):return "ʌ" if p=="ə" else "ɝ" if p=="ɚ" else p
           def project(raw,labels,blank,sep):
               groups=defaultdict(list)
