@@ -1,0 +1,25 @@
+name: SpeechLab lightweight diagnosis regression tests
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/speechlab-non-regression-tests.yml'
+      - 'research/speechdata/non_regression_gate.py'
+      - 'research/speechdata/phone_edit_consensus.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          python research/speechdata/non_regression_gate.py
+          python research/speechdata/phone_edit_consensus.py
