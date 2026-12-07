@@ -1,0 +1,239 @@
+name: SpeechLab train confidence layer on Pronunciada acoustic outputs
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-pronunciada-confidence-training.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'huggingface_hub==0.36.0' pyarrow soundfile numpy scikit-learn 'pronunciada==1.2.0' 'onnxruntime>=1.23,<2'
+      - name: Train error detection and exact-substitution confidence models
+        run: |
+          python - <<'PY'
+          import os,sys,io,json,hashlib,re,time,tempfile,math
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np
+          import soundfile as sf
+          import pyarrow.parquet as pq
+          from huggingface_hub import HfApi,hf_hub_download,snapshot_download
+          from importlib.metadata import version
+          api=HfApi()
+          engine="pronunciada"
+          ds="chikingsley/l2-arctic-manual-v5.0-16k"
+          rev="b7261545bc4e4a02910e9c85c659eb866e00db7a"
+          info=api.dataset_info(ds,revision=rev)
+          assert info.sha==rev and info.card_data.license=="cc-by-nc-4.0"
+          ipa=dict(zip("AA AE AH AO AW AY B CH D DH EH ER EY F G HH IH IY JH K L M N NG OW OY P R S SH T TH UH UW V W Y Z ZH".split(),"ɑ æ ʌ ɔ aʊ aɪ b tʃ d ð ɛ ɝ eɪ f g h ɪ i dʒ k l m n ŋ oʊ ɔɪ p r s ʃ t θ ʊ u v w j z ʒ".split()))
+          def norm(p):
+              return p.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ").replace("t͡ʃ","tʃ").replace("d͡ʒ","dʒ").replace("ə","ʌ").replace("ɚ","ɝ")
+          def arpa(p):
+              return ipa[re.sub(r"[012]$","",str(p).upper())]
+          inventory=set(ipa.values())
+          def gold(row):
+              ref=[];actual=[];positions=[]
+              for e in row["manual_events"]:
+                  if any(re.search(r"\berr\b",str(e.get(k) or "").lower()) for k in ("canonical_raw","perceived_raw")):return None
+                  a=e.get("canonical_phoneme");b=e.get("perceived_phoneme")
+                  a=arpa(a) if a is not None else None
+                  b=arpa(b) if b is not None else None
+                  if a is not None:ref.append(a);positions.append(b)
+                  if b is not None:actual.append(b)
+              if not ref or not actual:return None
+              if ref!=[arpa(x["phoneme"]) for x in row["canonical_phonemes"]] or actual!=[arpa(x["phoneme"]) for x in row["phonemes"]]:return None
+              return ref,actual,positions
+          def alignment(a,b):
+              n,m=len(a),len(b)
+              f=np.zeros((n+1,m+1),dtype=int);g=np.zeros_like(f)
+              f[:,0]=np.arange(n+1);f[0,:]=np.arange(m+1)
+              for i in range(1,n+1):
+                  for j in range(1,m+1):
+                      f[i,j]=min(f[i-1,j]+1,f[i,j-1]+1,f[i-1,j-1]+int(a[i-1]!=b[j-1]))
+              g[:,m]=np.arange(n,-1,-1);g[n,:]=np.arange(m,-1,-1)
+              for i in range(n-1,-1,-1):
+                  for j in range(m-1,-1,-1):
+                      g[i,j]=min(g[i+1,j]+1,g[i,j+1]+1,g[i+1,j+1]+int(a[i]!=b[j]))
+              cost=f[n,m];links={}
+              for i in range(n):
+                  js=[j for j in range(m) if f[i,j]+int(a[i]!=b[j])+g[i+1,j+1]==cost]
+                  deleted=any(f[i,j]+1+g[i+1,j]==cost for j in range(m+1))
+                  if len(js)==1 and not deleted:links[i]=js[0]
+                  elif deleted and not js:links[i]=-1
+              return int(cost),links
+          assert alignment(["t","t"],["t"])[1]=={}
+          assert alignment(["s","i","p"],["s","ɪ","p"])[1]=={0:0,1:1,2:2}
+          if engine=="pronunciada":
+              from pronunciada import Scorer
+              model=Scorer("en")
+              provenance={"package":version("pronunciada")}
+          else:
+              import torch
+              torch.set_num_threads(2)
+              mr="862fa9445431203210d75a2048a0ff0217b1455d"
+              modelrepo="Haopeng/CROTTC-IF-l2-arctic"
+              root=Path(snapshot_download(modelrepo,revision=mr,local_dir="crottc-bundle")).resolve()
+              assert hashlib.sha256((root/"label_encoder.txt").read_bytes()).hexdigest()=="98cee9707ab67c3e29ee337debf4ba319cbc61c3777024db6b8f3494f0df5bfe"
+              os.environ["HF_HUB_OFFLINE"]="1";os.environ["TRANSFORMERS_OFFLINE"]="1"
+              sys.path.insert(0,str(root))
+              from custom_interface import from_pretrained
+              model=from_pretrained(root,device="cpu",overrides=("ctc_decode_weight=0.99",))
+              os.environ["HF_HUB_OFFLINE"]="0"
+              provenance={"repo":modelrepo,"revision":mr}
+          # Only the development split is evaluated; the project's final holdout remains untouched.
+          files=api.list_repo_files(ds,repo_type="dataset",revision=rev)
+          groups={k:[f for f in files if re.search(r"(^|/)"+k+r"-.*[.]parquet$",f)] for k in ("train","validation")}
+          assert all(groups.values())
+          speakers={}
+          for split,fs in groups.items():
+              speakers[split]=set()
+              for shard in fs:
+                  pf=pq.ParquetFile(hf_hub_download(ds,shard,repo_type="dataset",revision=rev))
+                  for batch in pf.iter_batches(columns=["speaker_id"],batch_size=1024):
+                      speakers[split].update(str(r["speaker_id"]) for r in batch.to_pylist())
+          assert not speakers["train"]&speakers["validation"]
+          fit=set(sorted(speakers["train"],key=lambda sp:hashlib.sha256(("l2-three-edit-v1:"+sp).encode()).hexdigest())[:8])
+          cal=speakers["train"]-fit
+          assert len(fit)==8 and len(cal)==4
+          shards=groups["train"]+groups["validation"]
+          used=Counter();tot=Counter();timings=[];rows=[];per=Counter()
+          for shard in sorted(shards):
+              pf=pq.ParquetFile(hf_hub_download(ds,shard,repo_type="dataset",revision=rev))
+              cols=["speaker_id","utterance_id","subset","audio","transcript","canonical_phonemes","phonemes","manual_events"]
+              assert set(cols)<=set(pf.schema_arrow.names)
+              for batch in pf.iter_batches(columns=cols,batch_size=8):
+                  for row in batch.to_pylist():
+                      sp=str(row["speaker_id"])
+                      if row["subset"]!="scripted_manual" or used[sp]>=60:continue
+                      key=hashlib.sha256(("external-teacher-v1:"+sp+":"+str(row["utterance_id"])).encode()).hexdigest()
+                      used[sp]+=1;tot["attempted"]+=1
+                      try:
+                          g=gold(row)
+                          if g is None:tot["opaque"]+=1;continue
+                          x,sr=sf.read(io.BytesIO(row["audio"]["bytes"]),dtype="float32")
+                          if sr!=16000 or x.ndim!=1 or not np.isfinite(x).all() or not 4000<=len(x)<=160000:tot["audio_invalid"]+=1;continue
+                      except (KeyError,TypeError,ValueError,RuntimeError):
+                          tot["annotation_invalid"]+=1;continue
+                      ref,actual,positions=g
+                      pred={}
+                      with tempfile.TemporaryDirectory() as td:
+                          wav=Path(td)/"audio.wav";sf.write(wav,x,16000,subtype="PCM_16")
+                          t=time.monotonic()
+                          try:
+                              if engine=="pronunciada":
+                                  result=model.score(str(wav),row["transcript"],strictness=.5)
+                                  indexed=[(wi,pi,p) for wi,word in enumerate(result.words) for pi,p in enumerate(word.phones)]
+                                  phones=[p for wi,pi,p in indexed]
+                                  canon=[norm(p.ipa) for p in phones]
+                                  _,links=alignment(ref,canon)
+                                  for i,j in links.items():
+                                      if j<0 or canon[j]!=ref[i]:continue
+                                      wi,pi,p=indexed[j]
+                                      # Open contrast uses the best alternative, never the gold observed label.
+                                      # It is a two-way acoustic decision, not deletion evidence.
+                                      try:
+                                          c=result.contrast(wi,pi)
+                                          q=float(c["prob"])
+                                          h=norm(c["against"]) if isinstance(c.get("against"),str) else None
+                                      except (KeyError,ValueError,IndexError,TypeError):
+                                          tot["contrast_unavailable"]+=1
+                                          continue
+                                      if not math.isfinite(q) or not 0<=q<=1:continue
+                                      p0=float(p.prob)
+                                      if not math.isfinite(p0):continue
+                                      pred[i]=(h if h in inventory and h!=ref[i] else None,q,p0,pi/max(1,len(result.words[wi].phones)-1))
+                              else:
+                                  result=model.transcribe_file(wav)
+                                  assert len(result["sequence_text"])==1
+                                  toks=result["sequence_text"][0].split()
+                                  seq=[]
+                                  for p in toks:
+                                      if p in ("sil","<blank>","<bos>","<eos>"):continue
+                                      seq.append(arpa(p) if re.sub(r"[012]$","",p.upper()) in ipa else "<unknown>")
+                                  assert seq
+                                  dist,links=alignment(ref,seq)
+                                  per["errors"]+=alignment(actual,seq)[0];per["phones"]+=len(actual)
+                                  for i,j in links.items():
+                                      if j<0:pred[i]=(None,0.,True)
+                                      elif seq[j] in inventory:pred[i]=(seq[j],0. if seq[j]!=ref[i] else 1.,False)
+                              timings.append(time.monotonic()-t);tot["processed"]+=1
+                          except Exception as e:
+                              tot["inference_failed"]+=1
+                              if tot["inference_failed"]<=3:print("INFERENCE_FAILURE",type(e).__name__,str(e)[:200],flush=True)
+                      for i,(e,o) in enumerate(zip(ref,positions)):
+                          rows.append((sp,e,o,pred.get(i)))
+                      if tot["attempted"]%12==0:print("PROGRESS",engine,dict(tot),flush=True)
+          from sklearn.feature_extraction import DictVectorizer
+          from sklearn.pipeline import make_pipeline
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.ensemble import ExtraTreesClassifier
+          from sklearn.preprocessing import StandardScaler
+          def part(sp):return "fit" if sp in fit else "calibration" if sp in cal else "development"
+          cohorts={k:[r for r in rows if part(r[0])==k] for k in ("fit","calibration","development")}
+          assert all(len(v)>500 for v in cohorts.values())
+          def features(r):
+              sp,e,o,p=r
+              h,q,p0,pos=p
+              return {"expected":e,"alternative":h or "unknown","pair":e+"/"+(h or "?"),"contrast":q,"canonical_probability":p0,"position":pos,"disagreement":abs(q-p0)}
+          def score(rs,m):
+              ii=[i for i,r in enumerate(rs) if r[3] is not None]
+              out=np.full(len(rs),-1.)
+              if ii:out[ii]=m.predict_proba([features(rs[i]) for i in ii])[:,1]
+              return out
+          def metrics(rs,ss,t,exact):
+              c=Counter();spk=set()
+              for r,s in zip(rs,ss):
+                  sp,e,o,p=r
+                  c["n"]+=1;c["errors"]+=int(e!=o);c["clean"]+=int(e==o);c["coverage"]+=int(p is not None)
+                  if p is None or s<t:continue
+                  h=p[0]
+                  if exact and h is None:continue
+                  c["alerts"]+=1
+                  ok=(h==o and e!=o) if exact else e!=o
+                  c["true"]+=int(ok);c["clean_false"]+=int(e==o)
+                  if ok:spk.add(sp)
+              return dict(c,precision=c["true"]/c["alerts"] if c["alerts"] else None,recall=c["true"]/max(1,c["errors"]),clean_false_rate=c["clean_false"]/max(1,c["clean"]),true_speakers=len(spk))
+          out={}
+          for exact in (False,True):
+              train=[r for r in cohorts["fit"] if r[3] is not None]
+              y=np.array([int(r[1]!=r[2] and (not exact or r[3][0]==r[2])) for r in train])
+              assert len(set(y))==2
+              models={"logistic":make_pipeline(DictVectorizer(),StandardScaler(with_mean=False),LogisticRegression(C=.2,max_iter=800,class_weight="balanced",random_state=762)),"trees":make_pipeline(DictVectorizer(sparse=False),ExtraTreesClassifier(n_estimators=96,min_samples_leaf=8,class_weight="balanced",n_jobs=2,random_state=762))}
+              candidates=[];eligible=[];baseline={}
+              for k,m in models.items():
+                  m.fit([features(r) for r in train],y)
+                  sc=score(cohorts["calibration"],m)
+                  for t in np.linspace(.1,.99,90):
+                      q=metrics(cohorts["calibration"],sc,t,exact)
+                      if q["alerts"]<10 or q["true_speakers"]<3 or q["clean_false_rate"]>.01:continue
+                      entry=(q["true"],q["precision"],k,float(t),q,m)
+                      candidates.append(entry)
+                      if q["precision"]>=.9:eligible.append(entry)
+              # Fixed baseline threshold from the earlier pilot; no selection on development.
+              for split in ("calibration","development"):
+                  rs=cohorts[split]
+                  baseline[split]=metrics(rs,[1-r[3][1] if r[3] is not None else -1 for r in rs],.8,exact)
+              report=dict(fit_examples=len(train),positive_examples=int(y.sum()),baseline=baseline,gate_passed=bool(eligible))
+              if candidates:
+                  _,_,k,t,q,m=max(eligible or candidates,key=lambda x:x[:2])
+                  report.update(model=k,threshold=t,calibration=q,development=metrics(cohorts["development"],score(cohorts["development"],m),t,exact))
+              out["exact_substitution" if exact else "error_detection"]=report
+          report=dict(models=out,counts=dict(tot),cohorts={k:dict(positions=len(v),speakers=len({r[0] for r in v})) for k,v in cohorts.items()},release_approved=False,limitations="Research-only human-labelled corpus. Speaker separated fit/calibration/development, no final test use. Upstream training overlap possible. Error detection includes deletion in gold but does not assert deletion. No nationality input.")
+          Path("confidence-report.json").write_text(json.dumps(report,indent=2))
+          print("CONFIDENCE_TRAINING_RESULT",json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pronunciation-confidence-report
+          path: confidence-report.json
+          retention-days: 14
