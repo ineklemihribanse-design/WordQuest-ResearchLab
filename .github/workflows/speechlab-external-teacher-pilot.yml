@@ -1,0 +1,194 @@
+name: SpeechLab Pronunciada and CROTTC-IF external teacher pilots
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-external-teacher-pilot.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evaluate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [pronunciada, crottc]
+    env:
+      ENGINE: ${{ matrix.engine }}
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install common evaluation dependencies
+        run: python -m pip install 'huggingface_hub==0.33.2' pyarrow soundfile numpy
+      - name: Install Pronunciada pinned release
+        if: matrix.engine == 'pronunciada'
+        run: python -m pip install 'pronunciada==1.2.0' 'onnxruntime>=1.23,<2'
+      - name: Install CROTTC pinned runtime
+        if: matrix.engine == 'crottc'
+        run: |
+          curl -fsSL https://huggingface.co/Haopeng/CROTTC-IF-l2-arctic/resolve/862fa9445431203210d75a2048a0ff0217b1455d/requirements.txt -o /tmp/crottc-requirements.txt
+          python -m pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r /tmp/crottc-requirements.txt
+      - name: Evaluate actual audio against human labels
+        run: |
+          python - <<'PY'
+          import os,sys,io,json,hashlib,re,time,tempfile,math
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np
+          import soundfile as sf
+          import pyarrow.parquet as pq
+          from huggingface_hub import HfApi,hf_hub_download,snapshot_download
+          from importlib.metadata import version
+          api=HfApi()
+          engine=os.environ["ENGINE"]
+          ds="chikingsley/l2-arctic-manual-v5.0-16k"
+          rev="b7261545bc4e4a02910e9c85c659eb866e00db7a"
+          info=api.dataset_info(ds,revision=rev)
+          assert info.sha==rev and info.card_data.license=="cc-by-nc-4.0"
+          ipa=dict(zip("AA AE AH AO AW AY B CH D DH EH ER EY F G HH IH IY JH K L M N NG OW OY P R S SH T TH UH UW V W Y Z ZH".split(),"ɑ æ ʌ ɔ aʊ aɪ b tʃ d ð ɛ ɝ eɪ f g h ɪ i dʒ k l m n ŋ oʊ ɔɪ p r s ʃ t θ ʊ u v w j z ʒ".split()))
+          def norm(p):
+              return p.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ").replace("t͡ʃ","tʃ").replace("d͡ʒ","dʒ").replace("ə","ʌ").replace("ɚ","ɝ")
+          def arpa(p):
+              return ipa[re.sub(r"[012]$","",str(p).upper())]
+          inventory=set(ipa.values())
+          def gold(row):
+              ref=[];actual=[];positions=[]
+              for e in row["manual_events"]:
+                  if any(re.search(r"\berr\b",str(e.get(k) or "").lower()) for k in ("canonical_raw","perceived_raw")):return None
+                  a=e.get("canonical_phoneme");b=e.get("perceived_phoneme")
+                  a=arpa(a) if a is not None else None
+                  b=arpa(b) if b is not None else None
+                  if a is not None:ref.append(a);positions.append(b)
+                  if b is not None:actual.append(b)
+              if not ref or not actual:return None
+              if ref!=[arpa(x["phoneme"]) for x in row["canonical_phonemes"]] or actual!=[arpa(x["phoneme"]) for x in row["phonemes"]]:return None
+              return ref,actual,positions
+          def alignment(a,b):
+              n,m=len(a),len(b)
+              f=np.zeros((n+1,m+1),dtype=int);g=np.zeros_like(f)
+              f[:,0]=np.arange(n+1);f[0,:]=np.arange(m+1)
+              for i in range(1,n+1):
+                  for j in range(1,m+1):
+                      f[i,j]=min(f[i-1,j]+1,f[i,j-1]+1,f[i-1,j-1]+int(a[i-1]!=b[j-1]))
+              g[:,m]=np.arange(n,-1,-1);g[n,:]=np.arange(m,-1,-1)
+              for i in range(n-1,-1,-1):
+                  for j in range(m-1,-1,-1):
+                      g[i,j]=min(g[i+1,j]+1,g[i,j+1]+1,g[i+1,j+1]+int(a[i]!=b[j]))
+              cost=f[n,m];links={}
+              for i in range(n):
+                  js=[j for j in range(m) if f[i,j]+int(a[i]!=b[j])+g[i+1,j+1]==cost]
+                  deleted=any(f[i,j]+1+g[i+1,j]==cost for j in range(m+1))
+                  if len(js)==1 and not deleted:links[i]=js[0]
+                  elif deleted and not js:links[i]=-1
+              return int(cost),links
+          assert alignment(["t","t"],["t"])[1]=={}
+          assert alignment(["s","i","p"],["s","ɪ","p"])[1]=={0:0,1:1,2:2}
+          if engine=="pronunciada":
+              from pronunciada import Scorer
+              model=Scorer("en")
+              provenance={"package":version("pronunciada")}
+          else:
+              import torch
+              torch.set_num_threads(2)
+              mr="862fa9445431203210d75a2048a0ff0217b1455d"
+              modelrepo="Haopeng/CROTTC-IF-l2-arctic"
+              root=Path(snapshot_download(modelrepo,revision=mr,local_dir="crottc-bundle")).resolve()
+              assert hashlib.sha256((root/"label_encoder.txt").read_bytes()).hexdigest()=="98cee9707ab67c3e29ee337debf4ba319cbc61c3777024db6b8f3494f0df5bfe"
+              os.environ["HF_HUB_OFFLINE"]="1";os.environ["TRANSFORMERS_OFFLINE"]="1"
+              sys.path.insert(0,str(root))
+              from custom_interface import from_pretrained
+              model=from_pretrained(root,device="cpu",overrides=("ctc_decode_weight=0.99",))
+              os.environ["HF_HUB_OFFLINE"]="0"
+              provenance={"repo":modelrepo,"revision":mr}
+          # Only the development split is evaluated; the project's final holdout remains untouched.
+          files=api.list_repo_files(ds,repo_type="dataset",revision=rev)
+          shards=[f for f in files if re.search(r"(^|/)validation-.*[.]parquet$",f)]
+          assert shards
+          used=Counter();tot=Counter();timings=[];rows=[];per=Counter()
+          for shard in sorted(shards):
+              pf=pq.ParquetFile(hf_hub_download(ds,shard,repo_type="dataset",revision=rev))
+              cols=["speaker_id","utterance_id","subset","audio","transcript","canonical_phonemes","phonemes","manual_events"]
+              assert set(cols)<=set(pf.schema_arrow.names)
+              for batch in pf.iter_batches(columns=cols,batch_size=8):
+                  for row in batch.to_pylist():
+                      sp=str(row["speaker_id"])
+                      if row["subset"]!="scripted_manual" or used[sp]>=12:continue
+                      key=hashlib.sha256(("external-teacher-v1:"+sp+":"+str(row["utterance_id"])).encode()).hexdigest()
+                      if int(key[:8],16)%4:continue
+                      used[sp]+=1;tot["attempted"]+=1
+                      try:
+                          g=gold(row)
+                          if g is None:tot["opaque"]+=1;continue
+                          x,sr=sf.read(io.BytesIO(row["audio"]["bytes"]),dtype="float32")
+                          if sr!=16000 or x.ndim!=1 or not np.isfinite(x).all() or not 4000<=len(x)<=160000:tot["audio_invalid"]+=1;continue
+                      except (KeyError,TypeError,ValueError,RuntimeError):
+                          tot["annotation_invalid"]+=1;continue
+                      ref,actual,positions=g
+                      pred={}
+                      with tempfile.TemporaryDirectory() as td:
+                          wav=Path(td)/"audio.wav";sf.write(wav,x,16000,subtype="PCM_16")
+                          t=time.monotonic()
+                          try:
+                              if engine=="pronunciada":
+                                  result=model.score(str(wav),row["transcript"],strictness=.5)
+                                  phones=[p for word in result.words for p in word.phones]
+                                  canon=[norm(p.ipa) for p in phones]
+                                  _,links=alignment(ref,canon)
+                                  for i,j in links.items():
+                                      if j<0 or canon[j]!=ref[i]:continue
+                                      p=phones[j];q=float(p.prob)
+                                      if not math.isfinite(q):continue
+                                      # A low score without a known observed phone is an untyped warning.
+                                      heard=p.heard
+                                      h=norm(heard) if isinstance(heard,str) and heard else None
+                                      pred[i]=(h if h in inventory and h!=ref[i] else None,q,heard=="")
+                              else:
+                                  result=model.transcribe_file(wav)
+                                  assert len(result["sequence_text"])==1
+                                  toks=result["sequence_text"][0].split()
+                                  seq=[]
+                                  for p in toks:
+                                      if p in ("sil","<blank>","<bos>","<eos>"):continue
+                                      seq.append(arpa(p) if re.sub(r"[012]$","",p.upper()) in ipa else "<unknown>")
+                                  assert seq
+                                  dist,links=alignment(ref,seq)
+                                  per["errors"]+=alignment(actual,seq)[0];per["phones"]+=len(actual)
+                                  for i,j in links.items():
+                                      if j<0:pred[i]=(None,0.,True)
+                                      elif seq[j] in inventory:pred[i]=(seq[j],0. if seq[j]!=ref[i] else 1.,False)
+                              timings.append(time.monotonic()-t);tot["processed"]+=1
+                          except Exception as e:
+                              tot["inference_failed"]+=1
+                              if tot["inference_failed"]<=3:print("INFERENCE_FAILURE",type(e).__name__,str(e)[:200],flush=True)
+                      for i,(e,o) in enumerate(zip(ref,positions)):
+                          rows.append((sp,e,o,pred.get(i)))
+                      if tot["attempted"]%12==0:print("PROGRESS",engine,dict(tot),flush=True)
+          assert tot["processed"]>=12 and len(used)>=4
+          def metric(threshold):
+              c=Counter();hits=set()
+              for sp,e,o,p in rows:
+                  c["positions"]+=1;c["gold_errors"]+=int(e!=o);c["clean"]+=int(e==o)
+                  if p is None:continue
+                  c["covered"]+=1
+                  h,q,deleted=p
+                  if q>=threshold:continue
+                  c["detected"]+=1;c["detected_true"]+=int(e!=o);c["clean_false"]+=int(e==o)
+                  if deleted or (h is not None and h!=e):
+                      c["exact_alerts"]+=1
+                      if e!=o and ((deleted and o is None) or (not deleted and h==o)):c["exact_true"]+=1;hits.add(sp)
+              return dict(c,coverage=c["covered"]/max(1,c["positions"]),detection_precision=c["detected_true"]/max(1,c["detected"]),detection_recall=c["detected_true"]/max(1,c["gold_errors"]),exact_precision=c["exact_true"]/max(1,c["exact_alerts"]),exact_recall=c["exact_true"]/max(1,c["gold_errors"]),clean_false_rate=c["clean_false"]/max(1,c["clean"]),true_speakers=len(hits))
+          report=dict(engine=engine,provenance=provenance,source=ds,revision=rev,counts=dict(tot),speakers=len(used),median_seconds=float(np.median(timings)),thresholds={str(t):metric(t) for t in (.2,.5,.8)},per=per["errors"]/max(1,per["phones"]) if engine=="crottc" else None,release_approved=False,limitations="Development pilot, noncommercial corpus. Potential overlap with upstream training or tuning, not independent final validation. No Turkish-specific labels. Insertion diagnosis excluded; thresholds exploratory only.")
+          Path("pilot-report.json").write_text(json.dumps(report,indent=2))
+          print("TEACHER_PILOT_RESULT",json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: teacher-pilot-${{ matrix.engine }}
+          path: pilot-report.json
+          retention-days: 14
