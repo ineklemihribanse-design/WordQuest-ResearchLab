@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install common evaluation dependencies
-        run: python -m pip install 'huggingface_hub==0.33.2' pyarrow soundfile numpy
+        run: python -m pip install 'huggingface_hub==0.36.0' pyarrow soundfile numpy
       - name: Install Pronunciada pinned release
         if: matrix.engine == 'pronunciada'
         run: python -m pip install 'pronunciada==1.2.0' 'onnxruntime>=1.23,<2'
@@ -34,6 +34,7 @@ jobs:
           curl -fsSL https://huggingface.co/Haopeng/CROTTC-IF-l2-arctic/resolve/862fa9445431203210d75a2048a0ff0217b1455d/requirements.txt -o /tmp/crottc-requirements.txt
           python -m pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r /tmp/crottc-requirements.txt
+          python -m pip check
       - name: Evaluate actual audio against human labels
         run: |
           python - <<'PY'
@@ -137,17 +138,24 @@ jobs:
                           try:
                               if engine=="pronunciada":
                                   result=model.score(str(wav),row["transcript"],strictness=.5)
-                                  phones=[p for word in result.words for p in word.phones]
+                                  indexed=[(wi,pi,p) for wi,word in enumerate(result.words) for pi,p in enumerate(word.phones)]
+                                  phones=[p for wi,pi,p in indexed]
                                   canon=[norm(p.ipa) for p in phones]
                                   _,links=alignment(ref,canon)
                                   for i,j in links.items():
                                       if j<0 or canon[j]!=ref[i]:continue
-                                      p=phones[j];q=float(p.prob)
-                                      if not math.isfinite(q):continue
-                                      # A low score without a known observed phone is an untyped warning.
-                                      heard=p.heard
-                                      h=norm(heard) if isinstance(heard,str) and heard else None
-                                      pred[i]=(h if h in inventory and h!=ref[i] else None,q,heard=="")
+                                      wi,pi,p=indexed[j]
+                                      # Open contrast uses the best alternative, never the gold observed label.
+                                      # It is a two-way acoustic decision, not deletion evidence.
+                                      try:
+                                          c=result.contrast(wi,pi)
+                                          q=float(c["prob"])
+                                          h=norm(c["against"]) if isinstance(c.get("against"),str) else None
+                                      except (KeyError,ValueError,IndexError,TypeError):
+                                          tot["contrast_unavailable"]+=1
+                                          continue
+                                      if not math.isfinite(q) or not 0<=q<=1:continue
+                                      pred[i]=(h if h in inventory and h!=ref[i] else None,q,False)
                               else:
                                   result=model.transcribe_file(wav)
                                   assert len(result["sequence_text"])==1
@@ -182,8 +190,8 @@ jobs:
                   if deleted or (h is not None and h!=e):
                       c["exact_alerts"]+=1
                       if e!=o and ((deleted and o is None) or (not deleted and h==o)):c["exact_true"]+=1;hits.add(sp)
-              return dict(c,coverage=c["covered"]/max(1,c["positions"]),detection_precision=c["detected_true"]/max(1,c["detected"]),detection_recall=c["detected_true"]/max(1,c["gold_errors"]),exact_precision=c["exact_true"]/max(1,c["exact_alerts"]),exact_recall=c["exact_true"]/max(1,c["gold_errors"]),clean_false_rate=c["clean_false"]/max(1,c["clean"]),true_speakers=len(hits))
-          report=dict(engine=engine,provenance=provenance,source=ds,revision=rev,counts=dict(tot),speakers=len(used),median_seconds=float(np.median(timings)),thresholds={str(t):metric(t) for t in (.2,.5,.8)},per=per["errors"]/max(1,per["phones"]) if engine=="crottc" else None,release_approved=False,limitations="Development pilot, noncommercial corpus. Potential overlap with upstream training or tuning, not independent final validation. No Turkish-specific labels. Insertion diagnosis excluded; thresholds exploratory only.")
+              return dict(c,coverage=c["covered"]/max(1,c["positions"]),detection_precision=c["detected_true"]/max(1,c["detected"]),detection_recall=c["detected_true"]/max(1,c["gold_errors"]),exact_precision=c["exact_true"]/c["exact_alerts"] if c["exact_alerts"] else None,exact_recall=c["exact_true"]/max(1,c["gold_errors"]),clean_false_rate=c["clean_false"]/max(1,c["clean"]),true_speakers=len(hits))
+          report=dict(engine=engine,provenance=provenance,source=ds,revision=rev,counts=dict(tot),speakers=len(used),median_seconds=float(np.median(timings)),thresholds={str(t):metric(t) for t in (.2,.5,.8)},per=per["errors"]/max(1,per["phones"]) if engine=="crottc" else None,release_approved=False,limitations="Development pilot, noncommercial corpus. Potential overlap with upstream training or tuning, not independent final validation. No Turkish-specific labels. Insertion diagnosis excluded; thresholds exploratory only. Pronunciada open contrast scores acoustic substitutions; no deletion claim. CROTTC sequence alignment permits unambiguous deletion hypotheses.")
           Path("pilot-report.json").write_text(json.dumps(report,indent=2))
           print("TEACHER_PILOT_RESULT",json.dumps(report),flush=True)
           PY
