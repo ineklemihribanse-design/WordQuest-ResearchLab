@@ -191,7 +191,7 @@ jobs:
               if ii:out[ii]=m.predict_proba([features(rs[i]) for i in ii])[:,1]
               return out
           def metrics(rs,ss,t,exact):
-              c=Counter();spk=set()
+              c=Counter({k:0 for k in ("n","errors","clean","coverage","alerts","true","clean_false")});spk=set()
               for r,s in zip(rs,ss):
                   sp,e,o,p=r
                   c["n"]+=1;c["errors"]+=int(e!=o);c["clean"]+=int(e==o);c["coverage"]+=int(p is not None)
@@ -204,6 +204,8 @@ jobs:
                   if ok:spk.add(sp)
               return dict(c,precision=c["true"]/c["alerts"] if c["alerts"] else None,recall=c["true"]/max(1,c["errors"]),clean_false_rate=c["clean_false"]/max(1,c["clean"]),true_speakers=len(spk))
           out={}
+          assert metrics([("s","t","t",None)],[-1.],.9,True)["alerts"]==0
+          assert metrics([("s","t","t",None)],[-1.],.9,True)["precision"] is None
           for exact in (False,True):
               train=[r for r in cohorts["fit"] if r[3] is not None]
               y=np.array([int(r[1]!=r[2] and (not exact or r[3][0]==r[2])) for r in train])
