@@ -382,10 +382,10 @@ jobs:
                   item.update(status="research_candidate",selected=kind,threshold=t,margin=margin,calibration=q,development=dev)
                   # Portable weights are intentionally not published from noncommercial research.
               results[name]=item
-              print("SPECIALIST_RESULT",name,json.dumps(item),flush=True)
+              print("SPECIALIST_RESULT",name,json.dumps(item,default=lambda x:x.item() if isinstance(x,np.generic) else (_ for _ in ()).throw(TypeError(type(x).__name__))),flush=True)
           report=dict(source=dataset,revision=rev,cohort_speakers={k:len({r[0] for r in v}) for k,v in rows.items()},groups=results,final_test_untouched=True,release_approved=False,limitations="Human-labelled L2-ARCTIC noncommercial research. Reused development speakers. No Turkish-specific validation. Exact substitutions only. Other-sound class prevents forced minimal-pair choices. Thresholds selected on calibration only; no deployment authorization.")
-          Path("targeted-recovery-report.json").write_text(json.dumps(report,indent=2))
-          print("TARGETED_RECOVERY_RESULT",json.dumps(report),flush=True)
+          Path("targeted-recovery-report.json").write_text(json.dumps(report,indent=2,default=lambda x:x.item() if isinstance(x,np.generic) else (_ for _ in ()).throw(TypeError(type(x).__name__))))
+          print("TARGETED_RECOVERY_RESULT",json.dumps(report,default=lambda x:x.item() if isinstance(x,np.generic) else (_ for _ in ()).throw(TypeError(type(x).__name__))),flush=True)
           PY
       - uses: actions/upload-artifact@v4
         with:
