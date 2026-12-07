@@ -1,0 +1,366 @@
+name: SpeechLab Anti-Phone v2 automatic alignment and hard-error learning
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-acoustic-antiphone-v2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'numpy>=1.26,<3' 'onnxruntime>=1.20,<2' 'huggingface_hub>=0.30,<2' pyarrow soundfile scipy scikit-learn
+      - run: python -m pip install 'torch==2.6.0' --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install 'transformers==4.51.3'
+      - name: Fine tune acoustic encoder with phone and error supervision
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,sys,urllib.request,wave,array,concurrent.futures,re
+          from collections import Counter
+          sys.path.insert(0,"research/speechdata")
+          from segment_audio import quality
+          from propose_phones import decode
+          from annotation_queue import build_queue
+          from reference_phones import convert, IPA, VOWELS
+          import numpy as np, onnxruntime as ort
+          from huggingface_hub import HfApi,hf_hub_download
+          from pathlib import Path
+          api=HfApi()
+          def pinned(repo,revision,name,known_sha=None):
+              info=api.model_info(repo,revision=revision,files_metadata=True)
+              assert info.sha==revision
+              m=next(x for x in info.siblings if x.rfilename==name)
+              p=Path(hf_hub_download(repo,name,revision=revision))
+              with p.open("rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
+              if known_sha:assert sha==known_sha
+              if m.lfs:assert sha==m.lfs.sha256
+              assert m.size==p.stat().st_size
+              return p,sha
+          qrepo="kita0811/eigo-phoneme-lite";qrev="64127cf26a0e7a731bd2db09e01eb2dded33a7ab"
+          qpath,qsha=pinned(qrepo,qrev,"onnx/model_q4.onnx","f151e16df4b8fa10650c03eb8908a3a0dddc8936171be23adce72f5ef059fb0e")
+          vpath,_=pinned("vitouphy/wav2vec2-xls-r-300m-timit-phoneme","bef918530717a49a4c5cf20bc4e364e885cb6a5b","vocab.json")
+          qv=json.loads(vpath.read_text())
+          assert len(qv)==42 and set(qv.values())==set(range(42)) and qv["[PAD]"]==41
+          brepo="asingingbird/buddy-pronunciation-onnx";brev="bbc37113ff91fdda6b2b1a79f44fbb78bdc4c588"
+          bpath,bsha=pinned(brepo,brev,"en/v1/model.int8.onnx")
+          bvp,_=pinned(brepo,brev,"en/v1/vocab.json")
+          bv=json.loads(bvp.read_text())
+          assert len(bv)==125 and set(bv.values())==set(range(125))
+          assert next(k for k,v in bv.items() if v==0) in (" ","_","<pad>","[PAD]","<blank>","[BLANK]")
+          # Keep all unrecognised output channels as unknown, never drop them.
+          def normalize(t):
+              return t.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          allowed={normalize(p) for p in ["ɑ","æ","ʌ","ɔ","aʊ","aɪ","b","tʃ","d","ð","ɛ","ɝ","eɪ","f","ɡ","h","ɪ","i","dʒ","k","l","m","n","ŋ","oʊ","ɔɪ","p","ɹ","s","ʃ","t","θ","ʊ","u","v","w","j","z","ʒ","ə","ɚ"]}
+          qlabels=[None]*44;blabels=[None]*127
+          qsep={v for k,v in qv.items() if k in (" ","|") and v!=41}
+          bsep={v for k,v in bv.items() if k in (" ","|") and v!=0}
+          for k,v in qv.items():
+              if normalize(k) in allowed:qlabels[v]=normalize(k)
+          for k,v in bv.items():
+              try:blabels[v]=normalize(convert(k))
+              except ValueError:pass
+          opts=ort.SessionOptions();opts.intra_op_num_threads=2;opts.inter_op_num_threads=1
+          models=[("q4",qsha,ort.InferenceSession(str(qpath),sess_options=opts,providers=["CPUExecutionProvider"]),qlabels,41,qsep),
+                  ("buddy",bsha,ort.InferenceSession(str(bpath),sess_options=opts,providers=["CPUExecutionProvider"]),blabels,0,bsep)]
+          channel_counts=Counter();unknown_utterances=Counter();diagnostic_counts=Counter()
+          def infer(samples,session,labels,blank,sep,name):
+              x=np.asarray(samples,dtype=np.float32)/32768.
+              if x.var()<1e-9:return None
+              x=((x-x.mean())/np.sqrt(x.var()+1e-7))[None,:]
+              feed={}
+              for v in session.get_inputs():
+                  if v.name=="input_values" and v.type=="tensor(float)":feed[v.name]=x
+                  elif v.name=="attention_mask" and v.type in ("tensor(int32)","tensor(int64)"):
+                      feed[v.name]=np.ones(x.shape,dtype=np.int32 if v.type=="tensor(int32)" else np.int64)
+                  else:raise ValueError("unsupported input")
+              matches=[z for z in session.run(None,feed) if z.ndim==3 and z.shape[0]==1 and z.shape[2]==len(labels)]
+              assert len(matches)==1
+              raw=matches[0][0]
+              path=np.argmax(raw,axis=1)
+              collapsed=[int(p) for i,p in enumerate(path) if i==0 or p!=path[i-1]]
+              unknown=[v for v in collapsed if v!=blank and v not in sep and labels[v] is None]
+              if unknown:
+                  unknown_utterances[name]+=1
+                  channel_counts.update(name+":"+str(v) for v in unknown)
+              # Diagnostic only: compare folded separator probability with
+              # the original greedy decoder, without relabeling unknowns.
+              folded=raw.copy()
+              if sep:
+                  folded[:,blank]=np.logaddexp.reduce(folded[:,[blank,*sorted(sep)]],axis=1)
+                  folded[:,list(sep)]=-1e30
+              p=decode(raw,labels,blank,sep)
+              q=decode(folded,labels,blank,sep)
+              diagnostic_counts[name+":raw_"+("decoded" if p else "abstain")]+=1
+              diagnostic_counts[name+":folded_"+("decoded" if q else "abstain")]+=1
+              return raw
+          import pyarrow.parquet as pq
+          import soundfile as sf
+          from validate_private_phoneme_manifest import edits
+          def stress_neutral(seq):
+              return ["ʌ" if p=="ə" else "ɝ" if p=="ɚ" else p for p in seq]
+          dataset="chikingsley/l2-arctic-manual-v5.0-16k"
+          rev="b7261545bc4e4a02910e9c85c659eb866e00db7a";info=api.dataset_info(dataset,revision=rev);assert info.sha==rev
+          assert re.fullmatch(r"[a-f0-9]{40}",rev)
+          assert getattr(info.card_data,"license",None)=="cc-by-nc-4.0","research license not verified"
+          files=api.list_repo_files(dataset,repo_type="dataset",revision=rev)
+          groups={k:[f for f in files if re.search(r"(^|/)"+k+r"-.*[.]parquet$",f)] for k in ("train","validation","test")}
+          assert all(groups.values()),"expected scripted split shards absent"
+          # Validate all three partition speaker memberships without decoding
+          # the train or reserved final-test audio.
+          speakers_by_split={}
+          for split,shards in groups.items():
+              ids=set()
+              for shard in shards:
+                  pf=pq.ParquetFile(hf_hub_download(dataset,shard,repo_type="dataset",revision=rev))
+                  for batch in pf.iter_batches(columns=["speaker_id"],batch_size=1024):
+                      ids.update(str(x["speaker_id"]) for x in batch.to_pylist())
+              speakers_by_split[split]=ids
+          assert all(not speakers_by_split[x]&speakers_by_split[y] for x,y in (("train","validation"),("train","test"),("validation","test")))
+          count=Counter();pool=[];used=Counter()
+          def seq(items):
+              if not isinstance(items,list) or not items:raise ValueError("empty")
+              return [normalize(IPA[re.sub(r"[012]$","",str(x["phoneme"]))]) for x in items]
+          def annotated(row):
+              # Refuse opaque events omitted by the derivative's normalized
+              # sequence fields; do not turn them into deletions.
+              events=row["manual_events"]
+              if not isinstance(events,list) or not events:return None
+              for e in events:
+                  raw=[str(e.get(k) or "").strip().lower() for k in ("canonical_raw","perceived_raw")]
+                  if any(re.search(r"\berr\b",v) for v in raw):return None
+                  for k in ("canonical_phoneme","perceived_phoneme"):
+                      p=e.get(k)
+                      if p is not None and re.sub(r"[012]$","",str(p)) not in IPA:return None
+              ref=seq(row["canonical_phonemes"]);truth=seq(row["phonemes"])
+              if not(0<len(ref)<=160 and 0<len(truth)<=160):return None
+              return ref,truth
+          fit_sp=sorted(speakers_by_split["train"],key=lambda sp:hashlib.sha256(("l2-three-edit-v1:"+sp).encode()).hexdigest())[:8]
+          cal_sp=speakers_by_split["train"]-set(fit_sp)
+          assert len(fit_sp)==8 and len(cal_sp)==4
+          for shard in sorted(groups["train"]+groups["validation"]):
+              pf=pq.ParquetFile(hf_hub_download(dataset,shard,repo_type="dataset",revision=rev))
+              cols=["speaker_id","utterance_id","subset","audio","phonemes","canonical_phonemes","manual_events"]
+              assert set(cols)<=set(pf.schema_arrow.names)
+              for batch in pf.iter_batches(columns=cols,batch_size=16):
+                  for row in batch.to_pylist():
+                      if row["subset"]!="scripted_manual":continue
+                      sp=str(row["speaker_id"])
+                      key=hashlib.sha256(("l2arctic-baseline-v1:"+sp+":"+str(row["utterance_id"])).encode()).hexdigest()
+                      # Deterministic sampling independent of error labels.
+                      if sp not in fit_sp and int(key[:8],16)%2:continue
+                      if used[sp]>=(64 if sp in fit_sp else 32):continue
+                      used[sp]+=1;count["attempted"]+=1
+                      try:
+                          pair=annotated(row)
+                          if pair is None:count["opaque_or_unsupported"]+=1;continue
+                          x,sr=sf.read(io.BytesIO(row["audio"]["bytes"]),dtype="float32")
+                          if sr!=16000 or x.ndim!=1 or not np.isfinite(x).all() or not 4000<=len(x)<=128000:count["audio_format_or_length"]+=1;continue
+                          pcm=np.round(np.clip(x,-1,1)*32767).astype(np.int16)
+                          if quality(pcm.tolist(),16000)["status"]!="review":count["quality"]+=1;continue
+                          ref,truth=pair
+                          part="fit" if sp in fit_sp else "calibration" if sp in cal_sp else "development"
+                          pool.append((part,sp,pcm,ref,truth,row['manual_events']))
+                      except (ValueError,KeyError,TypeError,RuntimeError):count["invalid_record"]+=1
+          assert len(pool)>=30 and len({r[1] for r in pool})>=12
+          from collections import defaultdict
+          def neutral(p):return "ʌ" if p=="ə" else "ɝ" if p=="ɚ" else p
+          def project(raw,labels,blank,sep):
+              groups=defaultdict(list)
+              for i,p in enumerate(labels):
+                  if p is not None and i!=blank and i not in sep:groups[neutral(p)].append(i)
+              order=sorted(groups);ids={p:i+1 for i,p in enumerate(order)}
+              lp=raw-logsumexp(raw,axis=1,keepdims=True)
+              return np.column_stack([logsumexp(lp[:,[blank,*sorted(sep)]],axis=1)]+[logsumexp(lp[:,groups[p]],axis=1) for p in order]),ids
+          def posterior(lp,seq):
+              if not seq:return None,None
+              states=np.zeros(2*len(seq)+1,dtype=int);states[1::2]=seq
+              skip=np.zeros(len(states),dtype=bool);skip[2:]=(states[2:]!=0)&(states[2:]!=states[:-2])
+              emit=lp[:,states]
+              forward=np.full_like(emit,-np.inf);prev=np.full(len(states),-np.inf);prev[0]=0.
+              for t in range(len(lp)):
+                  prev=emit[t]+np.logaddexp(np.logaddexp(prev,np.r_[-np.inf,prev[:-1]]),np.where(skip,np.r_[-np.inf,-np.inf,prev[:-2]],-np.inf))
+                  forward[t]=prev
+              z=float(np.logaddexp(prev[-1],prev[-2]))
+              if not np.isfinite(z):return None,None
+              backward=np.full_like(emit,-np.inf);backward[-1,-2:]=0.
+              for t in range(len(lp)-2,-1,-1):
+                  nxt=backward[t+1]+emit[t+1]
+                  backward[t]=np.logaddexp(np.logaddexp(nxt,np.r_[nxt[1:],-np.inf]),np.r_[np.where(skip[2:],nxt[2:],-np.inf),-np.inf,-np.inf])
+              return z,np.exp(np.minimum(0.,forward+backward-z))
+          inventory=sorted({neutral(p) for p in allowed})
+          import math,torch
+          from torch import nn
+          from torch.nn import functional as F
+          from transformers import Wav2Vec2Model
+          torch.manual_seed(762);np.random.seed(762);torch.set_num_threads(2);torch.set_num_interop_threads(1)
+          modelrepo="facebook/wav2vec2-base"
+          mr="0b5b8e868dd84f03fd87d01f9c4ff0f080fecfe8"
+          assert re.fullmatch(r"[a-f0-9]{40}",mr)
+          enc=Wav2Vec2Model.from_pretrained(modelrepo,revision=mr,trust_remote_code=False)
+          assert len(enc.encoder.layers)==12
+          # Freeze convolution and first eleven transformer layers. Train the last
+          # transformer block (real acoustic weights) plus reference-conditioned heads.
+          for p in enc.parameters():p.requires_grad=False
+          for block in enc.encoder.layers[-2:]:
+              for p in block.parameters():p.requires_grad=True
+          vocab=sorted(set(stress_neutral([normalize(v) for v in IPA.values()])))
+          ids={p:i for i,p in enumerate(vocab)}
+          assert len(ids)>=39
+          # A separate wrong-production head learns whether the observed phone matches
+          # the requested phone. This is inspired by Anti-Phone, not its full CTC decoder.
+          class Net(nn.Module):
+              def __init__(self):
+                  super().__init__();self.enc=enc
+                  self.phone=nn.Linear(768,len(ids))
+                  self.reference=nn.Embedding(len(ids),48)
+                  self.err=nn.Sequential(nn.Linear(768+48,128),nn.GELU(),nn.Dropout(.1),nn.Linear(128,1))
+              def forward(self,x,mask,e):
+                  out=self.enc(x,attention_mask=mask).last_hidden_state
+                  m=self.enc._get_feature_vector_attention_mask(out.shape[1],mask)
+                  h=(out*m.unsqueeze(-1)).sum(1)/m.sum(1,keepdim=True).clamp_min(1)
+                  return self.phone(h),self.err(torch.cat([h,self.reference(e)],1)).squeeze(1)
+          net=Net()
+          # Use target-conditioned CTC posterior windows, no human time boundaries.
+          # Manual labels supply targets only, never window location.
+          parts=defaultdict(list);bad=Counter();all_slots=Counter();all_errors=Counter()
+          def automatic_windows(pcm,ref):
+              out=defaultdict(list)
+              for name,sha,model,labels,blank,sep in models:
+                  blank=124 if name=="buddy" else blank
+                  raw=infer(pcm,model,labels,blank,sep,name)
+                  if raw is None:continue
+                  lp,ii=project(raw,labels,blank,sep)
+                  if any(p not in ii for p in ref) or len(lp)!=(len(pcm)-400)//320+1:continue
+                  z,post=posterior(lp,[ii[p] for p in ref])
+                  if post is None:continue
+                  for i in range(len(ref)):
+                      w=post[:,2*i+1]
+                      if not np.isfinite(w).all() or w.sum()<.2:continue
+                      c=np.cumsum(w)/w.sum()
+                      lo=int(np.searchsorted(c,.1));hi=min(len(w)-1,int(np.searchsorted(c,.9)))
+                      if hi-lo>30:continue
+                      out[i].append((lo*320,max(lo*320+400,hi*320+400)))
+              return out
+          for part,sp,pcm,ref,truth,events in pool:
+              ref=stress_neutral(ref);truth=stress_neutral(truth)
+              canon=[];heard=[];slots=[]
+              for ev in events:
+                  a=ev.get("canonical_phoneme");b=ev.get("perceived_phoneme")
+                  a=stress_neutral([normalize(IPA[re.sub(r"[012]$","",str(a))])])[0] if a is not None else None
+                  b=stress_neutral([normalize(IPA[re.sub(r"[012]$","",str(b))])])[0] if b is not None else None
+                  if a is not None:canon.append(a);slots.append(b)
+                  if b is not None:heard.append(b)
+              if canon!=ref or heard!=truth:bad["sequence"]+=1;continue
+              try:windows=automatic_windows(pcm,ref)
+              except (ValueError,RuntimeError,AssertionError) as exc:
+                  bad["alignment_failure"]+=1;windows={}
+                  if bad["alignment_failure"]<=3:print("ALIGNMENT_FAILURE",type(exc).__name__,str(exc)[:120],flush=True)
+              for i,(a,b) in enumerate(zip(ref,slots)):
+                  if a not in ids or b not in ids:continue
+                  all_slots[part]+=1;all_errors[part]+=int(a!=b)
+                  spans=windows.get(i,[])
+                  if not spans:bad["no_window"]+=1;continue
+                  if len(spans)>1 and abs(sum(spans[0])-sum(spans[1]))>3200:bad["disagree"]+=1;continue
+                  left=max(0,int(np.median([v[0] for v in spans]))-320)
+                  right=min(len(pcm),int(np.median([v[1] for v in spans]))+320)
+                  x=pcm[left:right].astype(np.float32)/32768.
+                  if len(x)<400 or x.var()<1e-8:bad["invalid_crop"]+=1;continue
+                  parts[part].append((sp,ids[a],ids[b],x))
+              count["aligned_utterances"]+=1
+              if count["aligned_utterances"]%25==0:print("ALIGN_PROGRESS",dict(count),dict(bad),flush=True)
+          assert set(parts)=={"fit","calibration","development"}
+          assert all(not {r[0] for r in parts[a]}&{r[0] for r in parts[b]} for a,b in (("fit","calibration"),("fit","development"),("calibration","development")))
+          # Balance training errors, never rebalance evaluation cohorts.
+          fit=parts["fit"]
+          err_count=sum(a!=b for _,a,b,_ in fit)
+          assert err_count>=40 and len(fit)-err_count>=100
+          print("ANTIPHONE_COUNTS",json.dumps({k:{"n":len(v),"errors":sum(a!=b for _,a,b,_ in v),"speakers":len({r[0] for r in v})} for k,v in parts.items()}),flush=True)
+          def batch(rs,augment=False):
+              n=max(len(r[3]) for r in rs);n=max(n,400)
+              x=np.zeros((len(rs),n),np.float32);m=np.zeros_like(x,dtype=np.int64)
+              for i,(_,a,b,v) in enumerate(rs):
+                  v=v.copy()
+                  if augment:
+                      v+=np.random.normal(0,max(float(v.std()),.001)*.015,len(v)).astype(np.float32)
+                  v=(v-v.mean())/max(float(v.std()),1e-5)
+                  x[i,:len(v)]=v;m[i,:len(v)]=1
+              e=torch.tensor([r[1] for r in rs]);o=torch.tensor([r[2] for r in rs])
+              return torch.from_numpy(x),torch.from_numpy(m),e,o
+          def predict(rs):
+              net.eval();out=[]
+              with torch.inference_mode():
+                  for i in range(0,len(rs),24):
+                      x,m,e,o=batch(rs[i:i+24]);p,q=net(x,m,e)
+                      pp=p.softmax(-1);pp[torch.arange(len(e)),e]=-1
+                      alt=pp.argmax(-1);out.extend(zip(q.sigmoid().tolist(),alt.tolist(),pp.max(-1).values.tolist()))
+              return out
+          def metric(rs,preds,t,task,split):
+              c=Counter();hits=set()
+              for (sp,e,o,x),(q,alt,ap) in zip(rs,preds):
+                  c["n"]+=1;c["errors"]+=int(e!=o);c["clean"]+=int(e==o)
+                  if q<t:continue
+                  c["alerts"]+=1
+                  if e!=o and (task=="detect" or alt==o):c["true"]+=1;hits.add(sp)
+                  c["clean_false"]+=int(e==o)
+              return dict(n=all_slots[split],covered=c["n"],coverage=c["n"]/max(1,all_slots[split]),errors=all_errors[split],alerts=c["alerts"],true=c["true"],precision=c["true"]/c["alerts"] if c["alerts"] else None,recall=c["true"]/max(1,all_errors[split]),clean_false_rate=c["clean_false"]/max(1,all_slots[split]-all_errors[split]),true_speakers=len(hits))
+          # Frozen-encoder warm-up then partial unfreezing. Both heads trained jointly.
+          params=[p for p in net.parameters() if p.requires_grad]
+          head_params=list(net.phone.parameters())+list(net.reference.parameters())+list(net.err.parameters())
+          last_params=[p for block in net.enc.encoder.layers[-2:] for p in block.parameters()]
+          opt=torch.optim.AdamW([{"params":head_params,"lr":3e-4},{"params":last_params,"lr":2e-5}],weight_decay=.01)
+          pair_counts=Counter((a,b) for _,a,b,_ in fit if a!=b)
+          err_weight=sum(1/math.sqrt(pair_counts[a,b]) for _,a,b,_ in fit if a!=b)
+          weights=torch.tensor([.5/(err_weight*math.sqrt(pair_counts[a,b])) if a!=b else .5/(len(fit)-err_count) for _,a,b,_ in fit],dtype=torch.double)
+          best={};explore={};arms=[]
+          for epoch in range(6):
+              # Finite CPU budget, with actual encoder update in epochs 2 and 3.
+              for p in last_params:p.requires_grad=epoch>0
+              net.train();net.enc.eval()
+              if epoch>0:
+                  for block in net.enc.encoder.layers[-2:]:block.train()
+              indices=torch.multinomial(weights,min(4096,len(fit)),replacement=True).tolist()
+              total=0.
+              for i in range(0,len(indices),16):
+                  x,m,e,o=batch([fit[j] for j in indices[i:i+16]],True)
+                  p,q=net(x,m,e)
+                  loss=F.cross_entropy(p,o)+1.5*F.binary_cross_entropy_with_logits(q,(e!=o).float())
+                  opt.zero_grad(set_to_none=True);loss.backward()
+                  nn.utils.clip_grad_norm_(params,1.);opt.step();total+=float(loss.detach())
+              cal=parts["calibration"];p=predict(cal)
+              for task in ("detect","exact"):
+                  for t in (.3,.5,.6,.7,.8,.9,.95,.97,.98,.99,.995):
+                      q=metric(cal,p,t,task,"calibration")
+                      a=dict(epoch=epoch+1,task=task,threshold=t,calibration=q);arms.append(a)
+                      if q["true"]>=1 and q["clean_false_rate"]<=.01 and (task not in explore or q["recall"]>explore[task]["calibration"]["recall"]):
+                          explore[task]=a
+                          torch.save({k:v.detach().cpu() for k,v in net.state_dict().items() if k.startswith(("enc.encoder.layers.10.","enc.encoder.layers.11.","phone.","reference.","err."))},f"explore-{task}.pt")
+                      if q["true"]>=10 and q["true_speakers"]>=3 and q["precision"]>=.9 and q["clean_false_rate"]<=.01:
+                          if task not in best or q["recall"]>best[task]["calibration"]["recall"]:
+                              best[task]=a
+                              torch.save({k:v.detach().cpu() for k,v in net.state_dict().items() if k.startswith(("enc.encoder.layers.10.","enc.encoder.layers.11.","phone.","reference.","err."))},f"best-{task}.pt")
+              print("ANTIPHONE_EPOCH",epoch+1,total,flush=True)
+          selected={}
+          for task,a in {**explore,**best}.items():
+              weights=torch.load(f"{'best' if task in best else 'explore'}-{task}.pt",map_location="cpu",weights_only=True)
+              net.load_state_dict(weights,strict=False)
+              selected[task]=dict(a,calibration_gate=task in best,development=metric(parts["development"],predict(parts["development"]),a["threshold"],task,"development"))
+          report=dict(revision=mr,all_slots=dict(all_slots),all_errors=dict(all_errors),alignment_skips=dict(bad),cohorts={k:dict(positions=len(v),errors=sum(a!=b for _,a,b,_ in v),speakers=len({r[0] for r in v})) for k,v in parts.items()},arms=arms,selected=selected,release_approved=False,limitations="Anti-Phone-inspired multitask fine tuning of last two acoustic blocks on automatically located target-conditioned CTC windows; not the published algorithm. All eligible substitution positions count in recall even when alignment fails. Deletions and insertions excluded. Calibration-selected exploratory checkpoints are not authorized models; noncommercial research corpus, no release.")
+          Path("antiphone-report.json").write_text(json.dumps(report,indent=2))
+          print("ANTIPHONE_RESULT",json.dumps({k:v for k,v in report.items() if k!="arms"}),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acoustic-antiphone-v2-research-report
+          path: |
+            antiphone-report.json
+            best-*.pt
+            explore-*.pt
+          retention-days: 14
