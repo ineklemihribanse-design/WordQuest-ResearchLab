@@ -1,0 +1,563 @@
+name: SpeechLab supervised contrastive phonetic specialists
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-contrastive-specialists.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evaluate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CTC_WEIGHT: '0.99'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      WANDB_MODE: 'disabled'
+      WANDB_SILENT: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install common evaluation dependencies
+        run: python -m pip install 'huggingface_hub==0.36.0' pyarrow soundfile numpy scikit-learn
+      - name: Install CROTTC pinned runtime
+        run: |
+          curl -fsSL https://huggingface.co/Haopeng/CROTTC-IF-l2-arctic/resolve/862fa9445431203210d75a2048a0ff0217b1455d/requirements.txt -o /tmp/crottc-requirements.txt
+          python -m pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          # The published requirements pin hub 0.33.2, incompatible with transformers 4.57.
+          sed -i -E 's/^huggingface[_-]hub==0\.33\.2[[:space:]]*$/huggingface_hub==0.36.0/I' /tmp/crottc-requirements.txt
+          python -m pip install -r /tmp/crottc-requirements.txt 'ruamel.yaml==0.18.6' 'wandb==0.19.11'
+          python -c 'from hyperpyyaml import load_hyperpyyaml; import io; assert load_hyperpyyaml(io.StringIO("test: 1"))["test"] == 1'
+          python -m pip check
+      - name: Install lightweight second teacher
+        run: |
+          python -m pip install 'pronunciada==1.2.0' 'onnxruntime>=1.23,<2'
+          python -m pip check
+      - run: python -m pip install 'praat-parselmouth==0.4.6' 'scikit-learn>=1.6,<2'
+      - name: Verify conservative edit alignment
+        run: python research/speechdata/phone_edit_consensus.py
+      - name: Train contrastive speaker-disjoint specialist verifiers
+        run: |
+          python - <<'PY'
+          import os,sys,io,json,hashlib,re,time,tempfile,math
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np
+          import soundfile as sf
+          import pyarrow.parquet as pq
+          from huggingface_hub import HfApi,hf_hub_download,snapshot_download
+          from importlib.metadata import version
+          api=HfApi()
+          import onnxruntime as ort
+          from collections import defaultdict
+          from scipy.special import logsumexp
+          sys.path.insert(0,str(Path("research/speechdata").resolve()))
+          from propose_phones import decode
+          from reference_phones import convert
+          def pinned(repo,revision,name,known_sha=None):
+              info=api.model_info(repo,revision=revision,files_metadata=True)
+              assert info.sha==revision
+              m=next(x for x in info.siblings if x.rfilename==name)
+              p=Path(hf_hub_download(repo,name,revision=revision))
+              with p.open("rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
+              if known_sha:assert sha==known_sha
+              if m.lfs:assert sha==m.lfs.sha256
+              assert m.size==p.stat().st_size
+              return p,sha
+          qrepo="kita0811/eigo-phoneme-lite";qrev="64127cf26a0e7a731bd2db09e01eb2dded33a7ab"
+          qpath,qsha=pinned(qrepo,qrev,"onnx/model_q4.onnx","f151e16df4b8fa10650c03eb8908a3a0dddc8936171be23adce72f5ef059fb0e")
+          vpath,_=pinned("vitouphy/wav2vec2-xls-r-300m-timit-phoneme","bef918530717a49a4c5cf20bc4e364e885cb6a5b","vocab.json")
+          qv=json.loads(vpath.read_text())
+          assert len(qv)==42 and set(qv.values())==set(range(42)) and qv["[PAD]"]==41
+          brepo="asingingbird/buddy-pronunciation-onnx";brev="bbc37113ff91fdda6b2b1a79f44fbb78bdc4c588"
+          bpath,bsha=pinned(brepo,brev,"en/v1/model.int8.onnx")
+          bvp,_=pinned(brepo,brev,"en/v1/vocab.json")
+          bv=json.loads(bvp.read_text())
+          assert len(bv)==125 and set(bv.values())==set(range(125))
+          assert next(k for k,v in bv.items() if v==0) in (" ","_","<pad>","[PAD]","<blank>","[BLANK]")
+          # Keep all unrecognised output channels as unknown, never drop them.
+          def normalize(t):
+              return t.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          allowed={normalize(p) for p in ["ɑ","æ","ʌ","ɔ","aʊ","aɪ","b","tʃ","d","ð","ɛ","ɝ","eɪ","f","ɡ","h","ɪ","i","dʒ","k","l","m","n","ŋ","oʊ","ɔɪ","p","ɹ","s","ʃ","t","θ","ʊ","u","v","w","j","z","ʒ","ə","ɚ"]}
+          qlabels=[None]*44;blabels=[None]*127
+          qsep={v for k,v in qv.items() if k in (" ","|") and v!=41}
+          bsep={v for k,v in bv.items() if k in (" ","|") and v!=0}
+          for k,v in qv.items():
+              if normalize(k) in allowed:qlabels[v]=normalize(k)
+          for k,v in bv.items():
+              try:blabels[v]=normalize(convert(k))
+              except ValueError:pass
+          opts=ort.SessionOptions();opts.intra_op_num_threads=2;opts.inter_op_num_threads=1
+          models=[("q4",qsha,ort.InferenceSession(str(qpath),sess_options=opts,providers=["CPUExecutionProvider"]),qlabels,41,qsep),
+                  ("buddy",bsha,ort.InferenceSession(str(bpath),sess_options=opts,providers=["CPUExecutionProvider"]),blabels,0,bsep)]
+          channel_counts=Counter();unknown_utterances=Counter();diagnostic_counts=Counter()
+          def infer(samples,session,labels,blank,sep,name):
+              x=np.asarray(samples,dtype=np.float32)/32768.
+              if x.var()<1e-9:return None
+              x=((x-x.mean())/np.sqrt(x.var()+1e-7))[None,:]
+              feed={}
+              for v in session.get_inputs():
+                  if v.name=="input_values" and v.type=="tensor(float)":feed[v.name]=x
+                  elif v.name=="attention_mask" and v.type in ("tensor(int32)","tensor(int64)"):
+                      feed[v.name]=np.ones(x.shape,dtype=np.int32 if v.type=="tensor(int32)" else np.int64)
+                  else:raise ValueError("unsupported input")
+              matches=[z for z in session.run(None,feed) if z.ndim==3 and z.shape[0]==1 and z.shape[2]==len(labels)]
+              assert len(matches)==1
+              raw=matches[0][0]
+              path=np.argmax(raw,axis=1)
+              collapsed=[int(p) for i,p in enumerate(path) if i==0 or p!=path[i-1]]
+              unknown=[v for v in collapsed if v!=blank and v not in sep and labels[v] is None]
+              if unknown:
+                  unknown_utterances[name]+=1
+                  channel_counts.update(name+":"+str(v) for v in unknown)
+              # Diagnostic only: compare folded separator probability with
+              # the original greedy decoder, without relabeling unknowns.
+              folded=raw.copy()
+              if sep:
+                  folded[:,blank]=np.logaddexp.reduce(folded[:,[blank,*sorted(sep)]],axis=1)
+                  folded[:,list(sep)]=-1e30
+              p=decode(raw,labels,blank,sep)
+              q=decode(folded,labels,blank,sep)
+              diagnostic_counts[name+":raw_"+("decoded" if p else "abstain")]+=1
+              diagnostic_counts[name+":folded_"+("decoded" if q else "abstain")]+=1
+              return raw
+          assert bv.get("[PAD]")==124
+          def neutral(p):return "ʌ" if p=="ə" else "ɝ" if p=="ɚ" else p
+          def project(raw,labels,blank,sep):
+              groups=defaultdict(list)
+              for i,p in enumerate(labels):
+                  if p is not None and i!=blank and i not in sep:groups[neutral(p)].append(i)
+              order=sorted(groups);ids={p:i+1 for i,p in enumerate(order)}
+              lp=raw-logsumexp(raw,axis=1,keepdims=True)
+              return np.column_stack([logsumexp(lp[:,[blank,*sorted(sep)]],axis=1)]+[logsumexp(lp[:,groups[p]],axis=1) for p in order]),ids
+          def posterior(lp,seq):
+              if not seq:return None,None
+              states=np.zeros(2*len(seq)+1,dtype=int);states[1::2]=seq
+              skip=np.zeros(len(states),dtype=bool);skip[2:]=(states[2:]!=0)&(states[2:]!=states[:-2])
+              emit=lp[:,states]
+              forward=np.full_like(emit,-np.inf);prev=np.full(len(states),-np.inf);prev[0]=0.
+              for t in range(len(lp)):
+                  prev=emit[t]+np.logaddexp(np.logaddexp(prev,np.r_[-np.inf,prev[:-1]]),np.where(skip,np.r_[-np.inf,-np.inf,prev[:-2]],-np.inf))
+                  forward[t]=prev
+              z=float(np.logaddexp(prev[-1],prev[-2]))
+              if not np.isfinite(z):return None,None
+              backward=np.full_like(emit,-np.inf);backward[-1,-2:]=0.
+              for t in range(len(lp)-2,-1,-1):
+                  nxt=backward[t+1]+emit[t+1]
+                  backward[t]=np.logaddexp(np.logaddexp(nxt,np.r_[nxt[1:],-np.inf]),np.r_[np.where(skip[2:],nxt[2:],-np.inf),-np.inf,-np.inf])
+              return z,np.exp(np.minimum(0.,forward+backward-z))
+          engine="crottc"
+          weight=os.environ["CTC_WEIGHT"]
+          from phone_edit_consensus import align as edit_align
+          ds="chikingsley/l2-arctic-manual-v5.0-16k"
+          rev="b7261545bc4e4a02910e9c85c659eb866e00db7a"
+          info=api.dataset_info(ds,revision=rev)
+          assert info.sha==rev and info.card_data.license=="cc-by-nc-4.0"
+          ipa=dict(zip("AA AE AH AO AW AY B CH D DH EH ER EY F G HH IH IY JH K L M N NG OW OY P R S SH T TH UH UW V W Y Z ZH".split(),"ɑ æ ʌ ɔ aʊ aɪ b tʃ d ð ɛ ɝ eɪ f g h ɪ i dʒ k l m n ŋ oʊ ɔɪ p r s ʃ t θ ʊ u v w j z ʒ".split()))
+          def norm(p):
+              return p.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ").replace("t͡ʃ","tʃ").replace("d͡ʒ","dʒ").replace("ə","ʌ").replace("ɚ","ɝ")
+          def arpa(p):
+              return ipa[re.sub(r"[012]$","",str(p).upper())]
+          inventory=set(ipa.values())
+          def gold(row):
+              ref=[];actual=[];positions=[]
+              for e in row["manual_events"]:
+                  if any(re.search(r"\berr\b",str(e.get(k) or "").lower()) for k in ("canonical_raw","perceived_raw")):return None
+                  a=e.get("canonical_phoneme");b=e.get("perceived_phoneme")
+                  a=arpa(a) if a is not None else None
+                  b=arpa(b) if b is not None else None
+                  if a is not None:ref.append(a);positions.append(b)
+                  if b is not None:actual.append(b)
+              if not ref or not actual:return None
+              if ref!=[arpa(x["phoneme"]) for x in row["canonical_phonemes"]] or actual!=[arpa(x["phoneme"]) for x in row["phonemes"]]:return None
+              return ref,actual,positions
+          def alignment(a,b):
+              n,m=len(a),len(b)
+              f=np.zeros((n+1,m+1),dtype=int);g=np.zeros_like(f)
+              f[:,0]=np.arange(n+1);f[0,:]=np.arange(m+1)
+              for i in range(1,n+1):
+                  for j in range(1,m+1):
+                      f[i,j]=min(f[i-1,j]+1,f[i,j-1]+1,f[i-1,j-1]+int(a[i-1]!=b[j-1]))
+              g[:,m]=np.arange(n,-1,-1);g[n,:]=np.arange(m,-1,-1)
+              for i in range(n-1,-1,-1):
+                  for j in range(m-1,-1,-1):
+                      g[i,j]=min(g[i+1,j]+1,g[i,j+1]+1,g[i+1,j+1]+int(a[i]!=b[j]))
+              cost=f[n,m];links={}
+              for i in range(n):
+                  js=[j for j in range(m) if f[i,j]+int(a[i]!=b[j])+g[i+1,j+1]==cost]
+                  deleted=any(f[i,j]+1+g[i+1,j]==cost for j in range(m+1))
+                  if len(js)==1 and not deleted:links[i]=js[0]
+                  elif deleted and not js:links[i]=-1
+              return int(cost),links
+          assert alignment(["t","t"],["t"])[1]=={}
+          assert alignment(["s","i","p"],["s","ɪ","p"])[1]=={0:0,1:1,2:2}
+          if engine=="pronunciada":
+              from pronunciada import Scorer
+              model=Scorer("en")
+              provenance={"package":version("pronunciada")}
+          else:
+              import torch
+              torch.set_num_threads(2)
+              mr="862fa9445431203210d75a2048a0ff0217b1455d"
+              modelrepo="Haopeng/CROTTC-IF-l2-arctic"
+              root=Path(snapshot_download(modelrepo,revision=mr,local_dir="crottc-bundle")).resolve()
+              assert hashlib.sha256((root/"label_encoder.txt").read_bytes()).hexdigest()=="98cee9707ab67c3e29ee337debf4ba319cbc61c3777024db6b8f3494f0df5bfe"
+              os.environ["HF_HUB_OFFLINE"]="1";os.environ["TRANSFORMERS_OFFLINE"]="1"
+              sys.path.insert(0,str(root))
+              from custom_interface import from_pretrained
+              model=from_pretrained(root,device="cpu",overrides=("ctc_decode_weight="+weight,))
+              os.environ["HF_HUB_OFFLINE"]="0"
+              provenance={"repo":modelrepo,"revision":mr}
+          from pronunciada import Scorer
+          second=Scorer("en")
+          # Download the fixed encoder while hub access is enabled. Local-only
+          # loading avoids inherited offline flags from the CROTTC runtime.
+          from transformers import Wav2Vec2Model
+          wavrev="0b5b8e868dd84f03fd87d01f9c4ff0f080fecfe8"
+          wavroot=snapshot_download("facebook/wav2vec2-base",revision=wavrev,allow_patterns=["config.json","model.safetensors","pytorch_model.bin"])
+          wavenc=Wav2Vec2Model.from_pretrained(wavroot,local_files_only=True).eval()
+          for p in wavenc.parameters():p.requires_grad=False
+          torch.manual_seed(762);np.random.seed(762)
+          # Use the established 4 calibration speakers; development remains separate.
+          files=api.list_repo_files(ds,repo_type="dataset",revision=rev)
+          groups={k:[f for f in files if re.search(r"(^|/)"+k+r"-.*[.]parquet$",f)] for k in ("train","validation")}
+          assert all(groups.values())
+          speakers={}
+          for k,fs in groups.items():
+              speakers[k]=set()
+              for shard in fs:
+                  pf=pq.ParquetFile(hf_hub_download(ds,shard,repo_type="dataset",revision=rev))
+                  for batch in pf.iter_batches(columns=["speaker_id"],batch_size=1024):
+                      speakers[k].update(str(r["speaker_id"]) for r in batch.to_pylist())
+          assert not speakers["train"]&speakers["validation"]
+          fit=set(sorted(speakers["train"],key=lambda sp:hashlib.sha256(("l2-three-edit-v1:"+sp).encode()).hexdigest())[:8])
+          cal=speakers["train"]-fit
+          assert len(fit)==8 and len(cal)==4
+          def gold_insertions(row):
+              gap=0;out=Counter()
+              for e in row["manual_events"]:
+                  a=e.get("canonical_phoneme");b=e.get("perceived_phoneme")
+                  if a is not None:gap+=1
+                  elif b is not None:out[(gap,arpa(b))]+=1
+              return out
+          rows={k:[] for k in ("fit","calibration","development")}
+          used=Counter();counts={k:Counter() for k in rows}
+          UNKNOWN="<unresolved>"
+          import parselmouth
+          from scipy.signal import periodogram
+          from scipy.fft import rfft,rfftfreq
+          SPECIALISTS={"TH_T_D":("θ","t","d"),"IH_IY":("ɪ","i"),"AE_EH":("æ","ɛ")}
+          TARGETS=set(p for ps in SPECIALISTS.values() for p in ps)
+          def physical(x,lo,hi,ref_length):
+              # Whole utterance amplitude reference; never normalize each crop separately.
+              lo=max(0,lo);hi=min(len(x),hi)
+              if hi-lo<400:return None
+              v=x[lo:hi].astype(np.float64)
+              if not np.isfinite(v).all() or v.std()<1e-6:return None
+              d={"duration":len(v)/16000.,"relative_duration":len(v)*ref_length/len(x),"relative_rms":float(np.log((np.mean(v*v)+1e-9)/(np.mean(x*x)+1e-9))),"zcr":float(np.mean(np.signbit(v[1:])!=np.signbit(v[:-1])))}
+              # Spectral moments and energy bands in three temporal sections.
+              for j,w in enumerate(np.array_split(v,3)):
+                  if len(w)<64:continue
+                  hz=rfftfreq(len(w),1/16000);p=abs(rfft(w*np.hanning(len(w))))**2;p[hz<80]=0
+                  total=p.sum()
+                  if total<=1e-12:continue
+                  p/=total;mu=float(p@hz);sd=float(np.sqrt(p@((hz-mu)**2)))
+                  d.update({f"centroid{j}":mu,f"spread{j}":sd,f"skew{j}":float(p@((hz-mu)**3)/max(sd,1)**3),f"peak{j}":float(hz[np.argmax(p)])})
+                  for k,(l,h) in enumerate(((80,500),(500,1500),(1500,3000),(3000,5000),(5000,8001))):
+                      d[f"band{j}_{k}"]=float(p[(hz>=l)&(hz<h)].sum())
+              # Closure/burst/voicing proxies using short overlapping frames.
+              frames=[v[i:i+160] for i in range(0,len(v)-159,80)]
+              if frames:
+                  rms=np.array([np.sqrt(np.mean(w*w)) for w in frames]);scale=max(float(np.max(rms)),1e-7)
+                  d["low_energy_fraction"]=float(np.mean(rms<.12*scale))
+                  d["burst_ratio"]=float(np.max(np.diff(rms))/scale) if len(rms)>1 else 0.
+                  d["onset_peak_fraction"]=float(np.argmax(rms)/max(1,len(rms)-1))
+                  periodic=[]
+                  for w in frames:
+                      w=w-w.mean();ac=np.correlate(w,w,"full")[len(w)-1:]
+                      periodic.append(float(np.max(ac[32:134])/max(ac[0],1e-9)))
+                  d["periodicity"]=float(np.mean(periodic));d["periodic_fraction"]=float(np.mean(np.array(periodic)>.55))
+              return d
+          def acoustic_candidates(x,ref,a,b):
+              pcm=np.round(np.clip(x,-1,1)*32767).astype(np.int16);outs=[]
+              for name,sha,model,labels,blank,sep in models:
+                  blank=124 if name=="buddy" else blank
+                  out={}
+                  try:
+                      raw=infer(pcm,model,labels,blank,sep,name)
+                      if raw is None:outs.append(out);continue
+                      lp,ids=project(raw,labels,blank,sep)
+                      if any(p not in ids for p in ref) or len(lp)!=(len(pcm)-400)//320+1:outs.append(out);continue
+                      z,post=posterior(lp,[ids[p] for p in ref])
+                      if post is None:outs.append(out);continue
+                      for i,e in enumerate(ref):
+                          if e not in TARGETS:continue
+                          w=post[:,2*i+1]
+                          if not np.isfinite(w).all() or w.sum()<.2:continue
+                          c=np.cumsum(w)/w.sum();lo=int(np.searchsorted(c,.1))*320;hi=int(np.searchsorted(c,.9))*320+400
+                          if hi-lo>9600:continue
+                          mean=(w/w.sum())@np.exp(lp)
+                          out[i]=(lo,hi,ids,mean)
+                  except (ValueError,RuntimeError,AssertionError,IndexError):pass
+                  outs.append(out)
+              # Whole-utterance frozen encoder: contextual acoustic states.
+              xx=(x-x.mean())/max(float(x.std()),1e-5)
+              with torch.inference_mode():
+                  hs=wavenc(torch.from_numpy(xx.astype(np.float32))[None,:],output_hidden_states=True).hidden_states
+                  wavstates=torch.cat((hs[6][0],hs[9][0]),dim=-1).cpu().numpy()
+              # Formants computed from continuous audio, avoiding crop-edge artifacts.
+              sound=parselmouth.Sound(x.astype(np.float64),sampling_frequency=16000)
+              try:formants=sound.to_formant_burg(time_step=.01,max_number_of_formants=5,maximum_formant=5500)
+              except parselmouth.PraatError:formants=None
+              result={}
+              for i,e in enumerate(ref):
+                  if e not in TARGETS:continue
+                  spans=[out[i] for out in outs if i in out]
+                  if not spans:continue
+                  if len(spans)>1 and abs(sum(spans[0][:2])-sum(spans[1][:2]))>3200:continue
+                  lo=int(np.median([v[0] for v in spans]));hi=int(np.median([v[1] for v in spans]))
+                  f=physical(x,lo-320,hi+320,len(ref))
+                  if f is None:continue
+                  f["aligners"]=float(len(spans))
+                  if formants is not None:
+                      for j,t in enumerate((.2,.5,.8)):
+                          for k in (1,2,3):
+                              z=formants.get_value_at_time(k,(lo+(hi-lo)*t)/16000)
+                              if np.isfinite(z) and 100<z<6000:f[f"F{k}_{j}"]=float(np.log(z))
+                      for k in (1,2,3):
+                          if f"F{k}_0" in f and f"F{k}_2" in f:f[f"F{k}_slope"]=f[f"F{k}_2"]-f[f"F{k}_0"]
+                  f["expected"]=e
+                  start=max(0,lo//320);stop=min(len(wavstates),max(start+1,int(np.ceil(hi/320))))
+                  if stop<=start:continue
+                  acoustic=wavstates[start:stop].mean(axis=0).astype(np.float32)
+                  if not np.isfinite(acoustic).all():continue
+                  f["embedding"]=acoustic
+                  proposals=set()
+                  if i in b:proposals.add(b[i][0])
+                  f["pron_alternative"]=b[i][0] if i in b else "<none>"
+                  f["pron_score"]=b[i][1] if i in b else 1.
+                  for n,out in enumerate(outs):
+                      if i in out:
+                          _,_,ids,mean=out[i]
+                          for p in TARGETS:
+                              if p in ids:f[f"m{n}_prob_{p}"]=float(mean[ids[p]])
+                          f[f"m{n}_blank"]=float(mean[0])
+                          proposals.update(sorted((p for p in ids if p!=e),key=lambda p:mean[ids[p]],reverse=True)[:3])
+                  f["proposals"]=sorted(proposals)
+                  result[i]=f
+              return result
+          for shard in sorted(groups["train"]+groups["validation"]):
+              pf=pq.ParquetFile(hf_hub_download(ds,shard,repo_type="dataset",revision=rev))
+              cols=["speaker_id","utterance_id","subset","audio","transcript","canonical_phonemes","phonemes","manual_events"]
+              for batch in pf.iter_batches(columns=cols,batch_size=8):
+                  for row in batch.to_pylist():
+                      sp=str(row["speaker_id"])
+                      if row["subset"]!="scripted_manual" or used[sp]>=48:continue
+                      k="fit" if sp in fit else "calibration" if sp in cal else "development"
+                      c=counts[k];used[sp]+=1;c["attempted"]+=1
+                      try:
+                          g=gold(row)
+                          if g is None:c["opaque"]+=1;continue
+                          x,sr=sf.read(io.BytesIO(row["audio"]["bytes"]),dtype="float32")
+                          if sr!=16000 or x.ndim!=1 or not np.isfinite(x).all() or not 4000<=len(x)<=160000:c["bad_audio"]+=1;continue
+                          ref,actual,positions=g
+                      except (ValueError,KeyError,TypeError,RuntimeError):
+                          c["bad_annotation"]+=1;continue
+                      a={};b={}
+                      with tempfile.TemporaryDirectory() as td:
+                          wav=Path(td)/"audio.wav";sf.write(wav,x,16000,subtype="PCM_16")
+                          try:
+                              result=model.transcribe_file(wav)
+                              assert len(result["sequence_text"])==1
+                              seq=[arpa(p) if re.sub(r"[012]$","",p.upper()) in ipa else "<unknown>" for p in result["sequence_text"][0].split() if p not in ("sil","<blank>","<bos>","<eos>")]
+                              if not seq or "<unknown>" in seq:raise ValueError("unassessable sequence")
+                              _,links=alignment(ref,seq)
+                              a={i:None if j<0 else seq[j] for i,j in links.items()}
+                              c["crottc_ok"]+=1
+                          except Exception as e:
+                              c["crottc_failed"]+=1
+                              if c["crottc_failed"]<=3:print("CROTTC_FAILURE",type(e).__name__,str(e)[:160],flush=True)
+                          try:
+                              result=second.score(str(wav),row["transcript"],strictness=.5)
+                              indexed=[(wi,pi,p) for wi,w in enumerate(result.words) for pi,p in enumerate(w.phones)]
+                              canon=[norm(p.ipa) for wi,pi,p in indexed]
+                              _,links=alignment(ref,canon)
+                              for i,j in links.items():
+                                  if j<0 or canon[j]!=ref[i]:continue
+                                  wi,pi,p=indexed[j]
+                                  try:
+                                      v=result.contrast(wi,pi);q=float(v["prob"])
+                                      h=norm(v["against"]) if isinstance(v.get("against"),str) else None
+                                  except (KeyError,ValueError,IndexError,TypeError):continue
+                                  if h in inventory and h!=ref[i] and math.isfinite(q) and 0<=q<=1:b[i]=(h,q,float(p.prob) if isinstance(p.prob,(float,int,np.floating)) and math.isfinite(float(p.prob)) else -1.)
+                              c["pronunciada_ok"]+=1
+                          except Exception as e:
+                              c["pronunciada_failed"]+=1
+                              if c["pronunciada_failed"]<=3:print("PRONUNCIADA_FAILURE",type(e).__name__,str(e)[:160],flush=True)
+                      candidates=acoustic_candidates(x,ref,a,b)
+                      for i,(e,o) in enumerate(zip(ref,positions)):
+                          rows[k].append((sp,e,o,a.get(i,UNKNOWN),candidates.get(i),str(row["utterance_id"])+":"+str(i)))
+                      if c["attempted"]%24==0:print("PROGRESS",k,dict(c),flush=True)
+          assert all(c["crottc_ok"]>=12 and c["pronunciada_ok"]>=12 for c in counts.values())
+          from sklearn.feature_extraction import DictVectorizer
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.ensemble import HistGradientBoostingClassifier,ExtraTreesClassifier
+          from sklearn.pipeline import make_pipeline
+          from sklearn.model_selection import GroupKFold
+          from non_regression_gate import compare,ABSTAIN
+          from torch import nn
+          from torch.nn import functional as F
+          def baseline(rs):
+              return [dict(id=sp+":"+uid,speaker=sp,kind="deletion" if o is None else "substitution" if e!=o else "clean",expected=e,observed=o,prediction=ABSTAIN if a==UNKNOWN else a) for sp,e,o,a,f,uid in rs]
+          def physical_only(f):
+              return {k:v for k,v in f.items() if k not in ("embedding","proposals","expected","pron_alternative","pron_score","aligners") and not k.startswith(("m0_","m1_"))}
+          def counts_for(rs,phones):
+              z=[r for r in rs if r[1] in phones];covered=[r for r in z if r[4] is not None]
+              return dict(n=len(z),covered=len(covered),observed=dict(Counter(r[2] if r[2] in phones else "OTHER" for r in z)),missed_pair=sum(r[2] in phones and r[2]!=r[1] and r[3] in (r[1],UNKNOWN) for r in z),proposal_ceiling=sum(r[2] in phones and r[2]!=r[1] and r[3] in (r[1],UNKNOWN) and r[2] in r[4]["proposals"] for r in covered))
+          class Projector(nn.Module):
+              def __init__(self,d,n):
+                  super().__init__()
+                  self.body=nn.Sequential(nn.Linear(d,128),nn.LayerNorm(128),nn.GELU(),nn.Dropout(.15),nn.Linear(128,48))
+                  self.head=nn.Linear(48,n)
+              def forward(self,x):
+                  z=F.normalize(self.body(x),dim=-1)
+                  return z,self.head(z)
+          def supervised_contrast(z,y,sp):
+              # Same observed phone from a DIFFERENT speaker is positive.
+              # Different phones, including hard neighboring phonemes, are negatives.
+              same=y[:,None]==y[None,:];cross=sp[:,None]!=sp[None,:]
+              eye=torch.eye(len(y),dtype=torch.bool)
+              pos=same&cross
+              valid=(~eye)&((~same)|cross)
+              sim=(z@z.T)/.12
+              lp=sim-torch.logsumexp(sim.masked_fill(~valid,-1e9),dim=1,keepdim=True)
+              good=pos.any(1)
+              if not good.any():return z.sum()*0
+              return -((lp.masked_fill(~pos,0).sum(1)/pos.sum(1).clamp_min(1))[good]).mean()
+          def train_projector(rs,phones,mode):
+              y=np.array([phones.index(r[2]) if r[2] in phones else len(phones) for r in rs])
+              sp=np.array([sorted({r[0] for r in rs}).index(r[0]) for r in rs])
+              assert set(range(len(phones)))<=set(y)
+              vec=DictVectorizer(sparse=False);scale=StandardScaler()
+              ph=scale.fit_transform(vec.fit_transform([physical_only(r[4]) for r in rs])).astype(np.float32)
+              emb=np.stack([r[4]["embedding"] for r in rs])
+              # Normalize each acoustic vector; physical features are fit-only scaled.
+              emb=emb/np.maximum(np.linalg.norm(emb,axis=1,keepdims=True),1e-6)
+              X=np.concatenate([emb*8,ph.clip(-5,5)*.25],1) if mode=="fusion" else emb*8
+              xt=torch.from_numpy(X.astype(np.float32));yt=torch.from_numpy(y);st=torch.from_numpy(sp)
+              net=Projector(X.shape[1],len(phones)+1);opt=torch.optim.AdamW(net.parameters(),lr=.002,weight_decay=.01)
+              rng=np.random.default_rng(762)
+              by={c:np.flatnonzero(y==c) for c in np.unique(y)}
+              for epoch in range(12):
+                  net.train()
+                  for step in range(24):
+                      idx=np.concatenate([rng.choice(v,size=16,replace=len(v)<16) for v in by.values()])
+                      rng.shuffle(idx);z,p=net(xt[idx])
+                      loss=F.cross_entropy(p,yt[idx])+supervised_contrast(z,yt[idx],st[idx])
+                      opt.zero_grad(set_to_none=True);loss.backward();nn.utils.clip_grad_norm_(net.parameters(),2.);opt.step()
+              net.eval()
+              with torch.inference_mode():z,_=net(xt)
+              proto=[]
+              for c in range(len(phones)+1):
+                  proto.append(F.normalize(z[yt==c].mean(0),dim=0) if (yt==c).any() else torch.zeros(48))
+              return net,vec,scale,torch.stack(proto),mode
+          def embed(rs,state):
+              net,vec,scale,proto,mode=state
+              ph=scale.transform(vec.transform([physical_only(r[4]) for r in rs])).astype(np.float32)
+              em=np.stack([r[4]["embedding"] for r in rs]);em=em/np.maximum(np.linalg.norm(em,axis=1,keepdims=True),1e-6)
+              X=np.concatenate([em*8,ph.clip(-5,5)*.25],1) if mode=="fusion" else em*8
+              with torch.inference_mode():
+                  z,p=net(torch.from_numpy(X.astype(np.float32)));return p.softmax(-1).numpy(),(z@proto.T).numpy()
+          def proposals(rs,state,phones):
+              ix=[i for i,r in enumerate(rs) if r[1] in phones and r[4] is not None and r[3] in (r[1],UNKNOWN)]
+              out=[[] for r in rs]
+              if not ix:return out
+              p,z=embed([rs[i] for i in ix],state)
+              for i,prob,sim in zip(ix,p,z):
+                  sp,e,o,a,f,uid=rs[i];ei=phones.index(e)
+                  for h in phones:
+                      if h==e or h not in f["proposals"]:continue
+                      hi=phones.index(h)
+                      d=dict(expected=e,alternative=h,pair=e+"|"+h,prob_alt=float(prob[hi]),prob_expected=float(prob[ei]),prob_other=float(prob[-1]),cos_alt=float(sim[hi]),cos_expected=float(sim[ei]),cos_gap=float(sim[hi]-sim[ei]),prob_gap=float(prob[hi]-prob[ei]),pron_match=float(f["pron_alternative"]==h),pron_score=f["pron_score"],aligners=f["aligners"])
+                      for n in range(2):
+                          q=f.get(f"m{n}_prob_{h}");w=f.get(f"m{n}_prob_{e}")
+                          if q is not None and w is not None:
+                              d[f"m{n}_delta"]=float(np.log((q+1e-8)/(w+1e-8)))
+                      out[i].append((h,d))
+              return out
+          def assess(rs,pr,v,t,margin):
+              base=baseline(rs);cand=[dict(r) for r in base];hit=set()
+              items=[(i,h,f) for i,pp in enumerate(pr) for h,f in pp]
+              scores=[[] for r in rs]
+              if items:
+                  p=v.predict_proba([f for i,h,f in items])[:,1]
+                  for (i,h,f),q in zip(items,p):scores[i].append((float(q),h))
+              added=correct=false_clean=0
+              for i,ss in enumerate(scores):
+                  if not ss:continue
+                  ss.sort(reverse=True);p,h=ss[0];second=ss[1][0] if len(ss)>1 else 0.
+                  if p<t or p-second<margin:continue
+                  cand[i]["prediction"]=h;added+=1
+                  if h==rs[i][2]:correct+=1;hit.add(rs[i][0])
+                  if rs[i][1]==rs[i][2]:false_clean+=1
+              return dict(gained=correct,added=added,additional_precision=correct/added if added else None,additional_clean_false=false_clean,true_speakers=len(hit),paired=compare(base,cand))
+          reports={}
+          for name,phones in SPECIALISTS.items():
+              fit=[r for r in rows["fit"] if r[1] in phones and r[4] is not None]
+              report=dict(cohorts={k:counts_for(v,phones) for k,v in rows.items()},arms=[])
+              if min(Counter(r[2] for r in fit)[p] for p in phones)<15:
+                  report["status"]="insufficient_data";reports[name]=report;continue
+              strict=[];relative=[];explore=[]
+              for mode in ("embedding","fusion"):
+                  oof=[None]*len(fit)
+                  for tr,va in GroupKFold(n_splits=4).split(fit,groups=[r[0] for r in fit]):
+                      trr=[fit[i] for i in tr];var=[fit[i] for i in va]
+                      assert not {r[0] for r in trr}&{r[0] for r in var}
+                      if min(Counter(r[2] for r in trr)[p] for p in phones)<5:break
+                      state=train_projector(trr,phones,mode)
+                      for i,pp in zip(va,proposals(var,state,phones)):oof[i]=pp
+                  if any(pp is None for pp in oof):continue
+                  X=[];y=[]
+                  for r,pp in zip(fit,oof):
+                      for h,f in pp:X.append(f);y.append(int(h==r[2]))
+                  if sum(y)<10 or len(y)-sum(y)<10:continue
+                  state=train_projector(fit,phones,mode)
+                  cal=rows["calibration"];pr=proposals(cal,state,phones)
+                  for modelname,clf in [
+                      ("logistic",LogisticRegression(C=.2,max_iter=500)),
+                      ("hist",HistGradientBoostingClassifier(max_iter=80,max_leaf_nodes=7,l2_regularization=3.,random_state=762))]:
+                      v=make_pipeline(DictVectorizer(sparse=False),clf).fit(X,y)
+                      for t in (.3,.5,.7,.8,.9,.95,.98,.99):
+                          for margin in (0.,.15):
+                              q=assess(cal,pr,v,t,margin)
+                              arm=dict(mode=mode,model=modelname,threshold=t,margin=margin,oof_candidates=len(y),oof_positive=sum(y),calibration=q)
+                              report["arms"].append(arm)
+                              if not q["gained"] or q["paired"]["lost"]!=0:continue
+                              entry=(q["gained"],q["additional_precision"],arm,state,v)
+                              if q["additional_clean_false"]<=1:explore.append(entry)
+                              if q["additional_precision"]>=.9 and q["additional_clean_false"]==0 and q["true_speakers"]>=3 and q["gained"]>=5:
+                                  relative.append(entry)
+                                  if q["paired"]["passed"]:strict.append(entry)
+              report["status"]="evaluated"
+              if strict or relative or explore:
+                  _,_,a,state,v=max(strict or relative or explore,key=lambda q:q[:2])
+                  dev=rows["development"];d=assess(dev,proposals(dev,state,phones),v,a["threshold"],a["margin"])
+                  report["selected"]=dict(a,development=d,calibration_gate=bool(strict),calibration_relative=bool(relative),development_gate=bool(strict and d["paired"]["passed"] and d["additional_precision"] is not None and d["additional_precision"]>=.9))
+              reports[name]=report
+              print("CONTRASTIVE_SPECIALIST",name,json.dumps({k:v for k,v in report.items() if k!="arms"}),flush=True)
+          result=dict(specialists=reports,counts={k:dict(v) for k,v in counts.items()},release_approved=False,limitations="Frozen Wav2Vec2 layers 6/9 plus trainable supervised contrastive projection and observed phone head. Speaker-cross-fitted directed candidate verifier, physical-feature ablation. Only alternatives independently proposed by Buddy/Q4/Pronunciada, never overwrite CROTTC alerts. Noncommercial research data; no final holdout, no insertion/deletion and no Android deployment. Upstream training overlap possible.")
+          Path("contrastive-specialists-report.json").write_text(json.dumps(result,indent=2))
+          print("CONTRASTIVE_SPECIALISTS_RESULT",json.dumps({**result,"specialists":{k:{a:b for a,b in v.items() if a!="arms"} for k,v in reports.items()}}),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: contrastive-specialists-report
+          path: contrastive-specialists-report.json
+          retention-days: 14
