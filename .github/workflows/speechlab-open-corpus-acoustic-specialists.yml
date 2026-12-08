@@ -1,0 +1,196 @@
+name: SpeechLab EpaDB and balanced consonant acoustic specialist pilot
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-open-corpus-acoustic-specialists.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  train:
+    strategy:
+      fail-fast: false
+      matrix:
+        corpus: [epadb, consonant-challenge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CORPUS: ${{ matrix.corpus }}
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install 'transformers==4.51.3' 'huggingface_hub>=0.30,<1' scipy soundfile praat-parselmouth requests 'scikit-learn>=1.6,<2'
+      - name: Train observed-phone specialists with speaker-independent evaluation
+        run: |
+          python - <<'PY'
+          import os,re,io,hashlib,json,zipfile,subprocess,math
+          from collections import Counter,defaultdict
+          from pathlib import Path,PurePosixPath
+          import numpy as np
+          import soundfile as sf
+          from scipy.signal import resample_poly
+          import torch
+          from transformers import Wav2Vec2Model
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.pipeline import make_pipeline
+          from sklearn.metrics import confusion_matrix
+          import requests
+          import parselmouth
+          from parselmouth.praat import call
+          corpus=os.environ["CORPUS"]
+          torch.manual_seed(762);np.random.seed(762);torch.set_num_threads(2);torch.set_num_interop_threads(1)
+          inv="AA AE AH AO AW AY B CH D DH EH ER EY F G HH IH IY JH K L M N NG OW OY P R S SH T TH UH UW V W Y Z ZH".split()
+          def digest(s):return hashlib.sha256(s.encode()).hexdigest()
+          def download(url,name,md5):
+              h=hashlib.md5()
+              with requests.get(url,stream=True,timeout=(30,120)) as r:
+                  r.raise_for_status()
+                  with open(name,"wb") as f:
+                      for b in r.iter_content(1<<20):h.update(b);f.write(b)
+              assert h.hexdigest()==md5
+          items=defaultdict(list);excluded=Counter()
+          if corpus=="epadb":
+              subprocess.run(["git","clone","--quiet","https://github.com/donggangj/EpaDB.git","epadb"],check=True)
+              rev="c697e2994d227e8fd7d48bc014e12777a0292424"
+              subprocess.run(["git","-C","epadb","checkout","--quiet",rev],check=True)
+              root=Path("epadb")
+              for split in ("train","test"):
+                  for p in sorted((root/split).rglob("*.TextGrid"))+sorted((root/split).rglob("*.textgrid")):
+                      if p.parent.name.lower()!="annotations_1":continue
+                      sp=p.parent.parent;w=next((x for x in (sp/"waveforms").glob(p.stem+".*") if x.suffix.lower()==".wav"),None)
+                      if w is None:excluded["missing_audio"]+=1;continue
+                      items[(split,sp.name)].append((str(w),str(p)))
+              source={"url":"https://github.com/donggangj/EpaDB","revision":rev,"license":"CC-BY-NC-4.0"}
+          else:
+              base="https://zenodo.org/records/3538223/files/"
+              download(base+"train.zip","train.zip","53a9ede7b84cfb61e4189ccd3149a744")
+              download(base+"segmentation_training.mlf.txt","segmentation_training.mlf.txt","da1ef5d762a890068f8d116eecf6d334")
+              download(base+"handsegm.91.mlf.txt","handsegm.91.mlf.txt","6cb12316c67b4303760e91809c29bd90")
+              def parse(path):
+                  out={};key=None
+                  for l in Path(path).read_text(encoding="utf-8-sig").splitlines():
+                      l=l.strip()
+                      if not l or l.startswith("#"):continue
+                      if l.startswith('"') and l.endswith('"'):
+                          key=PurePosixPath(l.strip('"').replace("\\","/")).stem;assert key not in out;out[key]=[]
+                      elif l==".":key=None
+                      elif key is not None:
+                          a=l.split()
+                          if len(a)>=3 and a[0].isdigit() and a[1].isdigit():out[key].append((int(a[0])/1e7,int(a[1])/1e7,a[2]))
+                  return out
+              ann=parse("segmentation_training.mlf.txt");manual=parse("handsegm.91.mlf.txt")
+              archive=zipfile.ZipFile("train.zip")
+              for p in archive.namelist():
+                  if not p.startswith("train/") or not p.lower().endswith(".wav"):continue
+                  key=PurePosixPath(p).stem;m=re.match(r"^([fm][0-9]+)",key)
+                  if not m or key not in ann:excluded["missing_key"]+=1;continue
+                  items[("train",m[1])].append((p,key))
+              source={"url":"https://doi.org/10.5281/zenodo.3538223","license":"CC-BY-4.0","subset":"train.zip","sha256":hashlib.file_digest(open("train.zip","rb"),"sha256").hexdigest()}
+          train=sorted({s for t,s in items if t=="train"},key=lambda x:digest(corpus+x))
+          test={s for t,s in items if t=="test"}
+          assert not set(train)&test and len(train)>=6
+          if corpus!="epadb":
+              test=set(train[:max(2,len(train)//4)]);train=[s for s in train if s not in test]
+          cal=set(train[:max(2,len(train)//4)]);fit=set(train)-cal
+          assert fit and cal and test and not fit&cal and not fit&test and not cal&test
+          enc_rev="0b5b8e868dd84f03fd87d01f9c4ff0f080fecfe8"
+          enc=Wav2Vec2Model.from_pretrained("facebook/wav2vec2-base",revision=enc_rev,trust_remote_code=False).eval()
+          for p in enc.parameters():p.requires_grad=False
+          def spans_epa(p):
+              tg=parselmouth.Data.read(p);idx=next(i for i in range(1,call(tg,"Get number of tiers")+1) if call(tg,"Get tier name",i).strip().lower()=="annotation")
+              out=[]
+              for j in range(1,call(tg,"Get number of intervals",idx)+1):
+                  raw=call(tg,"Get label of interval",idx,j).strip()
+                  # Distinct symbols (e.g. Th, Ph, A, AX, composites, stars) are
+                  # not silently mapped to standard ARPABET.
+                  label=re.sub(r"[012]$","",raw)
+                  if label not in inv:excluded["extended_or_silence_label"]+=1;continue
+                  out.append((call(tg,"Get start time of interval",idx,j),call(tg,"Get end time of interval",idx,j),label))
+              return out
+          cccmap={p.lower():p for p in "B CH D DH F G K L M N NG P R S SH T TH V W Y Z ZH".split()}
+          cccmap.update(h="HH",dj="JH")
+          def extract(p,key):
+              if corpus=="epadb":x,sr=sf.read(p,dtype="float32");spans=spans_epa(key)
+              else:
+                  x,sr=sf.read(io.BytesIO(archive.read(p)),dtype="float32")
+                  # Use central consonant only; automatic annotations are weak labels.
+                  # Do not train or calibrate on known hand-segmented items.
+                  spans=[(a,b,cccmap[c]) for a,b,c in (manual[key] if key in manual else ann[key]) if c in cccmap]
+              if x.ndim==2:x=x.mean(axis=1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g).astype(np.float32)
+              if not 400<=len(x)<=160000 or not np.isfinite(x).all() or x.std()<1e-5:return []
+              x=(x-x.mean())/max(float(x.std()),1e-5)
+              with torch.inference_mode():
+                  h=enc(torch.from_numpy(x[None,:]),output_hidden_states=True).hidden_states
+                  a,b=h[6][0].numpy(),h[9][0].numpy()
+              t=(np.arange(len(a))*320+199.5)/16000
+              out=[]
+              for start,end,label in spans:
+                  if not 0<=start<end<=len(x)/16000+.03:excluded["invalid_span"]+=1;continue
+                  ix=np.where((t>=start)&(t<=end))[0]
+                  if not len(ix):
+                      # Very short labels cannot be safely recovered at 20ms stride.
+                      excluded["short_span"]+=1;continue
+                  a1=a[ix];b1=b[ix]
+                  feature=np.concatenate([a1.mean(0),b1.mean(0),[math.log(max(end-start,.005))]]).astype(np.float32)
+                  out.append((label,feature))
+              return out
+          rows=defaultdict(list);c=Counter();seen=defaultdict(set)
+          for (split,sp),lst in sorted(items.items()):
+              part="development" if sp in test else "calibration" if sp in cal else "fit"
+              # Fixed speaker-balanced sample chosen independently of phoneme label.
+              cap=48 if corpus=="epadb" else 360
+              for p,k in sorted(lst,key=lambda x:digest(x[0]))[:cap]:
+                  if corpus!="epadb" and k in manual and part!="development":excluded["manual_reserved"]+=1;continue
+                  try:
+                      data=Path(p).read_bytes() if corpus=="epadb" else archive.read(p)
+                      h=hashlib.sha256(data).hexdigest()
+                      if part in seen[h]:excluded["duplicate_audio"]+=1;continue
+                      seen[h].add(part)
+                      for label,f in extract(p,k):rows[part].append((sp,label,f,h))
+                      c[part]+=1
+                      if c[part]%100==0:print("ACOUSTIC_PROGRESS",corpus,part,c[part],len(rows[part]),flush=True)
+                  except (ValueError,RuntimeError,StopIteration,IndexError) as e:excluded["parse_or_extract_"+type(e).__name__]+=1
+          overlap={h for h,parts in seen.items() if len(parts)>1}
+          for part in rows:rows[part]=[r for r in rows[part] if r[3] not in overlap]
+          assert all(rows[k] for k in ("fit","calibration","development"))
+          assert all(not {r[0] for r in rows[a]}&{r[0] for r in rows[b]} for a,b in (("fit","calibration"),("fit","development"),("calibration","development")))
+          counts={k:dict(Counter(r[1] for r in v)) for k,v in rows.items()}
+          groups=[["TH","T","D"],["DH","D"],["TH","S","F"],["S","SH"],["F","V"],["W","V"],["P","B"],["T","D"],["K","G"],["R","L"],["N","NG"],["CH","JH"],["IH","IY"],["AE","EH"],["UH","UW"]]
+          results={}
+          for group in groups:
+              parts={k:[r for r in v if r[1] in group] for k,v in rows.items()}
+              key="/".join(group)
+              support={k:dict(Counter(r[1] for r in v)) for k,v in parts.items()}
+              if any(support[k].get(p,0)<5 for k in parts for p in group):
+                  results[key]={"status":"insufficient_support","support":support};continue
+              def xy(k):return np.stack([r[2] for r in parts[k]]),np.array([r[1] for r in parts[k]])
+              xf,yf=xy("fit");xc,yc=xy("calibration");xd,yd=xy("development")
+              model=make_pipeline(StandardScaler(),LogisticRegression(C=.03,class_weight="balanced",max_iter=300,random_state=762)).fit(xf,yf)
+              classes=model.classes_
+              pc=model.predict_proba(xc);pd=model.predict_proba(xd)
+              def score(y,p,t,rs):
+                  pred=classes[p.argmax(1)];ok=p.max(1)>=t
+                  n=int(ok.sum());true=int(((pred==y)&ok).sum())
+                  per={g:{"n":int((y==g).sum()),"correct":int(((y==g)&(pred==g)&ok).sum()),"predicted":int(((pred==g)&ok).sum())} for g in group}
+                  return dict(n=len(y),accepted=n,correct=true,precision=true/n if n else None,coverage=n/len(y),per_phone=per,speakers=len({r[0] for r in rs}),confusion=confusion_matrix(y,pred,labels=group).tolist())
+              trials=[(t,score(yc,pc,t,parts["calibration"])) for t in (.5,.6,.7,.8,.9,.95,.98,.99)]
+              acceptable=[(t,m) for t,m in trials if m["accepted"]>=20 and m["precision"]>=.9 and all(v["correct"]>=5 for v in m["per_phone"].values())]
+              chosen=max(acceptable,key=lambda v:v[1]["coverage"]) if acceptable else (.5,trials[0][1])
+              results[key]=dict(status="trained",support=support,threshold=chosen[0],calibration=chosen[1],calibration_gate=bool(acceptable),development=score(yd,pd,chosen[0],parts["development"]),development_unfiltered=score(yd,pd,0.,parts["development"]),label_order=group,release_approved=False)
+          report=dict(corpus=corpus,source=source,encoder_revision=enc_rev,utterances=dict(c),speakers={"fit":len(fit),"calibration":len(cal),"development":len(test)},phone_counts=counts,excluded=dict(excluded),cross_split_duplicate_audio=len(overlap),specialists=results,release_approved=False,limitations="Observed-phone recognition only. EpaDB uses human time boundaries, CCC mostly automatic boundaries; not real-time error diagnosis. No expected-vs-observed error inference, no deletion/insertion model, no integration. No raw data or weights exported.")
+          Path("specialist-report.json").write_text(json.dumps(report,indent=2))
+          print("OPEN_ACOUSTIC_RESULT",json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acoustic-specialists-${{ matrix.corpus }}
+          path: specialist-report.json
+          retention-days: 14
