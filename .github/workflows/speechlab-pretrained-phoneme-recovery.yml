@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [timit, speech-ocean]
+        model: [timit, speech-ocean, openpronounce]
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
@@ -147,7 +147,7 @@ jobs:
               return np.where(lengths==1,a,np.logaddexp(a,b))
           # Preserve the complete already-trained CTC phone head and tokenizer.
           kind=os.environ["RECOVERY_MODEL"]
-          model_id="vitouphy/wav2vec2-xls-r-300m-timit-phoneme" if kind=="timit" else "Pransfrance/cmubye-phoneme-encoder"
+          model_id={"timit":"vitouphy/wav2vec2-xls-r-300m-timit-phoneme","speech-ocean":"Pransfrance/cmubye-phoneme-encoder","openpronounce":"OpenPronounce/wav2vec2-base-phones-en"}[kind]
           info=api.model_info(model_id,files_metadata=True)
           revision=info.sha
           if kind=="timit":revision="bef918530717a49a4c5cf20bc4e364e885cb6a5b";info=api.model_info(model_id,revision=revision,files_metadata=True)
@@ -157,17 +157,26 @@ jobs:
           root=snapshot_download(model_id,revision=revision,allow_patterns=["config.json","vocab.json","preprocessor_config.json","tokenizer_config.json","special_tokens_map.json","model.safetensors","pytorch_model.bin"])
           vocab=json.loads((Path(root)/"vocab.json").read_text())
           net=Wav2Vec2ForCTC.from_pretrained(root,local_files_only=True,trust_remote_code=False,use_safetensors="model.safetensors" in files).eval()
-          assert net.config.vocab_size==len(vocab)==42
+          # A CTC head can have unassigned output channels. Validate the actual
+          # checkpoint width and blank, not equality with dictionary length.
+          width=int(net.config.vocab_size)
+          assert net.lm_head.out_features==width
+          assert len(set(vocab.values()))==len(vocab) and all(isinstance(i,int) and 0<=i<width for i in vocab.values())
           blank=net.config.pad_token_id
-          assert blank==vocab["[PAD]"]==41
+          assert isinstance(blank,int) and 0<=blank<width
+          assert any(i==blank and p.lower() in ("[pad]","<pad>","<blank>","[blank]","<blk>","<ctc_blank>") for p,i in vocab.items())
           def normalized(p):
-              return norm(p)
-          mapping={i:normalized(p) for p,i in vocab.items() if normalized(p) in inventory}
-          assert set(mapping.values())==inventory and blank not in mapping
-          assert len(set(mapping.values()))==len(mapping)
+              q=norm(p)
+              if q in inventory:return q
+              return ipa.get(re.sub(r"[012]$","",p.upper()))
+          mapping={i:normalized(p) for p,i in vocab.items() if i!=blank and normalized(p) in inventory}
+          phone_channels=defaultdict(list)
+          for i,p in mapping.items():phone_channels[p].append(i)
           phones=sorted(inventory);ids={p:i+1 for i,p in enumerate(phones)}
-          train_ids={p:i for i,p in mapping.items()}
+          train_ids={p:cs[0] for p,cs in phone_channels.items() if len(cs)==1}
           sep={i for p,i in vocab.items() if p in (" ","|") and i!=blank}
+          print("HEAD_AUDIT",json.dumps(dict(width=width,vocab=len(vocab),blank=blank,covered=sorted(phone_channels),missing=sorted(inventory-set(phone_channels)),unused=sorted(set(range(width))-set(vocab.values())),aliases={p:v for p,v in phone_channels.items() if len(v)>1}),ensure_ascii=False),flush=True)
+          assert len(phone_channels)>=30
           print("PRETRAINED_HEAD",json.dumps(dict(model=model_id,revision=revision,blank=blank,labels=len(mapping),license=getattr(info.card_data,"license",None))),flush=True)
           def clean_audio(x,sr):
               if x.ndim!=1 or sr!=16000 or not 4000<=len(x)<=160000 or not np.isfinite(x).all() or x.std()<1e-5:raise ValueError("audio")
@@ -184,7 +193,7 @@ jobs:
           def project_logits(logits):
               lp=logits.log_softmax(-1).detach().cpu().numpy()
               # Preserve unrecognized channel mass rather than relabeling it blank.
-              return np.column_stack([logsumexp(lp[:,[blank,*sorted(sep)]],axis=1)]+[lp[:,train_ids[p]] for p in phones])
+              return np.column_stack([logsumexp(lp[:,[blank,*sorted(sep)]],axis=1)]+[logsumexp(lp[:,phone_channels[p]],axis=1) if p in phone_channels else np.full(len(lp),-np.inf) for p in phones])
           excluded=Counter()
           data={k:[] for k in ("fit","calibration","development")}
           attempted=Counter()
@@ -228,7 +237,7 @@ jobs:
           history=[];chosen_epoch=0
           # Keep a calibrated pretraining baseline. If head fails mapping/recognition,
           # do not spend the remaining budget training a broken starting point.
-          if initial["per"]<.60 and initial["empty"]<=.05*initial["n"]:
+          if initial["per"]<.60 and initial["empty"]<=.05*initial["n"] and set(train_ids)==inventory:
               for p in net.parameters():p.requires_grad=False
               for layer in net.wav2vec2.encoder.layers[-2:]:
                   for p in layer.parameters():p.requires_grad=True
