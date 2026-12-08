@@ -1,0 +1,376 @@
+name: SpeechLab trainable acoustic backbone observed-phone CTC
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-acoustic-backbone-ctc.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evaluate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      CTC_WEIGHT: '0.99'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      WANDB_MODE: 'disabled'
+      WANDB_SILENT: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install common evaluation dependencies
+        run: python -m pip install 'huggingface_hub==0.36.0' pyarrow soundfile numpy scikit-learn
+      - name: Install CROTTC pinned runtime
+        run: |
+          curl -fsSL https://huggingface.co/Haopeng/CROTTC-IF-l2-arctic/resolve/862fa9445431203210d75a2048a0ff0217b1455d/requirements.txt -o /tmp/crottc-requirements.txt
+          python -m pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          # The published requirements pin hub 0.33.2, incompatible with transformers 4.57.
+          sed -i -E 's/^huggingface[_-]hub==0\.33\.2[[:space:]]*$/huggingface_hub==0.36.0/I' /tmp/crottc-requirements.txt
+          python -m pip install -r /tmp/crottc-requirements.txt 'ruamel.yaml==0.18.6' 'wandb==0.19.11'
+          python -c 'from hyperpyyaml import load_hyperpyyaml; import io; assert load_hyperpyyaml(io.StringIO("test: 1"))["test"] == 1'
+          python -m pip check
+      - run: python -m pip install 'praat-parselmouth==0.4.6'
+      - name: Verify conservative edit alignment
+        run: python research/speechdata/phone_edit_consensus.py
+      - name: Train actual acoustic encoder weights and compare error diagnosis
+        run: |
+          python - <<'PY'
+          import os,sys,io,json,hashlib,re,tempfile,math,subprocess
+          from pathlib import Path
+          from collections import Counter,defaultdict
+          import numpy as np
+          import soundfile as sf
+          import pyarrow.parquet as pq
+          from huggingface_hub import HfApi,hf_hub_download,snapshot_download
+          import torch
+          from torch import nn
+          from torch.nn import functional as F
+          from scipy.signal import resample_poly
+          import parselmouth
+          from parselmouth.praat import call
+          from transformers import Wav2Vec2Model
+          sys.path.insert(0,str(Path("research/speechdata").resolve()))
+          from non_regression_gate import compare,ABSTAIN
+          from phone_edit_consensus import align as edit_align
+          api=HfApi();torch.manual_seed(762);np.random.seed(762);torch.set_num_threads(2)
+          ds="chikingsley/l2-arctic-manual-v5.0-16k"
+          rev="b7261545bc4e4a02910e9c85c659eb866e00db7a"
+          info=api.dataset_info(ds,revision=rev)
+          assert info.sha==rev and info.card_data.license=="cc-by-nc-4.0"
+          ipa=dict(zip("AA AE AH AO AW AY B CH D DH EH ER EY F G HH IH IY JH K L M N NG OW OY P R S SH T TH UH UW V W Y Z ZH".split(),"ɑ æ ʌ ɔ aʊ aɪ b tʃ d ð ɛ ɝ eɪ f g h ɪ i dʒ k l m n ŋ oʊ ɔɪ p r s ʃ t θ ʊ u v w j z ʒ".split()))
+          def norm(p):
+              return p.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ").replace("t͡ʃ","tʃ").replace("d͡ʒ","dʒ").replace("ə","ʌ").replace("ɚ","ɝ")
+          def arpa(p):
+              return ipa[re.sub(r"[012]$","",str(p).upper())]
+          inventory=set(ipa.values())
+          def gold(row):
+              ref=[];actual=[];positions=[]
+              for e in row["manual_events"]:
+                  if any(re.search(r"\berr\b",str(e.get(k) or "").lower()) for k in ("canonical_raw","perceived_raw")):return None
+                  a=e.get("canonical_phoneme");b=e.get("perceived_phoneme")
+                  a=arpa(a) if a is not None else None
+                  b=arpa(b) if b is not None else None
+                  if a is not None:ref.append(a);positions.append(b)
+                  if b is not None:actual.append(b)
+              if not ref or not actual:return None
+              if ref!=[arpa(x["phoneme"]) for x in row["canonical_phonemes"]] or actual!=[arpa(x["phoneme"]) for x in row["phonemes"]]:return None
+              return ref,actual,positions
+          def alignment(a,b):
+              n,m=len(a),len(b)
+              f=np.zeros((n+1,m+1),dtype=int);g=np.zeros_like(f)
+              f[:,0]=np.arange(n+1);f[0,:]=np.arange(m+1)
+              for i in range(1,n+1):
+                  for j in range(1,m+1):
+                      f[i,j]=min(f[i-1,j]+1,f[i,j-1]+1,f[i-1,j-1]+int(a[i-1]!=b[j-1]))
+              g[:,m]=np.arange(n,-1,-1);g[n,:]=np.arange(m,-1,-1)
+              for i in range(n-1,-1,-1):
+                  for j in range(m-1,-1,-1):
+                      g[i,j]=min(g[i+1,j]+1,g[i,j+1]+1,g[i+1,j+1]+int(a[i]!=b[j]))
+              cost=f[n,m];links={}
+              for i in range(n):
+                  js=[j for j in range(m) if f[i,j]+int(a[i]!=b[j])+g[i+1,j+1]==cost]
+                  deleted=any(f[i,j]+1+g[i+1,j]==cost for j in range(m+1))
+                  if len(js)==1 and not deleted:links[i]=js[0]
+                  elif deleted and not js:links[i]=-1
+              return int(cost),links
+          assert alignment(["t","t"],["t"])[1]=={}
+          assert alignment(["s","i","p"],["s","ɪ","p"])[1]=={0:0,1:1,2:2}
+          files=api.list_repo_files(ds,repo_type="dataset",revision=rev)
+          groups={k:[f for f in files if re.search(r"(^|/)"+k+r"-.*[.]parquet$",f)] for k in ("train","validation")}
+          assert all(groups.values())
+          speakers={}
+          for k,fs in groups.items():
+              speakers[k]=set()
+              for shard in fs:
+                  pf=pq.ParquetFile(hf_hub_download(ds,shard,repo_type="dataset",revision=rev))
+                  for batch in pf.iter_batches(columns=["speaker_id"],batch_size=1024):
+                      speakers[k].update(str(r["speaker_id"]) for r in batch.to_pylist())
+          assert not speakers["train"]&speakers["validation"]
+          fit=set(sorted(speakers["train"],key=lambda sp:hashlib.sha256(("l2-three-edit-v1:"+sp).encode()).hexdigest())[:8])
+          cal=speakers["train"]-fit
+          assert len(fit)==8 and len(cal)==4
+          def gold_insertions(row):
+              gap=0;out=Counter()
+              for e in row["manual_events"]:
+                  a=e.get("canonical_phoneme");b=e.get("perceived_phoneme")
+                  if a is not None:gap+=1
+                  elif b is not None:out[(gap,arpa(b))]+=1
+              return out
+          rows={k:[] for k in ("fit","calibration","development")}
+          used=Counter();counts={k:Counter() for k in rows}
+          UNKNOWN="<unresolved>"
+          def scores(lp,seqs):
+              lengths=np.array([2*len(q)+1 for q in seqs])
+              S=int(lengths.max());B=len(seqs)
+              states=np.zeros((B,S),dtype=np.int64)
+              for i,q in enumerate(seqs):states[i,1:2*len(q):2]=q
+              valid=np.arange(S)[None,:]<lengths[:,None]
+              skip=np.zeros_like(valid)
+              skip[:,2:]=(states[:,2:]!=0)&(states[:,2:]!=states[:,:-2])
+              prev=np.full((B,S),-np.inf,dtype=np.float32);prev[:,0]=0
+              for frame in lp.astype(np.float32):
+                  one=np.full_like(prev,-np.inf);one[:,1:]=prev[:,:-1]
+                  two=np.full_like(prev,-np.inf);two[:,2:]=prev[:,:-2]
+                  prev=frame[states]+np.logaddexp(np.logaddexp(prev,one),np.where(skip,two,-np.inf))
+                  prev[~valid]=-np.inf
+              a=prev[np.arange(B),lengths-1]
+              b=prev[np.arange(B),np.maximum(0,lengths-2)]
+              return np.where(lengths==1,a,np.logaddexp(a,b))
+          phones=sorted(inventory);ids={p:i+1 for i,p in enumerate(phones)}
+          assert len(phones)==39
+          rev_enc="0b5b8e868dd84f03fd87d01f9c4ff0f080fecfe8"
+          enc=Wav2Vec2Model.from_pretrained("facebook/wav2vec2-base",revision=rev_enc).eval()
+          for p in enc.parameters():p.requires_grad=False
+          for layer in enc.encoder.layers[-3:]:
+              for p in layer.parameters():p.requires_grad=True
+          head=nn.Linear(enc.config.hidden_size,len(phones)+1)
+          # Phone-specific and manner-aware joint training; no reference input.
+          # Auxiliary groups derived from observed phone labels only.
+          manner_sets=[set("ɑ æ ʌ ɔ aʊ aɪ ɛ ɝ eɪ ɪ i oʊ ɔɪ ʊ u".split()),set("p b t d k g".split()),set("f v θ ð s z ʃ ʒ h".split()),set("tʃ dʒ".split()),set("m n ŋ".split()),set("r l w j".split())]
+          assert set.union(*manner_sets)==inventory and sum(map(len,manner_sets))==39
+          attr={p:i+1 for i,g in enumerate(manner_sets) for p in g}
+          trainable=[p for p in enc.parameters() if p.requires_grad]
+          opt=torch.optim.AdamW([{"params":trainable,"lr":1e-5},{"params":head.parameters(),"lr":3e-4}],weight_decay=.01)
+          def clean_audio(x,sr):
+              if x.ndim==2:x=x.mean(1)
+              if sr!=16000:
+                  g=math.gcd(sr,16000);x=resample_poly(x,16000//g,sr//g)
+              x=np.asarray(x,dtype=np.float32)
+              if not 4000<=len(x)<=160000 or not np.isfinite(x).all() or x.std()<1e-5:raise ValueError("audio")
+              return (x-x.mean())/max(float(x.std()),1e-5)
+          def forward(x):
+              return head(enc(torch.from_numpy(x[None,:])).last_hidden_state[0])
+          def update(loss):
+              if not torch.isfinite(loss):raise ValueError("nonfinite loss")
+              opt.zero_grad(set_to_none=True);loss.backward();nn.utils.clip_grad_norm_(trainable+list(head.parameters()),1.);opt.step()
+              return float(loss.detach())
+          # EpaDB warm-up uses explicitly observed standard labels, not canonical text.
+          # Do not assign unknown extended labels, silence or composite labels to phones.
+          eprev="c697e2994d227e8fd7d48bc014e12777a0292424"
+          subprocess.run(["git","clone","--quiet","https://github.com/donggangj/EpaDB.git","epadb"],check=True)
+          subprocess.run(["git","-C","epadb","checkout","--quiet",eprev],check=True)
+          ep=defaultdict(list);excluded=Counter()
+          for p in sorted(Path("epadb/train").rglob("*.TextGrid"))+sorted(Path("epadb/train").rglob("*.textgrid")):
+              if p.parent.name.lower()!="annotations_1":continue
+              sp=p.parent.parent
+              w=next((x for x in (sp/"waveforms").glob(p.stem+".*") if x.suffix.lower()==".wav"),None)
+              if w is not None:ep[sp.name].append((w,p))
+          eps=sorted(ep,key=lambda x:hashlib.sha256(("epadb"+x).encode()).hexdigest())
+          epfit=eps[max(2,len(eps)//4):]
+          assert len(epfit)>=10
+          epdata=[(sp,w,p) for sp in epfit for w,p in sorted(ep[sp],key=lambda z:hashlib.sha256(str(z[0]).encode()).hexdigest())[:24]]
+          rng=np.random.default_rng(762);rng.shuffle(epdata)
+          # Keep frozen layers deterministic; train the last three transformer blocks.
+          def train_mode():
+              enc.eval()
+              for l in enc.encoder.layers[-3:]:l.train()
+              head.train()
+          train_mode()
+          warm=[];warm_phones=Counter()
+          for sp,w,p in epdata:
+              try:
+                  x,sr=sf.read(w,dtype="float32");x=clean_audio(x,sr)
+                  tg=parselmouth.Data.read(str(p))
+                  ti=next(i for i in range(1,call(tg,"Get number of tiers")+1) if call(tg,"Get tier name",i).strip().lower()=="annotation")
+                  spans=[]
+                  for j in range(1,call(tg,"Get number of intervals",ti)+1):
+                      raw=call(tg,"Get label of interval",ti,j).strip();label=re.sub(r"[012]$","",raw)
+                      if label not in ipa:continue
+                      a=call(tg,"Get start time of interval",ti,j);b=call(tg,"Get end time of interval",ti,j)
+                      if 0<=a<b<=len(x)/16000+.03:spans.append((a,b,ipa[label]))
+                  if not spans:continue
+                  t=(np.arange((len(x)-400)//320+1)*320+199.5)/16000
+                  labels=np.full(len(t),-100,dtype=np.int64)
+                  for a,b,p in spans:
+                      labels[(t>=a)&(t<b)]=ids[p];warm_phones[p]+=1
+                  if (labels>=0).sum()<5:continue
+                  logits=forward(x);assert len(logits)==len(labels)
+                  warm.append(update(F.cross_entropy(logits,torch.from_numpy(labels),ignore_index=-100)))
+                  if len(warm)%100==0:print("BACKBONE_WARMUP",len(warm),float(np.mean(warm[-100:])),flush=True)
+              except (ValueError,RuntimeError,StopIteration,IndexError) as e:
+                  excluded["epadb_"+type(e).__name__]+=1
+          assert len(warm)>=100 and len(warm_phones)>=30
+          # Train on whole utterances and human-perceived sequences, including genuine
+          # deletions and insertions. Fit speakers may contribute additional utterances;
+          # calibration/dev retain the exact earlier 48-attempt cohort per speaker.
+          data={k:[] for k in ("fit","calibration","development")}
+          attempted=Counter()
+          for shard in sorted(groups["train"]+groups["validation"]):
+              pf=pq.ParquetFile(hf_hub_download(ds,shard,repo_type="dataset",revision=rev))
+              for batch in pf.iter_batches(columns=["speaker_id","utterance_id","subset","audio","canonical_phonemes","phonemes","manual_events"],batch_size=8):
+                  for row in batch.to_pylist():
+                      sp=str(row["speaker_id"])
+                      part="fit" if sp in fit else "calibration" if sp in cal else "development"
+                      if row["subset"]!="scripted_manual" or attempted[sp]>=(96 if part=="fit" else 48):continue
+                      attempted[sp]+=1
+                      try:
+                          g=gold(row)
+                          if g is None:continue
+                          x,sr=sf.read(io.BytesIO(row["audio"]["bytes"]),dtype="float32")
+                          if sr!=16000 or x.ndim!=1:continue
+                          xx=clean_audio(x,sr)
+                          ref,actual,positions=g
+                          if len(ref)>160 or len(actual)>160:continue
+                          data[part].append(dict(sp=sp,uid=str(row["utterance_id"]),x=xx,raw=x,ref=ref,actual=actual,positions=positions,ins=gold_insertions(row)))
+                      except (ValueError,KeyError,TypeError,RuntimeError):excluded["l2_invalid"]+=1
+          assert all(data[k] for k in data)
+          assert not {r["sp"] for r in data["fit"]}&{r["sp"] for r in data["development"]}
+          # Exact duplicate guard independent of speaker identifiers.
+          hashparts=defaultdict(set)
+          for k,rs in data.items():
+              for r in rs:
+                  r["hash"]=hashlib.sha256(r["raw"].tobytes()).hexdigest();hashparts[r["hash"]].add(k)
+          overlap={h for h,ps in hashparts.items() if len(ps)>1}
+          for k in data:data[k]=[r for r in data[k] if r["hash"] not in overlap]
+          def loss_ctc(lp,target):
+              y=torch.tensor(target,dtype=torch.long)
+              return F.ctc_loss(lp[:,None,:],y,torch.tensor([len(lp)]),torch.tensor([len(y)]),blank=0,reduction="mean",zero_infinity=False)
+          def phone_loss(r,logits):
+              lp=logits.log_softmax(-1)
+              target=[ids[p] for p in r["actual"]]
+              loss=loss_ctc(lp,target)
+              # Manner-CTC regularization with a blank channel and each observed phone
+              # represented at its own sequential position. No canonical target used.
+              group_lp=torch.stack([lp[:,0]]+[torch.logsumexp(lp[:,[ids[p] for p in sorted(g)]],-1) for g in manner_sets],dim=-1)
+              aux=loss_ctc(group_lp,[attr[p] for p in r["actual"]])
+              return loss+.15*aux
+          def decode_logits(logits):
+              a=logits.argmax(-1).cpu().numpy().tolist()
+              return [phones[p-1] for i,p in enumerate(a) if p and (i==0 or p!=a[i-1])]
+          def evaluate_per(rs):
+              enc.eval();head.eval();err=n=0
+              with torch.inference_mode():
+                  for r in rs:
+                      h=decode_logits(forward(r["x"]));err+=alignment(r["actual"],h)[0];n+=len(r["actual"])
+              return err/n
+          best=None;history=[]
+          # Epoch count intentionally bounded for a CPU-only first pilot.
+          for epoch in range(3):
+              train_mode();losses=[]
+              indices=rng.permutation(len(data["fit"]))
+              for i in indices:
+                  r=data["fit"][int(i)]
+                  logits=forward(r["x"])
+                  actual=r["actual"];m=[attr[p] for p in actual]
+                  if len(logits)<max(len(actual)+sum(a==b for a,b in zip(actual,actual[1:])),len(m)+sum(a==b for a,b in zip(m,m[1:]))):
+                      excluded["ctc_infeasible"]+=1;continue
+                  losses.append(update(phone_loss(r,logits)))
+                  if len(losses)%100==0:print("BACKBONE_CTC",epoch+1,len(losses),float(np.mean(losses[-100:])),flush=True)
+              assert len(losses)>=100
+              per=evaluate_per(data["calibration"])
+              history.append(dict(epoch=epoch+1,updates=len(losses),loss=float(np.mean(losses)),calibration_per=per))
+              print("BACKBONE_EPOCH",json.dumps(history[-1]),flush=True)
+              if best is None or per<best[0]:
+                  best=(per,epoch+1,[p.detach().clone() for p in trainable+list(head.parameters())])
+          assert best
+          with torch.no_grad():
+              for p,v in zip(trainable+list(head.parameters()),best[2]):p.copy_(v)
+          enc.eval();head.eval()
+          # Compare with the unchanged pinned CROTTC baseline on identical positions.
+          mr="862fa9445431203210d75a2048a0ff0217b1455d"
+          root=Path(snapshot_download("Haopeng/CROTTC-IF-l2-arctic",revision=mr,local_dir="crottc-bundle")).resolve()
+          assert hashlib.sha256((root/"label_encoder.txt").read_bytes()).hexdigest()=="98cee9707ab67c3e29ee337debf4ba319cbc61c3777024db6b8f3494f0df5bfe"
+          os.environ["HF_HUB_OFFLINE"]="1";os.environ["TRANSFORMERS_OFFLINE"]="1"
+          sys.path.insert(0,str(root))
+          from custom_interface import from_pretrained
+          baseline_model=from_pretrained(root,device="cpu",overrides=("ctc_decode_weight=0.99",))
+          def row_for(r,i,p):
+              e=r["ref"][i];o=r["positions"][i]
+              return dict(id=r["sp"]+":"+r["uid"]+":"+str(i),speaker=r["sp"],kind="deletion" if o is None else "substitution" if e!=o else "clean",expected=e,observed=o,prediction=p)
+          def measure(rs):
+              br=[];ind=[];options=[];ins=Counter();c=Counter()
+              for r in rs:
+                  ref=r["ref"]
+                  with torch.inference_mode():
+                      logits=forward(r["x"]);h=decode_logits(logits);lp=logits.log_softmax(-1).cpu().numpy()
+                  c["phone_edit"]+=alignment(r["actual"],h)[0];c["phones"]+=len(r["actual"])
+                  bm={}
+                  try:
+                      with tempfile.TemporaryDirectory() as td:
+                          w=Path(td)/"audio.wav";sf.write(w,r["raw"],16000,subtype="PCM_16")
+                          z=baseline_model.transcribe_file(w)
+                      assert len(z["sequence_text"])==1
+                      seq=[arpa(p) for p in z["sequence_text"][0].split() if p not in ("sil","<blank>","<bos>","<eos>")]
+                      if not seq:raise ValueError("empty")
+                      _,links=alignment(ref,seq);bm={i:None if j<0 else seq[j] for i,j in links.items()};c["baseline_ok"]+=1
+                  except Exception as e:
+                      c["baseline_failed"]+=1
+                      if c["baseline_failed"]<=3:print("BASELINE_FAILURE",type(e).__name__,str(e)[:160],flush=True)
+                  hm={}
+                  if h:
+                      _,links=alignment(ref,h);hm={i:None if j<0 else h[j] for i,j in links.items()}
+                  # Insertions reported separately, no artificial clean gap slots.
+                  predicted=Counter((e.reference_index,e.observed) for e in edit_align(ref,h)["mandatory_edits"] if e.kind=="insertion") if h else Counter()
+                  ins["gold"]+=sum(r["ins"].values());ins["predicted"]+=sum(predicted.values());ins["exact"]+=sum((predicted&r["ins"]).values())
+                  variants=[];meta=[];seq=[ids[p] for p in ref]
+                  for i,e in enumerate(ref):
+                      a=bm.get(i,ABSTAIN);p=hm.get(i,ABSTAIN)
+                      br.append(row_for(r,i,a));ind.append(row_for(r,i,p))
+                      if a not in (ABSTAIN,e) or p in (ABSTAIN,e):continue
+                      v=seq[:i]+([] if p is None else [ids[p]])+seq[i+1:]
+                      variants.append(v);meta.append((len(br)-1,p))
+                  if variants:
+                      z=float(scores(lp,[seq])[0])
+                      zz=scores(lp,variants)
+                      for (i,p),v in zip(meta,zz):
+                          if np.isfinite(v) and np.isfinite(z):options.append((i,p,float(v-z)))
+              assert c["baseline_ok"]>=12
+              return br,ind,options,dict(ins),dict(c)
+          caldata=measure(data["calibration"])
+          devdata=measure(data["development"])
+          def candidate(b,opts,t):
+              out=[dict(r) for r in b]
+              for i,p,d in opts:
+                  if d>=t:out[i]["prediction"]=p
+              return out
+          def evaluate(b,opts,t):
+              out=candidate(b,opts,t);q=compare(b,out)
+              changed=[i for i,p,d in opts if d>=t]
+              q["additional_alerts"]=len(changed);q["additional_precision"]=q["gained"]/len(changed) if changed else None
+              return q
+          b,i,o,ins,c=caldata
+          arms=[dict(threshold=t,calibration=evaluate(b,o,t)) for t in (0.,1.,2.,3.,4.,6.,8.,10.,15.,20.)]
+          strict=[a for a in arms if a["calibration"]["passed"] and a["calibration"]["gained"]>=10]
+          rel=[a for a in arms if a["calibration"]["gained"]>=5 and a["calibration"]["additional_precision"] is not None and a["calibration"]["additional_precision"]>=.9 and a["calibration"]["candidate"]["false_clean"]==a["calibration"]["baseline"]["false_clean"]]
+          explore=[a for a in arms if a["calibration"]["gained"] and a["calibration"]["candidate"]["false_clean"]<=a["calibration"]["baseline"]["false_clean"]+1]
+          selected=None
+          if strict or rel or explore:
+              a=max(strict or rel or explore,key=lambda x:(x["calibration"]["gained"],x["calibration"]["additional_precision"]))
+              b,i,o,ins,c=devdata
+              d=evaluate(b,o,a["threshold"]);selected=dict(a,development=d,calibration_gate=bool(strict),development_gate=bool(strict and d["passed"] and d["gained"]>=10))
+          report=dict(encoder_revision=rev_enc,trainable_parameters=sum(p.numel() for p in trainable+list(head.parameters())),warmup=dict(records=len(warm),speakers=len(epfit),phone_counts=dict(warm_phones),mean_loss=float(np.mean(warm))),cohorts={k:dict(records=len(v),speakers=len({r["sp"] for r in v})) for k,v in data.items()},cross_split_duplicates=len(overlap),excluded=dict(excluded),epochs=history,selected_epoch=best[1],comparison={k:dict(paired_independent=compare(v[0],v[1]),insertions=v[3],phone_error_rate=v[4]["phone_edit"]/v[4]["phones"],counts=v[4],candidate_options=len(v[2])) for k,v in (("calibration",caldata),("development",devdata))},arms=arms,selected=selected,release_approved=False,limitations="CPU pilot: last three Wav2Vec2 blocks and phone head trainable; EpaDB observed interval warmup and L2 perceived-sequence CTC plus manner CTC. No canonical prompt in acoustic model. Repeated research dev cohort, not final holdout. Insertions separate metrics. No external weights or raw audio exported. Noncommercial research; possible upstream overlap. Does not use all stored corpora.")
+          Path("acoustic-backbone-report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          print("ACOUSTIC_BACKBONE_RESULT",json.dumps(report,ensure_ascii=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acoustic-backbone-report
+          path: acoustic-backbone-report.json
+          retention-days: 14
