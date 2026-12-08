@@ -1,0 +1,428 @@
+name: SpeechLab dedicated deletion likelihood and missed-error audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-deletion-sequence-specialist.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evaluate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CTC_WEIGHT: '0.99'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      WANDB_MODE: 'disabled'
+      WANDB_SILENT: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install common evaluation dependencies
+        run: python -m pip install 'huggingface_hub==0.36.0' pyarrow soundfile numpy scikit-learn
+      - name: Install CROTTC pinned runtime
+        run: |
+          curl -fsSL https://huggingface.co/Haopeng/CROTTC-IF-l2-arctic/resolve/862fa9445431203210d75a2048a0ff0217b1455d/requirements.txt -o /tmp/crottc-requirements.txt
+          python -m pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          # The published requirements pin hub 0.33.2, incompatible with transformers 4.57.
+          sed -i -E 's/^huggingface[_-]hub==0\.33\.2[[:space:]]*$/huggingface_hub==0.36.0/I' /tmp/crottc-requirements.txt
+          python -m pip install -r /tmp/crottc-requirements.txt 'ruamel.yaml==0.18.6' 'wandb==0.19.11'
+          python -c 'from hyperpyyaml import load_hyperpyyaml; import io; assert load_hyperpyyaml(io.StringIO("test: 1"))["test"] == 1'
+          python -m pip check
+      - name: Install lightweight second teacher
+        run: |
+          python -m pip install 'pronunciada==1.2.0' 'onnxruntime>=1.23,<2'
+          python -m pip check
+      - name: Verify conservative edit alignment
+        run: python research/speechdata/phone_edit_consensus.py
+      - name: Train dedicated missing-phone verifier
+        run: |
+          python - <<'PY'
+          import os,sys,io,json,hashlib,re,time,tempfile,math
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np
+          import soundfile as sf
+          import pyarrow.parquet as pq
+          from huggingface_hub import HfApi,hf_hub_download,snapshot_download
+          from importlib.metadata import version
+          api=HfApi()
+          import onnxruntime as ort
+          from collections import defaultdict
+          from scipy.special import logsumexp
+          sys.path.insert(0,str(Path("research/speechdata").resolve()))
+          from propose_phones import decode
+          from reference_phones import convert
+          def pinned(repo,revision,name,known_sha=None):
+              info=api.model_info(repo,revision=revision,files_metadata=True)
+              assert info.sha==revision
+              m=next(x for x in info.siblings if x.rfilename==name)
+              p=Path(hf_hub_download(repo,name,revision=revision))
+              with p.open("rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
+              if known_sha:assert sha==known_sha
+              if m.lfs:assert sha==m.lfs.sha256
+              assert m.size==p.stat().st_size
+              return p,sha
+          qrepo="kita0811/eigo-phoneme-lite";qrev="64127cf26a0e7a731bd2db09e01eb2dded33a7ab"
+          qpath,qsha=pinned(qrepo,qrev,"onnx/model_q4.onnx","f151e16df4b8fa10650c03eb8908a3a0dddc8936171be23adce72f5ef059fb0e")
+          vpath,_=pinned("vitouphy/wav2vec2-xls-r-300m-timit-phoneme","bef918530717a49a4c5cf20bc4e364e885cb6a5b","vocab.json")
+          qv=json.loads(vpath.read_text())
+          assert len(qv)==42 and set(qv.values())==set(range(42)) and qv["[PAD]"]==41
+          brepo="asingingbird/buddy-pronunciation-onnx";brev="bbc37113ff91fdda6b2b1a79f44fbb78bdc4c588"
+          bpath,bsha=pinned(brepo,brev,"en/v1/model.int8.onnx")
+          bvp,_=pinned(brepo,brev,"en/v1/vocab.json")
+          bv=json.loads(bvp.read_text())
+          assert len(bv)==125 and set(bv.values())==set(range(125))
+          assert next(k for k,v in bv.items() if v==0) in (" ","_","<pad>","[PAD]","<blank>","[BLANK]")
+          # Keep all unrecognised output channels as unknown, never drop them.
+          def normalize(t):
+              return t.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ")
+          allowed={normalize(p) for p in ["ɑ","æ","ʌ","ɔ","aʊ","aɪ","b","tʃ","d","ð","ɛ","ɝ","eɪ","f","ɡ","h","ɪ","i","dʒ","k","l","m","n","ŋ","oʊ","ɔɪ","p","ɹ","s","ʃ","t","θ","ʊ","u","v","w","j","z","ʒ","ə","ɚ"]}
+          qlabels=[None]*44;blabels=[None]*127
+          qsep={v for k,v in qv.items() if k in (" ","|") and v!=41}
+          bsep={v for k,v in bv.items() if k in (" ","|") and v!=0}
+          for k,v in qv.items():
+              if normalize(k) in allowed:qlabels[v]=normalize(k)
+          for k,v in bv.items():
+              try:blabels[v]=normalize(convert(k))
+              except ValueError:pass
+          opts=ort.SessionOptions();opts.intra_op_num_threads=2;opts.inter_op_num_threads=1
+          models=[("q4",qsha,ort.InferenceSession(str(qpath),sess_options=opts,providers=["CPUExecutionProvider"]),qlabels,41,qsep),
+                  ("buddy",bsha,ort.InferenceSession(str(bpath),sess_options=opts,providers=["CPUExecutionProvider"]),blabels,0,bsep)]
+          channel_counts=Counter();unknown_utterances=Counter();diagnostic_counts=Counter()
+          def infer(samples,session,labels,blank,sep,name):
+              x=np.asarray(samples,dtype=np.float32)/32768.
+              if x.var()<1e-9:return None
+              x=((x-x.mean())/np.sqrt(x.var()+1e-7))[None,:]
+              feed={}
+              for v in session.get_inputs():
+                  if v.name=="input_values" and v.type=="tensor(float)":feed[v.name]=x
+                  elif v.name=="attention_mask" and v.type in ("tensor(int32)","tensor(int64)"):
+                      feed[v.name]=np.ones(x.shape,dtype=np.int32 if v.type=="tensor(int32)" else np.int64)
+                  else:raise ValueError("unsupported input")
+              matches=[z for z in session.run(None,feed) if z.ndim==3 and z.shape[0]==1 and z.shape[2]==len(labels)]
+              assert len(matches)==1
+              raw=matches[0][0]
+              path=np.argmax(raw,axis=1)
+              collapsed=[int(p) for i,p in enumerate(path) if i==0 or p!=path[i-1]]
+              unknown=[v for v in collapsed if v!=blank and v not in sep and labels[v] is None]
+              if unknown:
+                  unknown_utterances[name]+=1
+                  channel_counts.update(name+":"+str(v) for v in unknown)
+              # Diagnostic only: compare folded separator probability with
+              # the original greedy decoder, without relabeling unknowns.
+              folded=raw.copy()
+              if sep:
+                  folded[:,blank]=np.logaddexp.reduce(folded[:,[blank,*sorted(sep)]],axis=1)
+                  folded[:,list(sep)]=-1e30
+              p=decode(raw,labels,blank,sep)
+              q=decode(folded,labels,blank,sep)
+              diagnostic_counts[name+":raw_"+("decoded" if p else "abstain")]+=1
+              diagnostic_counts[name+":folded_"+("decoded" if q else "abstain")]+=1
+              return raw
+          assert bv.get("[PAD]")==124
+          def neutral(p):return "ʌ" if p=="ə" else "ɝ" if p=="ɚ" else p
+          def project(raw,labels,blank,sep):
+              groups=defaultdict(list)
+              for i,p in enumerate(labels):
+                  if p is not None and i!=blank and i not in sep:groups[neutral(p)].append(i)
+              order=sorted(groups);ids={p:i+1 for i,p in enumerate(order)}
+              lp=raw-logsumexp(raw,axis=1,keepdims=True)
+              return np.column_stack([logsumexp(lp[:,[blank,*sorted(sep)]],axis=1)]+[logsumexp(lp[:,groups[p]],axis=1) for p in order]),ids
+          def posterior(lp,seq):
+              if not seq:return None,None
+              states=np.zeros(2*len(seq)+1,dtype=int);states[1::2]=seq
+              skip=np.zeros(len(states),dtype=bool);skip[2:]=(states[2:]!=0)&(states[2:]!=states[:-2])
+              emit=lp[:,states]
+              forward=np.full_like(emit,-np.inf);prev=np.full(len(states),-np.inf);prev[0]=0.
+              for t in range(len(lp)):
+                  prev=emit[t]+np.logaddexp(np.logaddexp(prev,np.r_[-np.inf,prev[:-1]]),np.where(skip,np.r_[-np.inf,-np.inf,prev[:-2]],-np.inf))
+                  forward[t]=prev
+              z=float(np.logaddexp(prev[-1],prev[-2]))
+              if not np.isfinite(z):return None,None
+              backward=np.full_like(emit,-np.inf);backward[-1,-2:]=0.
+              for t in range(len(lp)-2,-1,-1):
+                  nxt=backward[t+1]+emit[t+1]
+                  backward[t]=np.logaddexp(np.logaddexp(nxt,np.r_[nxt[1:],-np.inf]),np.r_[np.where(skip[2:],nxt[2:],-np.inf),-np.inf,-np.inf])
+              return z,np.exp(np.minimum(0.,forward+backward-z))
+          engine="crottc"
+          weight=os.environ["CTC_WEIGHT"]
+          from phone_edit_consensus import align as edit_align
+          ds="chikingsley/l2-arctic-manual-v5.0-16k"
+          rev="b7261545bc4e4a02910e9c85c659eb866e00db7a"
+          info=api.dataset_info(ds,revision=rev)
+          assert info.sha==rev and info.card_data.license=="cc-by-nc-4.0"
+          ipa=dict(zip("AA AE AH AO AW AY B CH D DH EH ER EY F G HH IH IY JH K L M N NG OW OY P R S SH T TH UH UW V W Y Z ZH".split(),"ɑ æ ʌ ɔ aʊ aɪ b tʃ d ð ɛ ɝ eɪ f g h ɪ i dʒ k l m n ŋ oʊ ɔɪ p r s ʃ t θ ʊ u v w j z ʒ".split()))
+          def norm(p):
+              return p.replace("ː","").replace("ɡ","g").replace("ɹ","r").replace("ʧ","tʃ").replace("ʤ","dʒ").replace("t͡ʃ","tʃ").replace("d͡ʒ","dʒ").replace("ə","ʌ").replace("ɚ","ɝ")
+          def arpa(p):
+              return ipa[re.sub(r"[012]$","",str(p).upper())]
+          inventory=set(ipa.values())
+          def gold(row):
+              ref=[];actual=[];positions=[]
+              for e in row["manual_events"]:
+                  if any(re.search(r"\berr\b",str(e.get(k) or "").lower()) for k in ("canonical_raw","perceived_raw")):return None
+                  a=e.get("canonical_phoneme");b=e.get("perceived_phoneme")
+                  a=arpa(a) if a is not None else None
+                  b=arpa(b) if b is not None else None
+                  if a is not None:ref.append(a);positions.append(b)
+                  if b is not None:actual.append(b)
+              if not ref or not actual:return None
+              if ref!=[arpa(x["phoneme"]) for x in row["canonical_phonemes"]] or actual!=[arpa(x["phoneme"]) for x in row["phonemes"]]:return None
+              return ref,actual,positions
+          def alignment(a,b):
+              n,m=len(a),len(b)
+              f=np.zeros((n+1,m+1),dtype=int);g=np.zeros_like(f)
+              f[:,0]=np.arange(n+1);f[0,:]=np.arange(m+1)
+              for i in range(1,n+1):
+                  for j in range(1,m+1):
+                      f[i,j]=min(f[i-1,j]+1,f[i,j-1]+1,f[i-1,j-1]+int(a[i-1]!=b[j-1]))
+              g[:,m]=np.arange(n,-1,-1);g[n,:]=np.arange(m,-1,-1)
+              for i in range(n-1,-1,-1):
+                  for j in range(m-1,-1,-1):
+                      g[i,j]=min(g[i+1,j]+1,g[i,j+1]+1,g[i+1,j+1]+int(a[i]!=b[j]))
+              cost=f[n,m];links={}
+              for i in range(n):
+                  js=[j for j in range(m) if f[i,j]+int(a[i]!=b[j])+g[i+1,j+1]==cost]
+                  deleted=any(f[i,j]+1+g[i+1,j]==cost for j in range(m+1))
+                  if len(js)==1 and not deleted:links[i]=js[0]
+                  elif deleted and not js:links[i]=-1
+              return int(cost),links
+          assert alignment(["t","t"],["t"])[1]=={}
+          assert alignment(["s","i","p"],["s","ɪ","p"])[1]=={0:0,1:1,2:2}
+          if engine=="pronunciada":
+              from pronunciada import Scorer
+              model=Scorer("en")
+              provenance={"package":version("pronunciada")}
+          else:
+              import torch
+              torch.set_num_threads(2)
+              mr="862fa9445431203210d75a2048a0ff0217b1455d"
+              modelrepo="Haopeng/CROTTC-IF-l2-arctic"
+              root=Path(snapshot_download(modelrepo,revision=mr,local_dir="crottc-bundle")).resolve()
+              assert hashlib.sha256((root/"label_encoder.txt").read_bytes()).hexdigest()=="98cee9707ab67c3e29ee337debf4ba319cbc61c3777024db6b8f3494f0df5bfe"
+              os.environ["HF_HUB_OFFLINE"]="1";os.environ["TRANSFORMERS_OFFLINE"]="1"
+              sys.path.insert(0,str(root))
+              from custom_interface import from_pretrained
+              model=from_pretrained(root,device="cpu",overrides=("ctc_decode_weight="+weight,))
+              os.environ["HF_HUB_OFFLINE"]="0"
+              provenance={"repo":modelrepo,"revision":mr}
+          from pronunciada import Scorer
+          second=Scorer("en")
+          # Use the established 4 calibration speakers; development remains separate.
+          files=api.list_repo_files(ds,repo_type="dataset",revision=rev)
+          groups={k:[f for f in files if re.search(r"(^|/)"+k+r"-.*[.]parquet$",f)] for k in ("train","validation")}
+          assert all(groups.values())
+          speakers={}
+          for k,fs in groups.items():
+              speakers[k]=set()
+              for shard in fs:
+                  pf=pq.ParquetFile(hf_hub_download(ds,shard,repo_type="dataset",revision=rev))
+                  for batch in pf.iter_batches(columns=["speaker_id"],batch_size=1024):
+                      speakers[k].update(str(r["speaker_id"]) for r in batch.to_pylist())
+          assert not speakers["train"]&speakers["validation"]
+          fit=set(sorted(speakers["train"],key=lambda sp:hashlib.sha256(("l2-three-edit-v1:"+sp).encode()).hexdigest())[:8])
+          cal=speakers["train"]-fit
+          assert len(fit)==8 and len(cal)==4
+          def gold_insertions(row):
+              gap=0;out=Counter()
+              for e in row["manual_events"]:
+                  a=e.get("canonical_phoneme");b=e.get("perceived_phoneme")
+                  if a is not None:gap+=1
+                  elif b is not None:out[(gap,arpa(b))]+=1
+              return out
+          rows={k:[] for k in ("fit","calibration","development")}
+          used=Counter();counts={k:Counter() for k in rows}
+          UNKNOWN="<unresolved>"
+          def scores(lp,seqs):
+              lengths=np.array([2*len(q)+1 for q in seqs])
+              S=int(lengths.max());B=len(seqs)
+              states=np.zeros((B,S),dtype=np.int64)
+              for i,q in enumerate(seqs):states[i,1:2*len(q):2]=q
+              valid=np.arange(S)[None,:]<lengths[:,None]
+              skip=np.zeros_like(valid)
+              skip[:,2:]=(states[:,2:]!=0)&(states[:,2:]!=states[:,:-2])
+              prev=np.full((B,S),-np.inf,dtype=np.float32);prev[:,0]=0
+              for frame in lp.astype(np.float32):
+                  one=np.full_like(prev,-np.inf);one[:,1:]=prev[:,:-1]
+                  two=np.full_like(prev,-np.inf);two[:,2:]=prev[:,:-2]
+                  prev=frame[states]+np.logaddexp(np.logaddexp(prev,one),np.where(skip,two,-np.inf))
+                  prev[~valid]=-np.inf
+              a=prev[np.arange(B),lengths-1]
+              b=prev[np.arange(B),np.maximum(0,lengths-2)]
+              return np.where(lengths==1,a,np.logaddexp(a,b))
+          tiny=np.log(np.array([[.2,.7,.1],[.6,.2,.2],[.2,.1,.7]],dtype=np.float32))
+          assert np.allclose(scores(tiny,[[1,2],[1],[1,1]])[0],posterior(tiny,[1,2])[0],atol=1e-5)
+          assert np.allclose(scores(tiny,[[1],[1,1]])[1],posterior(tiny,[1,1])[0],atol=1e-5)
+          def acoustic_candidates(x,ref,a,b):
+              pcm=np.round(np.clip(x,-1,1)*32767).astype(np.int16)
+              result={}
+              for i,e in enumerate(ref):
+                  if a.get(i,UNKNOWN) not in (UNKNOWN,e):continue
+                  result[i]=dict(expected=e,prev=ref[i-1] if i else "<edge>",next=ref[i+1] if i+1<len(ref) else "<edge>",unresolved=int(a.get(i,UNKNOWN)==UNKNOWN),reference_length=len(ref),utterance_frames=len(x)/320.,repeat_neighbor=int((i>0 and ref[i-1]==e) or (i+1<len(ref) and ref[i+1]==e)))
+                  if i in b:
+                      result[i]["pron_canonical"]=b[i][2];result[i]["pron_contrast"]=b[i][1]
+              for n,(name,sha,session,labels,blank,sep) in enumerate(models):
+                  blank=124 if name=="buddy" else blank
+                  try:
+                      raw=infer(pcm,session,labels,blank,sep,name)
+                      if raw is None:continue
+                      lp,ids=project(raw,labels,blank,sep)
+                      if any(p not in ids for p in ref):continue
+                      seq=[ids[p] for p in ref]
+                      z,post=posterior(lp,seq)
+                      if post is None or not np.isfinite(z):continue
+                      # Compare full sequence probabilities, no forced phone window needed
+                      # for the deletion score itself. Competing local substitution scores
+                      # help distinguish a missing phone from a different spoken phone.
+                      variants=[];meta=[]
+                      pr=np.exp(lp)
+                      for i,f in result.items():
+                          w=post[:,2*i+1];dur=float(w.sum())
+                          if not np.isfinite(dur) or dur<=1e-8:continue
+                          mean=(w/dur)@pr
+                          f.update({f"m{n}_available":1.,f"m{n}_duration":dur,f"m{n}_expected":float(mean[seq[i]]),f"m{n}_blank":float(mean[0]),f"m{n}_peak_expected":float(pr[w>w.max()*.15,seq[i]].max())})
+                          variants.append(seq[:i]+seq[i+1:]);meta.append((i,"del"))
+                          for h in sorted((p for p in ids if p!=ref[i]),key=lambda p:mean[ids[p]],reverse=True)[:3]:
+                              variants.append(seq[:i]+[ids[h]]+seq[i+1:]);meta.append((i,"sub"))
+                      if not variants:continue
+                      zz=np.concatenate([scores(lp,variants[j:j+32]) for j in range(0,len(variants),32)])
+                      subs=defaultdict(list)
+                      for (i,kind),v in zip(meta,zz):
+                          if not np.isfinite(v):continue
+                          if kind=="del":result[i][f"m{n}_delete_delta"]=float(np.clip(v-z,-100,100))
+                          else:subs[i].append(float(v-z))
+                      for i,ss in subs.items():
+                          f=result[i]
+                          if f"m{n}_delete_delta" in f:f[f"m{n}_delete_vs_sub"]=float(np.clip(f[f"m{n}_delete_delta"]-max(ss),-100,100))
+                  except (ValueError,RuntimeError,AssertionError,IndexError):continue
+              return {i:f for i,f in result.items() if any(k.endswith("_delete_delta") for k in f)}
+          for shard in sorted(groups["train"]+groups["validation"]):
+              pf=pq.ParquetFile(hf_hub_download(ds,shard,repo_type="dataset",revision=rev))
+              cols=["speaker_id","utterance_id","subset","audio","transcript","canonical_phonemes","phonemes","manual_events"]
+              for batch in pf.iter_batches(columns=cols,batch_size=8):
+                  for row in batch.to_pylist():
+                      sp=str(row["speaker_id"])
+                      if row["subset"]!="scripted_manual" or used[sp]>=48:continue
+                      k="fit" if sp in fit else "calibration" if sp in cal else "development"
+                      c=counts[k];used[sp]+=1;c["attempted"]+=1
+                      try:
+                          g=gold(row)
+                          if g is None:c["opaque"]+=1;continue
+                          x,sr=sf.read(io.BytesIO(row["audio"]["bytes"]),dtype="float32")
+                          if sr!=16000 or x.ndim!=1 or not np.isfinite(x).all() or not 4000<=len(x)<=160000:c["bad_audio"]+=1;continue
+                          ref,actual,positions=g
+                      except (ValueError,KeyError,TypeError,RuntimeError):
+                          c["bad_annotation"]+=1;continue
+                      a={};b={}
+                      with tempfile.TemporaryDirectory() as td:
+                          wav=Path(td)/"audio.wav";sf.write(wav,x,16000,subtype="PCM_16")
+                          try:
+                              result=model.transcribe_file(wav)
+                              assert len(result["sequence_text"])==1
+                              seq=[arpa(p) if re.sub(r"[012]$","",p.upper()) in ipa else "<unknown>" for p in result["sequence_text"][0].split() if p not in ("sil","<blank>","<bos>","<eos>")]
+                              if not seq or "<unknown>" in seq:raise ValueError("unassessable sequence")
+                              _,links=alignment(ref,seq)
+                              a={i:None if j<0 else seq[j] for i,j in links.items()}
+                              c["crottc_ok"]+=1
+                          except Exception as e:
+                              c["crottc_failed"]+=1
+                              if c["crottc_failed"]<=3:print("CROTTC_FAILURE",type(e).__name__,str(e)[:160],flush=True)
+                          try:
+                              result=second.score(str(wav),row["transcript"],strictness=.5)
+                              indexed=[(wi,pi,p) for wi,w in enumerate(result.words) for pi,p in enumerate(w.phones)]
+                              canon=[norm(p.ipa) for wi,pi,p in indexed]
+                              _,links=alignment(ref,canon)
+                              for i,j in links.items():
+                                  if j<0 or canon[j]!=ref[i]:continue
+                                  wi,pi,p=indexed[j]
+                                  try:
+                                      v=result.contrast(wi,pi);q=float(v["prob"])
+                                      h=norm(v["against"]) if isinstance(v.get("against"),str) else None
+                                  except (KeyError,ValueError,IndexError,TypeError):continue
+                                  if h in inventory and h!=ref[i] and math.isfinite(q) and 0<=q<=1:b[i]=(h,q,float(p.prob) if isinstance(p.prob,(float,int,np.floating)) and math.isfinite(float(p.prob)) else -1.)
+                              c["pronunciada_ok"]+=1
+                          except Exception as e:
+                              c["pronunciada_failed"]+=1
+                              if c["pronunciada_failed"]<=3:print("PRONUNCIADA_FAILURE",type(e).__name__,str(e)[:160],flush=True)
+                      candidates=acoustic_candidates(x,ref,a,b)
+                      for i,(e,o) in enumerate(zip(ref,positions)):
+                          rows[k].append((sp,e,o,a.get(i,UNKNOWN),candidates.get(i),str(row["utterance_id"])+":"+str(i)))
+                      if c["attempted"]%24==0:print("PROGRESS",k,dict(c),flush=True)
+          assert all(c["crottc_ok"]>=12 and c["pronunciada_ok"]>=12 for c in counts.values())
+          from sklearn.feature_extraction import DictVectorizer
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.ensemble import HistGradientBoostingClassifier,ExtraTreesClassifier
+          from sklearn.pipeline import make_pipeline
+          from sklearn.model_selection import GroupKFold
+          from non_regression_gate import compare,ABSTAIN
+          def baseline(rs):
+              return [dict(id=sp+":"+uid,speaker=sp,kind="deletion" if o is None else "substitution" if e!=o else "clean",expected=e,observed=o,prediction=ABSTAIN if a==UNKNOWN else a) for sp,e,o,a,f,uid in rs]
+          def eligible(rs):
+              return [(i,r[4],int(r[2] is None)) for i,r in enumerate(rs) if r[4] is not None and r[3] in (UNKNOWN,r[1])]
+          def audit(rs):
+              c=Counter();pairs=Counter()
+              for sp,e,o,a,f,uid in rs:
+                  if o==e:continue
+                  if a==o:c["exact"]+=1;continue
+                  if a not in (e,UNKNOWN):c["wrong_existing_diagnosis"]+=1;continue
+                  c["missed_deletion" if o is None else "missed_substitution"]+=1
+                  if o is None:
+                      pairs[e]+=1
+                      if f is not None:
+                          c["missed_deletion_with_acoustic_features"]+=1
+                          if any(f.get(f"m{n}_delete_delta",-100)>0 for n in range(2)):c["missed_deletion_preferred_by_one_model"]+=1
+                          if all(f.get(f"m{n}_delete_delta",-100)>0 for n in range(2)):c["missed_deletion_preferred_by_both_models"]+=1
+              return dict(counts=dict(c),missed_deletion_by_phone=dict(pairs))
+          def assess(rs,items,p,t):
+              b=baseline(rs);c=[dict(r) for r in b];hits=set();added=correct=clean=wrongsub=0
+              for (i,f,y),q in zip(items,p):
+                  if q<t:continue
+                  c[i]["prediction"]=None;added+=1
+                  if y:correct+=1;hits.add(rs[i][0])
+                  elif rs[i][1]==rs[i][2]:clean+=1
+                  else:wrongsub+=1
+              return dict(added=added,gained=correct,additional_precision=correct/added if added else None,additional_clean_false=clean,substitution_mislabeled_deletion=wrongsub,true_speakers=len(hits),paired=compare(b,c))
+          def relative(q):
+              return q["gained"]>=10 and q["true_speakers"]>=3 and q["additional_precision"] is not None and q["additional_precision"]>=.9 and q["additional_clean_false"]==0 and q["paired"]["lost"]==0
+          items={k:eligible(v) for k,v in rows.items()}
+          fit=items["fit"];y=np.array([r[2] for r in fit])
+          assert y.sum()>=20 and len(y)-y.sum()>=50
+          arms=[];strict=[];rel=[];explore=[]
+          for weighting in ("uniform","hard_negative"):
+              weights=np.array([2.5 if weighting=="hard_negative" and not v and any(f.get(f"m{n}_delete_delta",-100)>0 for n in range(2)) else 1. for i,f,v in fit])
+              for name,clf in [("logistic",LogisticRegression(C=.3,max_iter=500)),("hist",HistGradientBoostingClassifier(max_iter=100,max_leaf_nodes=9,l2_regularization=3.,random_state=762)),("trees",ExtraTreesClassifier(n_estimators=180,min_samples_leaf=8,max_features=.7,n_jobs=2,random_state=762))]:
+                  model=make_pipeline(DictVectorizer(sparse=False),clf)
+                  model.fit([f for i,f,v in fit],y,**{model.steps[-1][0]+"__sample_weight":weights})
+                  cc=items["calibration"];p=model.predict_proba([f for i,f,v in cc])[:,1]
+                  for t in (.3,.5,.6,.7,.8,.9,.95,.97,.98,.99):
+                      q=assess(rows["calibration"],cc,p,t)
+                      a=dict(model=name,weighting=weighting,threshold=t,calibration=q)
+                      arms.append(a)
+                      if not q["gained"] or q["paired"]["lost"]:continue
+                      entry=(q["gained"],q["additional_precision"],a,model)
+                      if q["additional_clean_false"]<=1:explore.append(entry)
+                      if relative(q):
+                          rel.append(entry)
+                          if q["paired"]["passed"]:strict.append(entry)
+          selected=None
+          if strict or rel or explore:
+              _,_,a,model=max(strict or rel or explore,key=lambda x:x[:2])
+              dd=items["development"];p=model.predict_proba([f for i,f,v in dd])[:,1]
+              d=assess(rows["development"],dd,p,a["threshold"])
+              selected=dict(a,development=d,calibration_gate=bool(strict),calibration_relative=bool(rel),development_gate=bool(strict and relative(d) and d["paired"]["passed"]))
+          report=dict(audit={k:audit(v) for k,v in rows.items()},eligible={k:dict(n=len(v),deletions=sum(r[2] for r in v)) for k,v in items.items()},baseline={k:compare(baseline(v),baseline(v))["baseline"] for k,v in rows.items()},counts={k:dict(v) for k,v in counts.items()},arms=arms,selected=selected,release_approved=False,limitations="Dedicated missing-phone hypothesis test: full-sequence CTC deletion and substitution likelihood differences from two frozen recognizers; no learned encoder update. Fit/calibration/development speakers separate, development previously used and not a final independent set. Single deletion hypotheses can miss multiple simultaneous edits; no insertion prediction. No change to existing alerts or deployed models. Possible upstream training overlap.")
+          Path("deletion-specialist-report.json").write_text(json.dumps(report,indent=2))
+          print("DELETION_SPECIALIST_RESULT",json.dumps({k:v for k,v in report.items() if k!="arms"}),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deletion-specialist-report
+          path: deletion-specialist-report.json
+          retention-days: 14
