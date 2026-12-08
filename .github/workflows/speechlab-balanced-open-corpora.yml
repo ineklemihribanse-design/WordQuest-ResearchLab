@@ -1,0 +1,169 @@
+name: SpeechLab balanced open corpus intake
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-balanced-open-corpora.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  consonant-challenge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install soundfile requests
+      - name: Download and validate open consonant corpus
+        run: |
+          python - <<'PY'
+          import requests,hashlib,json,zipfile,io,re
+          from pathlib import Path,PurePosixPath
+          from collections import Counter,defaultdict
+          import soundfile as sf
+          base="https://zenodo.org/records/3538223/files/"
+          def download(name,expected):
+              h=hashlib.md5()
+              with requests.get(base+name,stream=True,timeout=(30,120)) as r:
+                  r.raise_for_status()
+                  with open(name,"wb") as f:
+                      for b in r.iter_content(1<<20):h.update(b);f.write(b)
+              assert h.hexdigest()==expected,(name,"checksum mismatch")
+          download("train.zip","53a9ede7b84cfb61e4189ccd3149a744")
+          download("segmentation_training.mlf.txt","da1ef5d762a890068f8d116eecf6d334")
+          download("handsegm.91.mlf.txt","6cb12316c67b4303760e91809c29bd90")
+          def parse(p):
+              rows={};key=None
+              for l in Path(p).read_text(encoding="utf-8-sig").splitlines():
+                  l=l.strip()
+                  if not l or l.startswith("#"):continue
+                  if l.startswith('"') and l.endswith('"'):
+                      key=PurePosixPath(l.strip('"').replace("\\","/")).stem
+                      if key in rows:raise ValueError("duplicate label key "+key)
+                      rows[key]=[]
+                  elif l==".":key=None
+                  elif key is not None:
+                      a=l.split()
+                      if len(a)>=3 and a[0].isdigit() and a[1].isdigit():rows[key].append((int(a[0]),int(a[1]),a[2]))
+              return rows
+          annotations=parse("segmentation_training.mlf.txt")
+          human=parse("handsegm.91.mlf.txt")
+          c=Counter();phones=Counter();paths=Counter();examples=[];durations=defaultdict(list)
+          with zipfile.ZipFile("train.zip") as z:
+              for p in z.namelist():
+                  if not p.lower().endswith(".wav"):continue
+                  c["wav"]+=1;key=PurePosixPath(p).stem
+                  paths[str(PurePosixPath(p).parent)]+=1
+                  ann=annotations.get(key)
+                  if not ann:c["missing_annotation"]+=1;continue
+                  try:inf=sf.info(io.BytesIO(z.read(p)))
+                  except Exception:c["bad_audio"]+=1;continue
+                  c["paired"]+=1;c[f"sample_rate_{inf.samplerate}"]+=1
+                  for start,end,label in ann:
+                      phones[label]+=1
+                      if 0<=start<end<=int((inf.duration+.05)*1e7):durations[label].append((end-start)/1e7)
+                      else:c["invalid_interval"]+=1
+                  if len(examples)<5:examples.append({"path":p,"segments":ann})
+          report=dict(source="https://doi.org/10.5281/zenodo.3538223",license="CC-BY-4.0",counts=dict(c),labels=dict(phones),human_annotated=len(human),automatic_annotated=len(annotations),path_groups=dict(paths),schema_examples=examples,training_approved=False,limitations="Scripted correct consonants, not learner errors. Training intervals are automatic. Verify speaker IDs and VCV label mapping before training; manual set retained for alignment checks. No audio uploaded.")
+          Path("consonant-intake.json").write_text(json.dumps(report,indent=2))
+          print("CONSONANT_INTAKE_RESULT",json.dumps(report),flush=True)
+          assert c["paired"]>0
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: consonant-intake
+          path: consonant-intake.json
+          retention-days: 14
+  vowels:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install soundfile
+      - name: Inspect Hillenbrand archive and listener labels
+        run: |
+          git clone --depth 1 https://github.com/santiagobarreda/hillenbrand_et_al_1995.git hillenbrand
+          python - <<'PY'
+          import json,io,zipfile,re,subprocess
+          from pathlib import Path,PurePosixPath
+          from collections import Counter
+          import soundfile as sf
+          root=Path("hillenbrand")
+          assert "Hosted with permission" in (root/"README.md").read_text()
+          license_text=(root/"LICENSE").read_text()
+          counts=Counter();speakers=set();labels=Counter();meta={};examples=[]
+          def inspect(z,depth=0):
+              assert depth<=2
+              for p in z.namelist():
+                  name=PurePosixPath(p).name
+                  if name.lower().endswith(".zip"):inspect(zipfile.ZipFile(io.BytesIO(z.read(p))),depth+1)
+                  elif name.lower().endswith(".wav"):
+                      m=re.fullmatch(r"([mwbg][0-9]{2})(ae|ah|aw|eh|er|ey|ih|iy|oa|oo|uh|uw)[.]wav",name.lower())
+                      if not m:counts["unknown_filename"]+=1;continue
+                      inf=sf.info(io.BytesIO(z.read(p)))
+                      speakers.add(m[1]);labels[m[2]]+=1;counts["audio"]+=1
+                      counts[f"sample_rate_{inf.samplerate}"]+=1
+                  elif name.lower() in ("iddata.dat","misid.dat","timedata.dat","vowdata.dat"):
+                      v=z.read(p).decode("latin1")
+                      meta[name]=dict(lines=len(v.splitlines()),header=v.splitlines()[:12])
+          with zipfile.ZipFile(root/"h95-alldata.zip") as z:inspect(z)
+          report=dict(source="https://github.com/santiagobarreda/hillenbrand_et_al_1995",revision=subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip(),repository_license=license_text[:180],counts=dict(counts),speakers=len(speakers),vowels=dict(labels),metadata=meta,training_approved=False,limitations="Archive hosted with author permission, repo MIT; original recording usage rights not independently confirmed. Intake metadata only. Intended vowels not necessarily listener-confirmed. No audio exported or model trained.")
+          Path("vowel-intake.json").write_text(json.dumps(report,indent=2))
+          print("VOWEL_INTAKE_RESULT",json.dumps(report),flush=True)
+          assert counts["audio"]>0
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vowel-intake
+          path: vowel-intake.json
+          retention-days: 14
+  accent-archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install requests
+      - name: Inventory public OSF audio and transcription files
+        run: |
+          python - <<'PY'
+          import requests,json
+          from pathlib import Path,PurePosixPath
+          from collections import Counter,deque
+          url="https://api.osf.io/v2/nodes/yh23d/files/"
+          session=requests.Session()
+          todo=deque([url]);seen=set();counts=Counter();names={};sample=[]
+          while todo and len(seen)<160:
+              u=todo.popleft()
+              if not u.startswith("https://api.osf.io/") or u in seen:continue
+              seen.add(u)
+              r=session.get(u,timeout=(20,60));r.raise_for_status();obj=r.json()
+              for item in obj.get("data",[]):
+                  a=item.get("attributes",{});n=a.get("name","");kind=a.get("kind")
+                  related=item.get("relationships",{}).get("files",{}).get("links",{}).get("related",{})
+                  link=related.get("href") if isinstance(related,dict) else related
+                  if link:todo.append(link)
+                  if kind=="file":
+                      ext=PurePosixPath(n).suffix.lower();counts[ext]+=1
+                      names.setdefault(PurePosixPath(n).stem,set()).add(ext)
+                      if len(sample)<8:sample.append(n)
+              nxt=obj.get("links",{}).get("next")
+              if isinstance(nxt,dict):nxt=nxt.get("href")
+              if nxt:todo.append(nxt)
+          paired=sum(bool(v&{".mp3",".wav",".flac"}) and bool(v&{".txt",".textgrid"}) for v in names.values())
+          report=dict(source="https://accent.gmu.edu/download/",license="CC-BY-NC-SA-4.0",pages=len(seen),partial=bool(todo),file_counts=dict(counts),matching_stems=paired,examples=sample,training_approved=False,limitations="Public file metadata only; matching stems are not proof of exact label alignment. No audio copied or trained. ShareAlike obligations must be evaluated before model distribution.")
+          Path("accent-intake.json").write_text(json.dumps(report,indent=2))
+          print("ACCENT_INTAKE_RESULT",json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: accent-intake
+          path: accent-intake.json
+          retention-days: 14
