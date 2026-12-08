@@ -1,0 +1,180 @@
+name: SpeechLab verified private corpus storage and balanced index
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-hf-corpus-storage.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: speechlab-private-storage
+  cancel-in-progress: false
+jobs:
+  storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      HF_DATASET: ineklemihribanse-design/SpeechLab-Data
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'huggingface_hub>=0.34,<2' pyarrow requests
+      - name: Store licensed archives and train-only balancing index
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os,sys,json,hashlib,requests,zipfile,re,time,tempfile
+          from pathlib import Path,PurePosixPath
+          from collections import Counter,defaultdict
+          from huggingface_hub import HfApi,hf_hub_download
+          import pyarrow.parquet as pq
+          token=os.environ.get("HF_TOKEN")
+          if not token:sys.exit("Missing HF_TOKEN")
+          api=HfApi(token=token);dest=os.environ["HF_DATASET"]
+          if not api.dataset_info(dest).private:sys.exit("Destination must be private")
+          work=Path("stage");work.mkdir(exist_ok=True)
+          report={}
+          def sha(p):
+              with open(p,"rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def put(p,target):
+              h=sha(p);size=p.stat().st_size
+              # Existing entries are trusted only when the remote size and previously
+              # recorded digest match. Otherwise write and verify a fresh immutable revision.
+              side=target+".sha256.json"
+              old=None
+              try:
+                  old=json.loads(Path(hf_hub_download(dest,side,repo_type="dataset",token=token,force_download=True)).read_text())
+              except Exception:pass
+              remote=api.get_paths_info(dest,[target],repo_type="dataset")
+              if old=={"sha256":h,"bytes":size} and remote and remote[0].size==size:
+                  return dict(path=target,bytes=size,sha256=h,status="already_present")
+              if not api.dataset_info(dest).private:raise RuntimeError("destination not private")
+              c=api.upload_file(repo_id=dest,repo_type="dataset",path_in_repo=target,path_or_fileobj=p,commit_message="Store verified SpeechLab source "+target)
+              with tempfile.TemporaryDirectory() as d:
+                  q=Path(hf_hub_download(dest,target,repo_type="dataset",revision=c.oid,token=token,cache_dir=d))
+                  assert q.stat().st_size==size and sha(q)==h,"remote checksum mismatch"
+              api.upload_file(repo_id=dest,repo_type="dataset",path_in_repo=side,path_or_fileobj=json.dumps({"sha256":h,"bytes":size}).encode(),commit_message="Record verified source checksum")
+              return dict(path=target,bytes=size,sha256=h,status="uploaded_verified")
+          def meta(name,obj):
+              p=work/(name.replace("/","_")+".json");p.write_text(json.dumps(obj,ensure_ascii=False,indent=2));return put(p,name+".json")
+          def get(url,name,md5=None):
+              p=work/name;h=hashlib.md5()
+              with requests.get(url,stream=True,timeout=(30,120)) as r:
+                  r.raise_for_status()
+                  with p.open("wb") as f:
+                      for b in r.iter_content(1<<20):h.update(b);f.write(b)
+              if md5:assert h.hexdigest()==md5,"source checksum mismatch"
+              return p
+          inventory=set("AA AE AH AO AW AY B CH D DH EH ER EY F G HH IH IY JH K L M N NG OW OY P R S SH T TH UH UW V W Y Z ZH".split())
+          def phone(p):
+              if not isinstance(p,str):return None
+              p=re.sub(r"[012]$","",p.upper().strip());return p if p in inventory else None
+          def speech_ocean():
+              source="mispeech/speechocean762";rev="06385584fad212b26134c656fdd3ccf9f093f33e";prefix="sources/speechocean762/"+rev
+              files=api.list_repo_files(source,repo_type="dataset",revision=rev,token=False)
+              shards=[f for f in files if re.fullmatch(r"data/(train|test)-.*[.]parquet",f)]
+              assert shards and any("train-" in f for f in shards) and any("test-" in f for f in shards)
+              paths={f:Path(hf_hub_download(source,f,repo_type="dataset",revision=rev,token=False)) for f in shards}
+              seen=defaultdict(set);speakers=defaultdict(set);counts=defaultdict(Counter);groups=defaultdict(lambda:defaultdict(list));index=[]
+              for f,p in sorted(paths.items()):
+                  split="train" if "train-" in f else "test"
+                  n=0
+                  for batch in pq.ParquetFile(p).iter_batches(columns=["speaker","words","audio"],batch_size=8):
+                      for row in batch.to_pylist():
+                          sp=str(row["speaker"]);digest=hashlib.sha256(row["audio"]["bytes"]).hexdigest()
+                          seen[digest].add(split);speakers[split].add(sp)
+                          part="development" if split=="test" else "fit"
+                          for wi,w in enumerate(row["words"]):
+                              ps=w.get("phones") or [];qs=w.get("phones-accuracy") or []
+                              if len(ps)!=len(qs):continue
+                              alts=defaultdict(list)
+                              for a in w.get("mispronunciations") or []:
+                                  i=a.get("index")
+                                  if isinstance(i,int) and 0<=i<len(ps) and phone(a.get("canonical-phone"))==phone(ps[i]):
+                                      alts[i].append(phone(a.get("pronounced-phone")))
+                              for i,(p0,q) in enumerate(zip(ps,qs)):
+                                  e=phone(p0)
+                                  if not e or not isinstance(q,(int,float)) or not 0<=q<=2:continue
+                                  a=alts[i][0] if len(alts[i])==1 else None
+                                  if q>=1:kind="acceptable";a=None
+                                  elif q<.5:kind="explicit_alternative" if a and a!=e else "severe_unspecified";a=a if kind=="explicit_alternative" else None
+                                  else:kind="ambiguous";a=None
+                                  counts[split][e+"|"+kind]+=1
+                                  if split=="train" and kind!="ambiguous":
+                                      groups[(e,kind,a or "")][sp].append(dict(source=source,revision=rev,shard=f,row=n,word=wi,phone_index=i,speaker=sp,audio_sha256=digest,expected=e,alternative=a,label_kind=kind,score=q))
+                          n+=1
+              assert not speakers["train"]&speakers["test"],"speaker overlap"
+              overlap={h for h,v in seen.items() if len(v)>1}
+              # Training-only index. No test item, no replacement, no repeated slot.
+              # Limit each speaker's contribution; this is a sampling pool, not proof of balance.
+              for key,bysp in sorted(groups.items()):
+                  cap=400 if key[1]=="acceptable" else 250
+                  candidates=[]
+                  for sp,items in sorted(bysp.items()):
+                      unique={}
+                      for r in items:
+                          if r["audio_sha256"] not in overlap:unique.setdefault((r["audio_sha256"],r["word"],r["phone_index"]),r)
+                      ordered=sorted(unique.values(),key=lambda r:hashlib.sha256(json.dumps(r,sort_keys=True).encode()).hexdigest())[:20]
+                      candidates.extend((i,sp,r) for i,r in enumerate(ordered))
+                  index.extend(r for i,sp,r in sorted(candidates,key=lambda v:(v[0],hashlib.sha256(v[1].encode()).hexdigest()))[:cap])
+              # No audio rewrite. Store original shard with source attribution and checksum.
+              attribution=dict(source=source,revision=rev,original="https://www.openslr.org/101/",license="CC-BY-4.0",citation="SpeechOcean762: An Open-Source Non-native English Speech Corpus for Pronunciation Assessment",notes="Original scores and explicit alternative labels preserved. No inferred insertion or deletion label. No redistribution beyond private research storage.")
+              if "README.md" in files:
+                  card=Path(hf_hub_download(source,"README.md",repo_type="dataset",revision=rev,token=False))
+                  put(card,prefix+"/SOURCE_README.md")
+              objects=[put(p,prefix+"/"+f) for f,p in sorted(paths.items())]
+              p=work/"speechocean-fit-index.jsonl"
+              with p.open("w") as out:
+                  for r in index:out.write(json.dumps(r,ensure_ascii=False)+"\n")
+              idx=put(p,"indexes/speechocean762/"+rev+"/fit-candidate-pool.jsonl")
+              result=dict(attribution,files=objects,index=idx,slots=len(index),source_speakers={k:len(v) for k,v in speakers.items()},label_counts={k:dict(v) for k,v in counts.items()},pool_counts=dict(Counter(r["expected"]+"|"+r["label_kind"] for r in index)),cross_split_duplicate_audio=len(overlap),limitations="Train-only pool, not calibrated model. Further speaker-disjoint fit/calibration split required. SHA256 detects identical encoded bytes, not acoustically identical recordings with different encodings.")
+              meta(prefix+"/manifest",result)
+              return result
+          def consonants():
+              prefix="sources/consonant-challenge/zenodo-3538223";base="https://zenodo.org/records/3538223/files/"
+              names={"train.zip":"53a9ede7b84cfb61e4189ccd3149a744","segmentation_training.mlf.txt":"da1ef5d762a890068f8d116eecf6d334","handsegm.91.mlf.txt":"6cb12316c67b4303760e91809c29bd90"}
+              objects=[]
+              for name,h in names.items():
+                  p=get(base+name,name,h)
+                  if name.endswith(".zip"):
+                      with zipfile.ZipFile(p) as z:assert z.testzip() is None
+                  objects.append(put(p,prefix+"/"+name))
+                  p.unlink()
+              r=dict(source="https://doi.org/10.5281/zenodo.3538223",license="CC-BY-4.0",attribution="Consonant Challenge Corpus, Zenodo record 3538223",files=objects,subset="training audio and automatic/manual boundary labels",limitations="Not learner errors. No held-out audio in this upload. Automatic boundaries not ground truth.")
+              meta(prefix+"/manifest",r);return r
+          def librispeech():
+              base="https://openslr.org/resources/12/"
+              p=get(base+"md5sum.txt","md5sum.txt")
+              m=re.search(r"(?m)^([a-f0-9]{32})\s+[*]?train-clean-100[.]tar[.]gz\s*$",p.read_text())
+              assert m,"official checksum missing"
+              p=get(base+"train-clean-100.tar.gz","train-clean-100.tar.gz",m[1])
+              obj=put(p,"sources/librispeech/train-clean-100/train-clean-100.tar.gz")
+              p.unlink()
+              r=dict(source="https://www.openslr.org/12/",license="CC-BY-4.0",attribution="LibriSpeech ASR corpus, Panayotov et al.",files=[obj],subset="train-clean-100 only",limitations="No manual phoneme error labels. Remaining 860 training hours not uploaded.")
+              meta("sources/librispeech/train-clean-100/manifest",r);return r
+          pointers={"EpaDB":{"source":"https://github.com/donggangj/EpaDB","revision":"c697e2994d227e8fd7d48bc014e12777a0292424","license":"CC-BY-NC-4.0","paired_audio":3160},"L2-ARCTIC":{"source":"https://psi.engr.tamu.edu/l2-arctic-corpus/","license":"research/noncommercial; verify source conditions"},"Hillenbrand":{"source":"https://github.com/santiagobarreda/hillenbrand_et_al_1995","revision":"7fee5b548ad3898b1d0be3755253f1cb33ad083d","license":"original audio rights not independently verified"},"Speech Accent Archive":{"source":"https://accent.gmu.edu/download/","license":"CC-BY-NC-SA-4.0","status":"bulk archive download still to verify"}}
+          report["source_pointers"]=meta("speechlab-system/restricted-source-catalog",pointers)
+          failures=[]
+          for name,fn in [("speechocean762",speech_ocean),("consonant-challenge",consonants),("librispeech-100h",librispeech)]:
+              try:
+                  report[name]=fn()
+                  print("CORPUS_STORED",name,flush=True)
+              except Exception as e:
+                  # Do not print exception payloads or credentials.
+                  report[name]={"status":"failed","exception_type":type(e).__name__};failures.append(name)
+                  print("CORPUS_FAILED",name,type(e).__name__,flush=True)
+          report["release_approved"]=False
+          report["excluded"]=["MRPL2","Buckeye"]
+          Path("storage-report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          meta("speechlab-system/storage-report-"+os.environ["GITHUB_SHA"],report)
+          print("STORAGE_RESULT",json.dumps({"sources":{k:{"status":"verified" if "files" in v else v.get("status","catalog"),"files":v.get("files",[]),"slots":v.get("slots")} for k,v in report.items() if isinstance(v,dict)},"failed":failures}),flush=True)
+          if failures:sys.exit("One or more corpus uploads failed; inspect per-source results")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: private-storage-report
+          path: storage-report.json
+          retention-days: 14
