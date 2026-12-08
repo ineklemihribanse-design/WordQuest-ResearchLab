@@ -1,0 +1,74 @@
+name: SpeechLab open corpus download and checksum verification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-open-corpus-download.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  accent:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Download official public MP3 and phonetic transcription ZIP
+        run: |
+          curl --fail --location --retry 2 --retry-delay 60 --connect-timeout 30 --max-time 4200 'https://files.osf.io/v1/resources/yh23d/providers/osfstorage/?zip=' -o accent.zip
+          python - <<'PY'
+          import zipfile,json,hashlib
+          from pathlib import Path,PurePosixPath
+          from collections import Counter,defaultdict
+          with zipfile.ZipFile("accent.zip") as z:
+              assert z.testzip() is None
+              counts=Counter();stems=defaultdict(set)
+              for info in z.infolist():
+                  if info.is_dir():continue
+                  p=PurePosixPath(info.filename);ext=p.suffix.lower()
+                  counts[ext]+=1;stems[p.stem].add(ext)
+              assert counts[".mp3"]>0
+              paired=sum(bool(v&{".mp3"}) and bool(v&{".txt",".textgrid"}) for v in stems.values())
+          with open("accent.zip","rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
+          report=dict(source="https://osf.io/yh23d/",license="CC-BY-NC-SA-4.0",bytes=Path("accent.zip").stat().st_size,sha256=sha,counts=dict(counts),matching_stems=paired,download_verified=True,training_approved=False,limitations="MP3 plus available transcriptions; no claim of exact error labels. No persistent raw audio upload.")
+          Path("accent-download.json").write_text(json.dumps(report,indent=2))
+          print("ACCENT_DOWNLOAD_RESULT",json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: accent-download-report
+          path: accent-download.json
+          retention-days: 14
+  librispeech:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Download and verify initial 100-hour clean corpus
+        run: |
+          set -euo pipefail
+          base=https://openslr.trmal.net/resources/12
+          curl -fL --retry 2 --connect-timeout 30 "$base/md5sum.txt" -o md5sum.txt
+          curl -fL --retry 2 --connect-timeout 30 --max-time 6600 "$base/train-clean-100.tar.gz" -o train-clean-100.tar.gz
+          grep -E '[[:space:]]train-clean-100[.]tar[.]gz$' md5sum.txt | md5sum -c -
+          python - <<'PY'
+          import json,tarfile,hashlib
+          from pathlib import Path,PurePosixPath
+          from collections import Counter
+          counts=Counter();speakers=set()
+          with tarfile.open("train-clean-100.tar.gz","r|gz") as t:
+              for item in t:
+                  if not item.isfile():continue
+                  p=PurePosixPath(item.name);counts[p.suffix]+=1
+                  if p.suffix==".flac":
+                      speakers.add(p.parent.parent.name)
+          assert counts[".flac"]>0
+          with open("train-clean-100.tar.gz","rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
+          result=dict(source="https://openslr.org/12/",license="CC-BY-4.0",subset="train-clean-100",bytes=Path("train-clean-100.tar.gz").stat().st_size,sha256=sha,speakers=len(speakers),counts=dict(counts),download_verified=True,limitations="Initial 100-hour training partition only. Remaining 860 training hours and evaluation splits not downloaded by this job. No observed-phone error labels. No persistent raw audio upload.")
+          Path("librispeech-download.json").write_text(json.dumps(result,indent=2))
+          print("LIBRISPEECH_DOWNLOAD_RESULT",json.dumps(result),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: librispeech-download-report
+          path: librispeech-download.json
+          retention-days: 14
