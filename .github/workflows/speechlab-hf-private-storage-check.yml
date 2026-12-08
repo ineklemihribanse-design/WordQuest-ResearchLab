@@ -1,0 +1,46 @@
+name: SpeechLab private dataset connection check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-hf-private-storage-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'huggingface_hub>=0.34,<2'
+      - name: Verify private repository and read-write connection
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET: ineklemihribanse-design/SpeechLab-Data
+        run: |
+          python - <<'PY'
+          import os,json,hashlib,tempfile,sys
+          from pathlib import Path
+          from huggingface_hub import HfApi,hf_hub_download
+          from huggingface_hub.errors import HfHubHTTPError
+          token=os.environ.get("HF_TOKEN")
+          repo=os.environ["HF_DATASET"]
+          if not token:sys.exit("HF_STORAGE_ERROR: HF_TOKEN missing")
+          api=HfApi(token=token)
+          try:
+              info=api.dataset_info(repo)
+              if not info.private:sys.exit("HF_STORAGE_ERROR: dataset must be private")
+              payload=json.dumps({"purpose":"SpeechLab storage connection test","schema":1,"github_commit":os.environ["GITHUB_SHA"]},sort_keys=True).encode()
+              dest="speechlab-system/connection-check.json"
+              commit=api.upload_file(repo_id=repo,repo_type="dataset",path_in_repo=dest,path_or_fileobj=payload,commit_message="Verify private SpeechLab data storage")
+              with tempfile.TemporaryDirectory() as d:
+                  downloaded=hf_hub_download(repo_id=repo,repo_type="dataset",filename=dest,revision=commit.oid,token=token,cache_dir=d)
+                  assert Path(downloaded).read_bytes()==payload
+              assert api.dataset_info(repo).private
+              print("HF_STORAGE_RESULT",json.dumps({"repo":repo,"private":True,"read":True,"write":True,"checksum_verified":True,"sha256":hashlib.sha256(payload).hexdigest(),"dataset_commit":commit.oid,"raw_audio_uploaded":False}),flush=True)
+          except HfHubHTTPError as e:
+              code=e.response.status_code if e.response is not None else "unknown"
+              sys.exit("HF_STORAGE_ERROR: HTTP "+str(code)+"; check dataset ID and token permissions")
+          PY
