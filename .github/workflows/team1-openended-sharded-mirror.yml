@@ -66,9 +66,13 @@ jobs:
               lic=m.card_data.to_dict().get("license") if m.card_data else None
               assert not m.private and not m.gated and lic in ("cc-by-4.0",["cc-by-4.0"])
               prefix="team1_public_sources/openended/"+m.sha+"/"
-              audio=sorted([f for f in m.siblings if f.rfilename.startswith("openended_data/wav/") and f.rfilename.endswith(".wav")],key=lambda f:f.rfilename)
-              meta=sorted([f for f in m.siblings if f.rfilename.startswith("openended_data/csv/") and f.rfilename.endswith(".csv")],key=lambda f:f.rfilename)
-              assert len(audio)==9782 and len(meta)==4 and all(isinstance(f.size,int) and f.size>0 for f in audio+meta)
+              from types import SimpleNamespace
+              def list_files(directory,suffix):
+                  return sorted([SimpleNamespace(rfilename=f.path,size=f.size,blob_id=f.blob_id,lfs=f.lfs) for f in src.list_repo_tree(source,repo_type="dataset",revision=m.sha,path_in_repo=directory,recursive=True) if hasattr(f,"blob_id") and f.path.endswith(suffix)],key=lambda f:f.rfilename)
+              audio=list_files("openended_data/wav",".wav")
+              meta=list_files("openended_data/csv",".csv")
+              print("OPENENDED_TREE",json.dumps(dict(audio=len(audio),metadata=len(meta),size_known=sum(isinstance(f.size,int) and f.size>0 for f in audio+meta))),flush=True)
+              assert len(audio)==9782 and len(meta)==4 and all(isinstance(f.size,int) and f.size>0 for f in audio+meta),"source_inventory_mismatch"
               assert len({PurePosixPath(f.rfilename).name for f in audio})==len(audio)
               assert all(".." not in PurePosixPath(f.rfilename).parts for f in audio+meta)
               CAP=256*1024*1024;groups=[];g=[];n=0
@@ -133,5 +137,5 @@ jobs:
                   print("OPENENDED_PROGRESS",json.dumps(dict(verified_shards=i+1,total_shards=len(groups),new_shards=uploaded,verified_audio=count,verified_audio_bytes=total)),flush=True)
               print("OPENENDED_MIRROR_RESULT",json.dumps(dict(complete=count==len(audio),verified_audio=count,total_audio=len(audio),verified_audio_bytes=total,new_shards=uploaded)),flush=True)
           except Exception as e:
-              print("OPENENDED_MIRROR: FAILED_REDACTED", "HTTP",status(e),flush=True);sys.exit(1)
+              print("OPENENDED_MIRROR: FAILED_REDACTED", "HTTP",status(e),"TYPE",type(e).__name__,flush=True);sys.exit(1)
           PY
