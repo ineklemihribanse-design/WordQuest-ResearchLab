@@ -28,26 +28,33 @@ def endpoint(work):
     assert license_is(meta.card_data.license,'cc-by-4.0')
     names=sorted(s.rfilename for s in meta.siblings if s.rfilename.endswith('.parquet'))
     if not names: raise ValueError('no data')
-    p,sha=verified_file(repo,meta,names[0],work,True)
-    out(dict(experiment='turn_source',revision=meta.sha,sha256=sha,license='CC BY 4.0',source=repo,scope='publisher test subset, no speaker identifiers; not independent WordQuest acceptance'))
     rows=[]; n={False:0,True:0}; hashes=set()
-    for batch in pq.ParquetFile(p).iter_batches(batch_size=32,columns=['audio','language','endpoint_bool','synthetic']):
-        for r in batch.to_pylist():
-            if r['synthetic'] is not False or r['language'] not in ('en','en-US','en-GB','English') or r['endpoint_bool'] is None: continue
-            label=bool(r['endpoint_bool'])
-            if n[label]>=60: continue
-            data=r['audio']['bytes']
-            import hashlib
-            key=hashlib.sha256(data).hexdigest()
-            if key in hashes: continue
-            x,sr=sf.read(io.BytesIO(data),dtype='float32')
-            if x.ndim>1: x=x.mean(1)
-            if sr!=16000:
-                g=math.gcd(sr,16000); x=resample_poly(x,16000//g,sr//g)
-            if not len(x): continue
-            hashes.add(key);rows.append((x.astype('float32')[-128000:],label));n[label]+=1
+    from collections import Counter
+    for name in names[:4]:
+        p,sha=verified_file(repo,meta,name,work,True)
+        out(dict(experiment='turn_source',revision=meta.sha,sha256=sha,license='CC BY 4.0',source=repo,scope='publisher test subset, no speaker identifiers; not independent WordQuest acceptance'))
+        observed=Counter()
+        for batch in pq.ParquetFile(p).iter_batches(batch_size=32,columns=['audio','language','endpoint_bool','synthetic']):
+            for r in batch.to_pylist():
+                language=str(r['language']).lower().replace('_','-')
+                observed[(language,str(r['synthetic']))]+=1
+                if r['synthetic'] is not False or not (language=='en' or language.startswith('en-') or language=='english') or r['endpoint_bool'] is None: continue
+                label=bool(r['endpoint_bool'])
+                if n[label]>=60: continue
+                data=r['audio']['bytes']
+                import hashlib
+                key=hashlib.sha256(data).hexdigest()
+                if key in hashes: continue
+                x,sr=sf.read(io.BytesIO(data),dtype='float32')
+                if x.ndim>1: x=x.mean(1)
+                if sr!=16000:
+                    g=math.gcd(sr,16000); x=resample_poly(x,16000//g,sr//g)
+                if not len(x): continue
+                hashes.add(key);rows.append((x.astype('float32')[-128000:],label));n[label]+=1
+            if min(n.values())>=60: break
+        out(dict(experiment='turn_cohort_scan',source_shard=name,counts={str(k):v for k,v in observed.items()},complete=n[True],incomplete=n[False]))
         if min(n.values())>=60: break
-    if min(n.values())<10: raise ValueError('insufficient non-synthetic English records')
+    if min(n.values())<10: raise ValueError('insufficient non-synthetic English records after bounded four-shard scan')
     model='pipecat-ai/smart-turn-v3';m=api.model_info(model,files_metadata=True)
     assert license_is(m.card_data.license,'bsd-2-clause')
     extractor=WhisperFeatureExtractor(chunk_length=8)
