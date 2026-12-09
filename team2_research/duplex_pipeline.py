@@ -35,7 +35,7 @@ def fast_teacher():
     opts=[(t,score(rows[1],t)) for t in (.3,.5,.7,.9,.95)]
     ok=[(t,r) for t,r in opts if (r['precision'] or 0)>=.95 and r['unknown_accept']==0 and r['tp']>=5]
     t,r=max(ok or opts,key=lambda z:(z[1]['precision'] or 0,z[1]['recall']))
-    out(dict(experiment='duplex_lena_fast',fit=len(rows[0]),cal=len(rows[1]),dev=len(rows[2]),threshold=t,cal_gate=bool(ok),cal=r,dev=score(rows[2],t),train_seconds=elapsed,scope='authored requests; phrase families separated; no human teacher validation'))
+    out(dict(experiment='duplex_lena_fast',fit_records=len(rows[0]),cal_records=len(rows[1]),dev_records=len(rows[2]),threshold=t,cal_gate=bool(ok),cal=r,dev=score(rows[2],t),train_seconds=elapsed,scope='authored requests; phrase families separated; no human teacher validation'))
     # No fast path if calibration fails. Unknown/low-confidence route to clarification.
     def route(text):
         p=m.predict_proba([text])[0];k=m.classes_[p.argmax()]
