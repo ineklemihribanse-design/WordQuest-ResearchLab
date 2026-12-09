@@ -67,10 +67,12 @@ jobs:
               assert not m.private and not m.gated and lic in ("cc-by-4.0",["cc-by-4.0"])
               prefix="team1_public_sources/openended/"+m.sha+"/"
               from types import SimpleNamespace
-              def list_files(directory,suffix):
-                  return sorted([SimpleNamespace(rfilename=f.path,size=f.size,blob_id=f.blob_id,lfs=f.lfs) for f in src.list_repo_tree(source,repo_type="dataset",revision=m.sha,path_in_repo=directory,recursive=True) if hasattr(f,"blob_id") and f.path.endswith(suffix)],key=lambda f:f.rfilename)
-              audio=list_files("openended_data/wav",".wav")
-              meta=list_files("openended_data/csv",".csv")
+              # Root tree enumeration avoids assumptions about upstream directory spelling.
+              entries=[SimpleNamespace(rfilename=f.path,size=f.size,blob_id=f.blob_id,lfs=f.lfs) for f in src.list_repo_tree(source,repo_type="dataset",revision=m.sha,recursive=True) if hasattr(f,"blob_id")]
+              audio=sorted([f for f in entries if f.rfilename.lower().endswith(".wav")],key=lambda f:f.rfilename)
+              expected_meta={"gemini2_train.csv","gemini2_dev.csv","human_test.csv","meta_data.csv"}
+              meta=sorted([f for f in entries if PurePosixPath(f.rfilename).name in expected_meta],key=lambda f:f.rfilename)
+              assert {PurePosixPath(f.rfilename).name for f in meta}==expected_meta
               print("OPENENDED_TREE",json.dumps(dict(audio=len(audio),metadata=len(meta),size_known=sum(isinstance(f.size,int) and f.size>0 for f in audio+meta))),flush=True)
               assert len(audio)==9782 and len(meta)==4 and all(isinstance(f.size,int) and f.size>0 for f in audio+meta),"source_inventory_mismatch"
               assert len({PurePosixPath(f.rfilename).name for f in audio})==len(audio)
