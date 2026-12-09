@@ -1,0 +1,500 @@
+{
+  "schema": "duplex-lab-program-v1",
+  "scope": "80 deduplicated research objectives, not 80 independent training jobs",
+  "workflow_commit": "982469a891e0dfb70b3fef2456ba70a161de5ae1",
+  "previous_program": "source_registry_v2.json; superseded where overlapping",
+  "contract": "Voice diagnostic interface v1 unchanged; no release activation; no correction during active speech",
+  "gates": {
+    "first_audible_p95_ms": 1500,
+    "early_cut_max": 0.02,
+    "barge_in_recall_min": 0.98,
+    "physical_stop_ms": 120,
+    "l2_wer_max": 0.1,
+    "grammar_precision_min": 0.98,
+    "teacher_suitability_min": 0.95,
+    "voice_mos_min": 4.5
+  },
+  "note": "Queue lanes share metrics and data. Prior-policy fixtures are not real audio tests. Device/access/data/model/compute objectives remain blocked or need implementation.",
+  "objectives": [
+    {
+      "id": "IO-01",
+      "name": "Callback buffer sizing",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "IO-02",
+      "name": "Sample continuity",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "IO-03",
+      "name": "Oboe low-latency mode",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "IO-04",
+      "name": "AAudio exclusive/shared",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "IO-05",
+      "name": "Route changes",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "IO-06",
+      "name": "Hardware playback flush",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "IO-07",
+      "name": "Long-session thermal/RAM",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "IO-08",
+      "name": "Capture/playback clock drift",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "AEC-01",
+      "name": "Raw input baseline",
+      "track": "echo",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "AEC-02",
+      "name": "AEC3 baseline",
+      "track": "echo",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "AEC-03",
+      "name": "Logistic protection gate",
+      "track": "echo",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "AEC-04",
+      "name": "Gradient protection gate",
+      "track": "echo",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "AEC-05",
+      "name": "Changing echo path",
+      "track": "echo",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "AEC-06",
+      "name": "40/80 ms echo delay",
+      "track": "echo",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "AEC-07",
+      "name": "SER -5/+5 dB double talk",
+      "track": "echo",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "AEC-08",
+      "name": "DTLN-AEC",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "AEC-09",
+      "name": "RNNoise",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "AEC-10",
+      "name": "DeepFilterNet",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "AEC-11",
+      "name": "Android native AEC",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "AEC-12",
+      "name": "Real-room phoneme preservation",
+      "track": "data-device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "ASR-01",
+      "name": "Zipformer virtual packet arrival",
+      "track": "pipeline",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "ASR-02",
+      "name": "20 ms packets",
+      "track": "pipeline",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "ASR-03",
+      "name": "80 ms packets",
+      "track": "pipeline",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "ASR-04",
+      "name": "First partial and final timing",
+      "track": "pipeline",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "ASR-05",
+      "name": "Moonshine v2 streaming Tiny",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "ASR-06",
+      "name": "Moonshine v2 streaming Small",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "ASR-07",
+      "name": "Moonshine v2 streaming Medium",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "ASR-08",
+      "name": "Parakeet Realtime EOU",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "ASR-09",
+      "name": "Whisper learner verbatim secondary",
+      "track": "data",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "ASR-10",
+      "name": "Streaming partial revision stability",
+      "track": "pending-code",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "ASR-11",
+      "name": "L2 independent test",
+      "track": "data",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "ASR-12",
+      "name": "Conditional ASR LoRA",
+      "track": "data-compute",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "TURN-01",
+      "name": "Continuous point VAD",
+      "track": "continuous",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TURN-02",
+      "name": "Continuous GRU",
+      "track": "continuous",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TURN-03",
+      "name": "Continuous TCN",
+      "track": "continuous",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TURN-04",
+      "name": "Noise and onset ablation",
+      "track": "continuous",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TURN-05",
+      "name": "Acoustic logistic 2% early cut",
+      "track": "turn",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TURN-06",
+      "name": "Acoustic gradient 2% early cut",
+      "track": "turn",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TURN-07",
+      "name": "Lexical logistic",
+      "track": "turn",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TURN-08",
+      "name": "Lexical gradient",
+      "track": "turn",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TURN-09",
+      "name": "VAP two-channel training",
+      "track": "data-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "TURN-10",
+      "name": "Adaptive student pauses",
+      "track": "data",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "TURN-11",
+      "name": "Backchannel vs interruption",
+      "track": "data",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "TURN-12",
+      "name": "Independent future projection",
+      "track": "data",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "ROUTER-01",
+      "name": "Moonshine primary",
+      "track": "router",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "ROUTER-02",
+      "name": "Always Parakeet secondary",
+      "track": "router",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "ROUTER-03",
+      "name": "Logistic escalation",
+      "track": "router",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "ROUTER-04",
+      "name": "Gradient escalation",
+      "track": "router",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "ROUTER-05",
+      "name": "MLP escalation",
+      "track": "router",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "ROUTER-06",
+      "name": "35% budget",
+      "track": "router",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "LENA-01",
+      "name": "Fast intent unknown class",
+      "track": "teacher",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "LENA-02",
+      "name": "Fast template routing",
+      "track": "pipeline",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "LENA-03",
+      "name": "Qwen Q4 1 thread",
+      "track": "gguf",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "LENA-04",
+      "name": "Qwen Q4 2 threads",
+      "track": "gguf",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "LENA-05",
+      "name": "Qwen Q8 1 thread",
+      "track": "gguf",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "LENA-06",
+      "name": "Qwen Q8 2 threads",
+      "track": "gguf",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "LENA-07",
+      "name": "Gemma",
+      "track": "access",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LENA-08",
+      "name": "LiteRT-LM Android",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LENA-09",
+      "name": "RAG CEFR gold",
+      "track": "data",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LENA-10",
+      "name": "Conditional teacher LoRA",
+      "track": "data-compute",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "TTS-01",
+      "name": "Kokoro 1 thread",
+      "track": "threads",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TTS-02",
+      "name": "Kokoro 2 threads",
+      "track": "threads",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TTS-03",
+      "name": "Kokoro 4 threads",
+      "track": "threads",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TTS-04",
+      "name": "Pocket whole",
+      "track": "pocket",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TTS-05",
+      "name": "Pocket stream",
+      "track": "pocket",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TTS-06",
+      "name": "Pocket cancel",
+      "track": "pocket",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "TTS-07",
+      "name": "Piper",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "TTS-08",
+      "name": "Cached vs generated",
+      "track": "pipeline",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "DUPLEX-01",
+      "name": "Actual ASR/TTS CPU first buffer",
+      "track": "pipeline",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "DUPLEX-02",
+      "name": "Interruption rejects stale chunks",
+      "track": "pipeline",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "DUPLEX-03",
+      "name": "Virtual backlog",
+      "track": "pipeline",
+      "status": "implemented_pending_run"
+    },
+    {
+      "id": "DUPLEX-04",
+      "name": "Thinking and resumption",
+      "track": "prior-policy",
+      "status": "prior_policy_fixture_only"
+    },
+    {
+      "id": "DUPLEX-05",
+      "name": "Unknown transcript clarification",
+      "track": "prior-policy",
+      "status": "prior_policy_fixture_only"
+    },
+    {
+      "id": "DUPLEX-06",
+      "name": "Late generation cancellation",
+      "track": "prior-policy",
+      "status": "prior_policy_fixture_only"
+    },
+    {
+      "id": "DUPLEX-07",
+      "name": "Long logical conversation",
+      "track": "prior-policy",
+      "status": "prior_policy_fixture_only"
+    },
+    {
+      "id": "DUPLEX-08",
+      "name": "Offline guard",
+      "track": "prior-policy",
+      "status": "prior_policy_fixture_only"
+    },
+    {
+      "id": "DUPLEX-09",
+      "name": "Hardware first audible speech",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "DUPLEX-10",
+      "name": "Hardware duplex",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "DUPLEX-11",
+      "name": "Learner sessions teacher rating",
+      "track": "data-device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "DUPLEX-12",
+      "name": "Thermal and low RAM acceptance",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    }
+  ]
+}
