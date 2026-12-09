@@ -1,4 +1,4 @@
-name: Team2 private SpeechLab manifest permission preflight
+name: Team2 owner HF verified learner VAD and ASR research
 on:
   workflow_dispatch:
   push:
@@ -124,3 +124,35 @@ jobs:
               emit({'status':'FAILED_REDACTED','training_gate':'BLOCKED'})
               sys.exit(1)
           PY
+
+  train:
+    needs: preflight
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HOME: ${{ runner.temp }}/team2-owner-hf/cache
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install CPU dependencies without secret
+        run: python -m pip install numpy==1.26.4 pyarrow==18.1.0 soundfile==0.13.1 huggingface-hub==0.36.0 onnxruntime==1.20.1 webrtcvad-wheels==2.0.14 scipy==1.15.3 scikit-learn==1.7.2 faster-whisper==1.1.1
+      - name: Verify public-source train hash inside owner dataset then run bounded learner research
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python -u team2_research/owner_hf_learner_train.py --work "$RUNNER_TEMP/team2-owner-hf" 2>/dev/null
+      - name: Delete all local source data, feature bank and weights
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/team2-owner-hf"
