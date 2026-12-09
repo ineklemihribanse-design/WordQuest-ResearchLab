@@ -1,0 +1,134 @@
+name: Team1 independent CROTTC partial label and decoding audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-c-partial-decoding-public-20261209.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-c-partial-public
+  cancel-in-progress: false
+jobs:
+  c_model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      WANDB_MODE: disabled
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Pinned public dataset and research bundle
+        run: |
+          python -m pip install huggingface_hub==0.36.0
+          python - <<'PY'
+          from huggingface_hub import snapshot_download
+          snapshot_download("Haopeng/CROTTC-IF-l2-arctic",revision="9149e5107b3332b9aa3f5573f6328a4e312006ad",local_dir="crottc")
+          PY
+          curl -fL --retry 2 --max-time 240 'https://huggingface.co/datasets/mispeech/speechocean762/resolve/06385584fad212b26134c656fdd3ccf9f093f33e/data/train-00000-of-00001.parquet' -o train.parquet
+          echo 'b06fe00f49d2c02c7239677714c68502706e914e029bc01d8e8c6c52416326a7  train.parquet' | sha256sum -c -
+      - name: Install compatible CPU research dependencies
+        run: |
+          python -m pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install ctc_segmentation==1.7.4 huggingface_hub==0.36.0 HyperPyYAML==1.2.2 ruamel.yaml==0.18.10 wandb==0.21.1 librosa==0.11.0 matplotlib==3.10.6 numpy==1.26.4 speechbrain==1.0.3 transformers==4.57.0 flashlight-text==0.0.7 accelerate peft PyYAML pyarrow==18.1.0 soundfile==0.13.1
+      - name: Evaluate partially annotated utterances without forcing unknown gold
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+        run: |
+          cd crottc
+          python -u - <<'PY'
+          import collections,hashlib,io,json,math,re,time
+          import numpy as np,torch,pyarrow.parquet as pq,soundfile as sf
+          from custom_interface import from_pretrained
+          P=set("AA AE AH AO AW AY B CH D DH EH ER EY F G HH IH IY JH K L M N NG OW OY P R S SH T TH UH UW V W Y Z ZH".split())
+          def norm(v):return re.sub("[012]$","",v.upper()) if isinstance(v,str) else ""
+          def labels(words):
+              ref=[];truth=[]
+              for w in words:
+                  p=w["phones"];g=w["phones-accuracy"]
+                  if len(p)!=len(g):return None
+                  edits=collections.defaultdict(list)
+                  for e in w.get("mispronunciations") or []:
+                      if type(e.get("index")) is int:edits[e["index"]].append(e)
+                  for j,(phone,grade) in enumerate(zip(p,g)):
+                      a=norm(phone);b=None
+                      if a not in P:return None
+                      if isinstance(grade,(int,float)) and math.isfinite(grade):
+                          if 1.8<=grade<=2 and not edits[j]:b=a
+                          elif 0<=grade<.5 and len(edits[j])==1:
+                              e=edits[j][0];q=norm(e.get("pronounced-phone"))
+                              if norm(e.get("canonical-phone"))==a and q in P and q!=a:b=q
+                      ref.append(a);truth.append(b)
+              return (ref,truth) if 1<=len(ref)<=100 and any(t is not None for t in truth) else None
+          def dp(a,b):
+              t=np.zeros((len(a)+1,len(b)+1),int);t[:,0]=np.arange(len(a)+1);t[0]=np.arange(len(b)+1)
+              for i,x in enumerate(a,1):
+                  for j,y in enumerate(b,1):
+                      t[i,j]=min(t[i-1,j]+1,t[i,j-1]+1,t[i-1,j-1]+int(x!=y))
+              return t
+          def consensus(a,b):
+              n,m=len(a),len(b);f=dp(a,b);r=dp(a[::-1],b[::-1]);best=f[n,m]
+              out=[]
+              for i,x in enumerate(a):
+                  choices=set()
+                  for j in range(m+1):
+                      if f[i,j]+1+r[n-i-1,m-j]==best:choices.add(("deletion",None))
+                      if j<m and f[i,j]+int(x!=b[j])+r[n-i-1,m-j-1]==best:choices.add(("phone",b[j]))
+                  out.append(next(iter(choices)) if len(choices)==1 else ("ambiguous",None))
+              return out
+          assert consensus(["AA"],["AE"])==[("phone","AE")]
+          assert consensus(["T","T"],["T"])==[("ambiguous",None)]*2
+          # Partial labels, selection by speaker hash only. Keep all reference slots;
+          # uncertain human labels cannot earn a hit or a false positive.
+          rows=[]
+          for batch in pq.ParquetFile("../train.parquet").iter_batches(batch_size=32,columns=["speaker","age","audio","words"]):
+              for row in batch.to_pylist():
+                  if row["age"]<18:continue
+                  lab=labels(row["words"])
+                  if not lab:continue
+                  ref,truth=lab
+                  x,sr=sf.read(io.BytesIO(row["audio"]["bytes"]),dtype="float32")
+                  if sr!=16000 or x.ndim!=1 or not 8000<=len(x)<=160000 or not np.isfinite(x).all() or x.std()<1e-4:continue
+                  rows.append((str(row["speaker"]),row["audio"]["bytes"],ref,truth,sum(b is not None and a!=b for a,b in zip(ref,truth))))
+          speakers=sorted({r[0] for r in rows},key=lambda s:hashlib.sha256(("c-partial-v1:"+s).encode()).digest())
+          dev=set(speakers[:max(1,len(speakers)//3)])
+          selected=[r for r in rows if r[0] in dev];err=[r for r in selected if r[4]];clean=[r for r in selected if not r[4]]
+          rng=np.random.default_rng(762);rng.shuffle(err);rng.shuffle(clean);chosen=err[:60]+clean[:40]
+          print("C_COHORT",json.dumps(dict(clips=len(chosen),speakers=len({r[0] for r in chosen}),known_errors=sum(r[4] for r in chosen),unknown=sum(b is None for r in chosen for b in r[3]),error_enriched=True)),flush=True)
+          assert sum(r[4] for r in chosen)>=20
+          torch.set_num_threads(2)
+          model=from_pretrained(".",device="cpu",overrides=["ctc_decode_weight=0.99"])
+          def tokens(raw):
+              control={"SIL","<BLANK>","<BOS>","<EOS>","<PAD>"}
+              return [norm(t) if norm(t) in P else "UNKNOWN" for t in raw if t.upper() not in control]
+          def greedy(result):
+              ids=np.asarray(result["ctc_argmax_tokens"]).reshape(-1).tolist()
+              collapsed=[v for i,v in enumerate(ids) if i==0 or v!=ids[i-1]]
+              labels=model.label_encoder.decode_ndim(collapsed)
+              return tokens(labels)
+          metrics={k:collections.Counter() for k in ("beam","greedy")};times=[]
+          for i,(sp,blob,ref,truth,_) in enumerate(chosen):
+              x,sr=sf.read(io.BytesIO(blob),dtype="float32");sf.write("../sample.wav",x,sr,subtype="PCM_16")
+              t=time.perf_counter();res=model.transcribe_file("../sample.wav");times.append(time.perf_counter()-t)
+              seq=res["sequence_text"];assert len(seq)==1
+              for arm,hyp in [("beam",tokens(seq[0].split())),("greedy",greedy(res))]:
+                  c=metrics[arm];c["unknown_emissions"]+=hyp.count("UNKNOWN")
+                  for a,b,(kind,p) in zip(ref,truth,consensus(ref,hyp)):
+                      if b is None:c["masked"]+=1;continue
+                      error=a!=b;alert=kind=="phone" and p in P and a!=p
+                      c["errors"]+=error;c["clean"]+=not error;c["ambiguous"]+=kind=="ambiguous";c["deletion_prediction"]+=kind=="deletion"
+                      if alert and error and p==b:c["tp"]+=1
+                      elif error:c["fn"]+=1;c["fp"]+=alert
+                      elif alert:c["fp"]+=1;c["clean_fp"]+=1
+              if (i+1)%10==0:print("C_PROCESSED",i+1,flush=True)
+          for arm,c in metrics.items():
+              tp,fp,fn=c["tp"],c["fp"],c["fn"]
+              print("C_RESULT",json.dumps(dict(arm=arm,counts=dict(c),precision=tp/(tp+fp) if tp+fp else None,recall=tp/(tp+fn) if tp+fn else None,clean_far=c["clean_fp"]/c["clean"] if c["clean"] else None,mean_cpu_seconds=float(np.mean(times)),release_approved=False,scope="partial known substitutions only, CROTTC model not retrained, error-enriched read speech")),flush=True)
+          PY
+      - name: Cleanup
+        if: always()
+        run: rm -rf crottc train.parquet sample.wav
