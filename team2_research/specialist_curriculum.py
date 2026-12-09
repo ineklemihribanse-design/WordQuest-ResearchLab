@@ -107,6 +107,41 @@ def learning():
                 delta=(card.due-now).total_seconds()
                 fail+=int(delta<=0);intervals.append(delta/86400);reviews+=1;now=card.due
     out(dict(experiment='fsrs_scheduler_stress',reviews=reviews,invalid_intervals=fail,median_days=float(np.median(intervals)),scope='actual FSRS algorithm on simulated reviews; no human retention comparison'))
+def voice():
+    import tempfile,re,torch
+    from kokoro import KModel,KPipeline
+    from huggingface_hub import HfApi
+    from endpoint_voice_pilot import verified_file
+    from voice_real_pilot import license_is
+    torch.set_num_threads(1)
+    repo='hexgrad/Kokoro-82M';revision='f3ff3571791e39611d31c381e3a41a3af07b4987'
+    meta=HfApi(token=False).model_info(repo,revision=revision,files_metadata=True)
+    assert license_is(meta.card_data.license,'apache-2.0')
+    texts=['Good job! Let us try another example.','Take your time. What did you do yesterday?','The past tense of go is went. Can you use it in a sentence?','That is a good question. Let me explain the difference.']
+    with tempfile.TemporaryDirectory() as work:
+        p=pathlib.Path(work)
+        config,_=verified_file(repo,meta,'config.json',p);weights,h=verified_file(repo,meta,'kokoro-v1_0.pth',p)
+        model=KModel(repo_id=repo,config=config,model=weights).cpu().eval()
+        for lang,name in [('a','af_bella'),('b','bf_emma')]:
+            path,vh=verified_file(repo,meta,'voices/'+name+'.pt',p)
+            pack=torch.load(path,map_location='cpu',weights_only=True)
+            pipe=KPipeline(lang_code=lang,repo_id=repo,model=model,device='cpu')
+            with torch.inference_mode():list(pipe('Hello.',voice=pack,speed=1.0))
+            for mode in ('whole','clauses'):
+                times=[];dur=[];first=[];clipped=0
+                for text in texts:
+                    parts=[text] if mode=='whole' else [s.strip() for s in re.split(r'(?<=[.!?])\s+',text) if s.strip()]
+                    start=time.perf_counter();n=0
+                    with torch.inference_mode():
+                        for part in parts:
+                            for _,_,audio in pipe(part,voice=pack,speed=1.0):
+                                if n==0:first.append(time.perf_counter()-start)
+                                arr=audio.detach().cpu().numpy()
+                                assert np.isfinite(arr).all()
+                                n+=len(arr);clipped+=int((np.abs(arr)>=1).sum())
+                    assert n>0
+                    times.append(time.perf_counter()-start);dur.append(n/24000)
+                out(dict(experiment='kokoro_clause_latency',voice=name,mode=mode,model_sha256=h,voice_sha256=vh,clips=len(texts),first_p95_ms=float(np.percentile(first,95)*1000),rtf=sum(times)/sum(dur),clipped_samples=clipped,scope='warmed CPU, 4 authored prompts, no MOS or Android claim'))
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--track',choices=['grammar','teacher','learning'],required=True);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--track',choices=['grammar','teacher','learning','voice'],required=True);a=p.parse_args()
     globals()[a.track]();out(dict(status='COMPLETE_DEVELOPMENT_ONLY',release_eligible=False))
