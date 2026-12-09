@@ -1,0 +1,135 @@
+name: Team1 human-annotated lexical stress acoustic research
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-stress-human-abx.yml']
+permissions: {}
+jobs:
+  stress:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned acoustic dependencies
+        run: python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 praat-parselmouth==0.4.6 huggingface_hub==0.36.0 pyarrow==18.1.0 soundfile==0.13.1
+      - name: Learn stress placement from human labels on new natural speech
+        run: |
+          python -u - <<'PY'
+          # Sun et al. (2026), Prosodic ABX, https://huggingface.co/datasets/HaitongSUN/prosodic-abx
+          # CC BY 4.0. Human-annotated English lexical contrasts, not learner error labels.
+          import collections,hashlib,io,json
+          import numpy as np,pyarrow.parquet as pq,soundfile as sf,parselmouth
+          from huggingface_hub import HfApi,hf_hub_download
+          from scipy.signal import resample_poly,find_peaks
+          from scipy.ndimage import gaussian_filter1d
+          from sklearn.pipeline import make_pipeline
+          from sklearn.impute import SimpleImputer
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.ensemble import HistGradientBoostingClassifier
+          from sklearn.metrics import accuracy_score,balanced_accuracy_score,f1_score
+          repo="HaitongSUN/prosodic-abx"
+          info=HfApi().dataset_info(repo,files_metadata=True)
+          assert info.card_data.to_dict().get("license")=="cc-by-4.0"
+          name="english_stress/english_stress.parquet"
+          item=next(f for f in info.siblings if f.rfilename==name)
+          path=hf_hub_download(repo,name,repo_type="dataset",revision=info.sha)
+          h=hashlib.sha256()
+          with open(path,"rb") as f:
+              for b in iter(lambda:f.read(1024*1024),b""):h.update(b)
+          expected=getattr(item.lfs,"sha256",None)
+          if expected:assert expected==h.hexdigest()
+          print("STRESS_SOURCE",json.dumps(dict(revision=info.sha,sha256=h.hexdigest(),license="cc-by-4.0",natural=True)),flush=True)
+          def robust_delta(x):
+              x=np.asarray(x,dtype=float);ok=np.isfinite(x)
+              return x-np.median(x[ok]) if ok.any() else x
+          def extract(x,sr,lo,hi):
+              if sr!=16000:
+                  from math import gcd
+                  g=gcd(16000,sr);x=resample_poly(x,16000//g,sr//g)
+              if not(0<=lo<hi<=len(x)/16000+.001 and .18<=hi-lo<=2.):return None
+              snd=parselmouth.Sound(x,sampling_frequency=16000)
+              pitch=snd.to_pitch(time_step=.01,pitch_floor=65,pitch_ceiling=500)
+              hz=pitch.selected_array["frequency"];pt=pitch.xs()
+              hz=np.where(hz>0,12*np.log2(np.maximum(hz,1)),np.nan)
+              hz=robust_delta(hz)
+              ts=np.linspace(lo+.012,hi-.012,40)
+              pcm=np.pad(x,200)
+              centers=np.rint(ts*16000).astype(int);fr=pcm[centers[:,None]+np.arange(400)]
+              energy=10*np.log10(np.maximum(np.mean(fr**2,axis=1),1e-9));energy=robust_delta(energy)
+              p=np.array([hz[np.argmin(abs(pt-t))] for t in ts])
+              def med(v):
+                  v=np.asarray(v);return float(np.median(v[np.isfinite(v)])) if np.isfinite(v).any() else np.nan
+              bins=[];spectral=[]
+              for ix in np.array_split(np.arange(40),8):
+                  bins.extend([med(energy[ix]),med(p[ix]),np.isfinite(p[ix]).mean()])
+                  w=abs(np.fft.rfft(fr[ix]*np.hanning(400),512))**2
+                  spectral.extend([np.log((w[:,64:160].sum()+1e-8)/(w[:,4:64].sum()+1e-8)),np.log((w[:,160:].sum()+1e-8)/(w[:,4:64].sum()+1e-8))])
+              sm=gaussian_filter1d(energy,1.5)
+              peaks,_=find_peaks(sm,distance=9,prominence=1)
+              peaks=sorted(sorted(peaks,key=lambda j:sm[j],reverse=True)[:2])
+              relative=[np.nan]*5
+              if len(peaks)==2:
+                  a,b=peaks
+                  relative=[sm[a]-sm[b],med(p[max(0,a-3):a+4])-med(p[max(0,b-3):b+4]),a/39,b/39,(b-a)/39]
+              core=np.r_[bins,hi-lo,med(energy[:20])-med(energy[20:]),med(p[:20])-med(p[20:])]
+              return core,np.r_[core,relative],np.r_[core,relative,spectral],len(peaks)==2
+          rows=[];audit=collections.Counter();seen={}
+          pf=pq.ParquetFile(path)
+          assert pf.metadata.num_rows==598
+          for batch in pf.iter_batches(batch_size=12,columns=["audio","speaker","target","target_onset","target_offset","label","lexical_category"]):
+              for r in batch.to_pylist():
+                  audit["seen"]+=1
+                  if r["label"] not in (1,2):audit["unknown_label"]+=1;continue
+                  b=r["audio"]["bytes"];digest=hashlib.sha256(b).digest()
+                  if digest in seen:
+                      if seen[digest]!=r["speaker"]:raise ValueError("cross-speaker duplicate")
+                      audit["duplicate"]+=1;continue
+                  seen[digest]=r["speaker"]
+                  x,sr=sf.read(io.BytesIO(b),dtype="float32")
+                  if x.ndim!=1 or not np.isfinite(x).all():continue
+                  feat=extract(x,sr,r["target_onset"],r["target_offset"])
+                  if feat is None:continue
+                  rows.append((r["speaker"],r["target"],r["label"],r["lexical_category"],*feat[:3]))
+                  audit["two_nuclei_proxy"]+=feat[3]
+          S=np.asarray([r[0] for r in rows]);W=np.asarray([r[1] for r in rows]);Y=np.asarray([r[2] for r in rows]);Cat=np.asarray([r[3] for r in rows])
+          A=[np.stack([r[i] for r in rows]) for i in (4,5,6)]
+          def partition(vals):
+              u=sorted(set(vals),key=lambda x:hashlib.sha256(("stress-v1:"+x).encode()).digest())
+              return np.array([u.index(v)%3 for v in vals])
+          sg,wg=partition(S),partition(W)
+          assert len(set(S))>=3 and len(set(W))>=3 and len(set(Y))==2
+          print("STRESS_BANK",json.dumps(dict(audit=audit,rows=len(Y),speakers=len(set(S)),words=len(set(W)),labels={str(k):int((Y==k).sum()) for k in (1,2)},scope="human stress contrast labels, manually checked word boundaries; nuclei are proxies")),flush=True)
+          for scheme in ("speaker_holdout","speaker_and_word_holdout"):
+              preds={n:np.zeros(len(Y),dtype=int) for n in ("majority","category_baseline","temporal_lr","relative_nuclei_lr","spectral_relative_lr","spectral_relative_hgb")}
+              coverage=np.zeros(len(Y),int)
+              for i in range(3):
+                  for j in (range(3) if scheme=="speaker_and_word_holdout" else [None]):
+                      f=(sg!=i);v=(sg==i)
+                      if j is not None:f=f&(wg!=j);v=v&(wg==j)
+                      if not v.any():continue
+                      assert not(set(S[f])&set(S[v])) and len(set(Y[f]))==2
+                      if j is not None:assert not(set(W[f])&set(W[v]))
+                      coverage[v]+=1
+                      majority=int(np.argmax(np.bincount(Y[f])))
+                      preds["majority"][v]=majority
+                      for c in set(Cat[v]):
+                          q=f&(Cat==c)
+                          preds["category_baseline"][v&(Cat==c)]=int(np.argmax(np.bincount(Y[q]))) if q.any() else majority
+                      for name,z in zip(("temporal_lr","relative_nuclei_lr","spectral_relative_lr"),A):
+                          m=make_pipeline(SimpleImputer(strategy="median",add_indicator=True,keep_empty_features=True),StandardScaler(),LogisticRegression(C=.2,max_iter=200))
+                          m.fit(z[f],Y[f]);preds[name][v]=m.predict(z[v])
+                      m=HistGradientBoostingClassifier(max_iter=100,max_leaf_nodes=7,l2_regularization=4,random_state=762)
+                      m.fit(A[2][f],Y[f]);preds["spectral_relative_hgb"][v]=m.predict(A[2][v])
+              assert np.all(coverage==1)
+              for name,p in preds.items():
+                  print("STRESS_RESULT",json.dumps(dict(scheme=scheme,arm=name,rows=len(Y),accuracy=float(accuracy_score(Y,p)),balanced_accuracy=float(balanced_accuracy_score(Y,p)),macro_f1=float(f1_score(Y,p,average="macro")),release_approved=False)),flush=True)
+          PY
