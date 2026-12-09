@@ -139,7 +139,6 @@ jobs:
       HF_HUB_DISABLE_PROGRESS_BARS: '1'
       HF_HUB_DISABLE_XET: '1'
       HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
-      HF_HOME: ${{ runner.temp }}/team2-owner-hf/cache
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -152,7 +151,9 @@ jobs:
       - name: Verify public-source train hash inside owner dataset then run bounded learner research
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: python -u team2_research/owner_hf_learner_train.py --work "$RUNNER_TEMP/team2-owner-hf" 2>/dev/null
+        run: |
+          export HF_HOME="$RUNNER_TEMP/team2-owner-hf/cache"
+          python -u team2_research/owner_hf_learner_train.py --work "$RUNNER_TEMP/team2-owner-hf" 2>/dev/null
       - name: Delete all local source data, feature bank and weights
         if: always()
         run: rm -rf "$RUNNER_TEMP/team2-owner-hf"
