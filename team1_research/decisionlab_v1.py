@@ -19,6 +19,7 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.model_selection import GroupKFold
 from sklearn.metrics import average_precision_score,brier_score_loss,log_loss
 from b_subregion_rival import collect,Net,ATTR
+from decisionlab_score_audit import choose as exact_choose
 from learner_boundary_experts import PHONES,IDX
 DIRECTIONS=[("AE","EH"),("EH","AE"),("D","T"),("T","D")]
 def emit(tag,**obj):
@@ -86,17 +87,13 @@ def measure(score,pred,E,Y,S,t,expected=None,rival=None):
                 clean_far=float((alert&clean).sum()/max(1,clean.sum())),other_error_fp=int((alert&other).sum()),
                 clean=int(clean.sum()),events=int(truth.sum()),true_speakers=len(set(S[hit])))
 def thresholds(score,pred,E,Y,S,k=None,j=None):
-    eligible=np.ones(len(E),bool) if k is None else ((E==k)&(pred==j))
-    a=score[eligible];best=None;front=None
-    if not len(a):return best,front
-    ts=np.unique(np.r_[np.linspace(0,1,101),np.quantile(a,np.linspace(0,1,301))])
-    for t in ts:
-        m=measure(score,pred,E,Y,S,t,k,j);n=m["alerts"]
-        if n and m["clean_far"]<=.002 and (front is None or (m["tp"],-m["fp"])>(front[1]["tp"],-front[1]["fp"])):front=(float(t),m)
-        if n<20 or m["true_speakers"]<3 or m["precision"]<.95 or m["clean_far"]>=.01:continue
-        p=m["precision"];lo=(p+1.96**2/(2*n)-1.96*np.sqrt(p*(1-p)/n+1.96**2/(4*n*n)))/(1+1.96**2/n)
-        if lo>=.8 and (best is None or m["tp"]>best[1]["tp"]):best=(float(t),m)
-    return best,front
+    # Exact sorted threshold scan; no coarse quantile search or held selection.
+    if k is not None:
+        mask=E==k;score,pred,E,Y,S=[v[mask] for v in (score,pred,E,Y,S)]
+        truth=Y==j;score=np.where(pred==j,score,-np.inf)
+    else:truth=E!=Y
+    exact=truth&(pred==Y)
+    return exact_choose(score,exact,truth,E==Y,S,goal=.95,far=.002,min_alerts=20)
 def boot(score,pred,E,Y,S,t,k,j):
     # Cluster bootstrap descriptive only; six held speakers is too small for guarantees.
     rng=np.random.default_rng(762);speakers=np.unique(S);vals=[]
@@ -152,7 +149,10 @@ def main():
                        ("learned_hgb",HistGradientBoostingClassifier(max_iter=100,max_leaf_nodes=15,l2_regularization=5,random_state=762))]:
         model.fit(Fm,truth);arms[name]=model.predict_proba(M)[:,1]
     cp,dp=np.split(alt,[len(c)]);ci=np.arange(len(c));di=np.arange(len(c),len(c)+len(d))
-    for name,v in arms.items():
+    # Parallel score audit already compares nine basic rules. This extension
+    # reports only complementary rules, calibration and dedicated specialists.
+    for name in ("temperature_product","margin_times_detection","learned_hgb"):
+        v=arms[name]
         cs,ds=np.split(v,[len(c)])
         evaluate(name,cs,cp,ds,dp,E,Y,S,c,d)
         for a,b in DIRECTIONS:
