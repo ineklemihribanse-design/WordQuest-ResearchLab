@@ -38,7 +38,7 @@ def endpoint(work):
             for r in batch.to_pylist():
                 language=str(r['language']).lower().replace('_','-')
                 observed[(language,str(r['synthetic']))]+=1
-                if r['synthetic'] is not False or not (language=='en' or language.startswith('en-') or language=='english') or r['endpoint_bool'] is None: continue
+                if r['synthetic'] is not False or not (language in ('en','eng','english') or language.startswith('en-')) or r['endpoint_bool'] is None: continue
                 label=bool(r['endpoint_bool'])
                 if n[label]>=60: continue
                 data=r['audio']['bytes']
@@ -55,9 +55,10 @@ def endpoint(work):
         out(dict(experiment='turn_cohort_scan',source_shard=name,counts={str(k):v for k,v in observed.items()},complete=n[True],incomplete=n[False]))
         if min(n.values())>=60: break
     if min(n.values())<10: raise ValueError('insufficient non-synthetic English records after bounded four-shard scan')
-    model='pipecat-ai/smart-turn-v3';m=api.model_info(model,files_metadata=True)
+    model='pipecat-ai/smart-turn-v3';m=api.model_info(model,revision='f766f81d3cfdf7737ac64aad813d91bbfd56bf93',files_metadata=True)
     assert license_is(m.card_data.license,'bsd-2-clause')
     extractor=WhisperFeatureExtractor(chunk_length=8)
+    predictions=[]; timings=[]
     for name in ['smart-turn-v3.1-cpu.onnx','smart-turn-v3.2-cpu.onnx']:
         f,h=verified_file(model,m,name,work)
         opts=ort.SessionOptions();opts.intra_op_num_threads=1;opts.inter_op_num_threads=1
@@ -65,19 +66,26 @@ def endpoint(work):
         probs=[];times=[]
         for x,label in rows:
             t=time.perf_counter()
-            features=extractor(x,sampling_rate=16000,return_tensors='np',padding='max_length',max_length=128000,truncation=True,do_normalize=True).input_features.astype('float32')
+            features=extractor(np.pad(x,(max(0,128000-len(x)),0))[-128000:],sampling_rate=16000,return_tensors='np',padding='max_length',max_length=128000,truncation=True,do_normalize=True).input_features.astype('float32')
             v=float(sess.run(None,{'input_features':features})[0].item())
             if not 0<=v<=1: raise ValueError('invalid probability')
             probs.append(v);times.append(time.perf_counter()-t)
+        predictions.append(np.array(probs));timings.append(np.array(times))
         result=counts([label for _,label in rows],np.array(probs)>.5)
         out(dict(experiment='smart_turn',model=name,revision=m.sha,sha256=h,threshold=.5,clips=len(rows),metrics=result,early_cut_rate=result['far'],p95_cpu_ms=float(np.percentile(times,95)*1000),scope='publisher test; no threshold tuning or speaker-disjoint claim'))
+    result=counts([label for _,label in rows],(predictions[0]>.5)&(predictions[1]>.5))
+    out(dict(experiment='smart_turn_consensus',threshold=.5,clips=len(rows),metrics=result,early_cut_rate=result['far'],p95_cpu_ms=float(np.percentile(timings[0]+timings[1],95)*1000),scope='publisher test development only'))
 def voice(work):
     import torch
     from kokoro import KModel,KPipeline
     torch.set_num_threads(1)
     api=HfApi();repo='hexgrad/Kokoro-82M'
-    m=api.model_info(repo,revision='cddbcb284a842f5679b33f174250190463775a22',files_metadata=True)
+    m=api.model_info(repo,revision='main',files_metadata=True)
     assert license_is(m.card_data.license,'apache-2.0')
+    required=['config.json','kokoro-v1_0.pth']+['voices/'+v+'.pt' for v in ('af_heart','af_bella','bf_emma','bf_isabella')]
+    missing=set(required)-{x.rfilename for x in m.siblings}
+    if missing: raise ValueError('Missing verified model assets: '+str(sorted(missing)))
+    out(dict(experiment='kokoro_preflight',revision=m.sha,license='Apache-2.0',assets=len(required)))
     config,_=verified_file(repo,m,'config.json',work)
     weights,h=verified_file(repo,m,'kokoro-v1_0.pth',work)
     model=KModel(repo_id=repo,config=config,model=weights).cpu().eval()
