@@ -1,0 +1,145 @@
+name: Team1 localized word stress and vowel rhythm research
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-word-stress-public-20261209.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-word-stress-public
+  cancel-in-progress: false
+jobs:
+  word_stress:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 transformers==4.56.2 huggingface_hub==0.34.4 safetensors==0.6.2 praat-parselmouth==0.4.6 pyarrow==18.1.0 soundfile==0.13.1
+      - name: Pinned public adult-filtered training corpus
+        run: |
+          curl -fL --retry 2 --max-time 300 'https://huggingface.co/datasets/mispeech/speechocean762/resolve/06385584fad212b26134c656fdd3ccf9f093f33e/data/train-00000-of-00001.parquet' -o train.parquet
+          echo 'b06fe00f49d2c02c7239677714c68502706e914e029bc01d8e8c6c52416326a7  train.parquet' | sha256sum -c -
+      - name: Train stress score and low-score detection on localized vowel evidence
+        run: |
+          python -u - <<'PY'
+          import sys,hashlib,io,json,re,collections
+          import numpy as np, torch, parselmouth, pyarrow.parquet as pq,soundfile as sf
+          sys.path.insert(0,"team1_research")
+          from learner_boundary_experts import align,PHONES,IDX
+          from transformers import AutoFeatureExtractor,AutoModelForCTC
+          from huggingface_hub import snapshot_download
+          from sklearn.pipeline import make_pipeline
+          from sklearn.impute import SimpleImputer
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import Ridge,LogisticRegression
+          from sklearn.ensemble import HistGradientBoostingRegressor
+          from sklearn.metrics import average_precision_score
+          from scipy.stats import rankdata
+          torch.set_num_threads(2)
+          V=set("AA AE AH AO AW AY EH ER EY IH IY OW OY UH UW".split())
+          def norm(p):return re.sub("[012]$","",p.upper())
+          def word_targets(ws):
+              ref=[];words=[]
+              for w in ws:
+                  ps=w["phones"];begin=len(ref)
+                  if any(norm(p) not in IDX for p in ps):return None
+                  ref.extend(norm(p) for p in ps)
+                  v=[(begin+i,int(p[-1])) for i,p in enumerate(ps) if norm(p) in V and p[-1] in "012"]
+                  # Dictionary stress is a target only. Human word score is observed label.
+                  if len(v)>=2 and sum(s==1 for _,s in v)==1 and isinstance(w.get("stress"),(int,float)) and 0<=w["stress"]<=10:
+                      words.append((v,float(w["stress"])))
+              return (ref,words) if words and len(ref)<=100 else None
+          pool=collections.defaultdict(list)
+          for batch in pq.ParquetFile("train.parquet").iter_batches(batch_size=16,columns=["speaker","age","audio","words"]):
+              for r in batch.to_pylist():
+                  if r["age"]<18:continue
+                  lab=word_targets(r["words"])
+                  if not lab:continue
+                  blob=r["audio"]["bytes"]
+                  pool[str(r["speaker"])].append((hashlib.sha256(blob).hexdigest(),blob,lab))
+          order=sorted(pool,key=lambda s:hashlib.sha256(("word-stress-v1:"+s).encode()).digest())
+          n=len(order);part={s:0 if i<int(.6*n) else 1 if i<int(.8*n) else 2 for i,s in enumerate(order)}
+          chosen=[]
+          for s in order:
+              clips=sorted(pool[s],key=lambda z:z[0])
+              if part[s]==0:
+                  # Enrich only fit, retain deterministic natural selection on cal/dev.
+                  clips=sorted(clips,key=lambda z:(-sum(y<8 for _,y in z[2][1]),z[0]))
+              chosen.extend((s,b,l) for _,b,l in clips[:12])
+          print("STRESS_COHORT",json.dumps(dict(speakers=len(order),clips=len(chosen),partition_speakers=[sum(part[s]==j for s in order) for j in range(3)])),flush=True)
+          folder=snapshot_download("Peacockery/hubert-base-phoneme-en",revision="132c3327b3150dc081f14035e1d31adb6db5074a",allow_patterns=["config.json","model.safetensors","vocab.json","preprocessor_config.json","tokenizer_config.json","special_tokens_map.json"])
+          ex=AutoFeatureExtractor.from_pretrained(folder,local_files_only=True)
+          m=AutoModelForCTC.from_pretrained(folder,local_files_only=True,use_safetensors=True).eval()
+          vocab=json.load(open(folder+"/vocab.json"));ids={norm(p):i for p,i in vocab.items() if norm(p) in IDX};assert set(ids)==set(PHONES)
+          blank=m.config.pad_token_id;stride=1;receptive=1
+          for k,s in zip(m.config.conv_kernel,m.config.conv_stride):
+              receptive+=(k-1)*stride;stride*=s
+          X=[];Y=[];S=[];skips=collections.Counter()
+          for i,(sp,blob,(ref,words)) in enumerate(chosen):
+              x,sr=sf.read(io.BytesIO(blob),dtype="float32")
+              if sr!=16000 or x.ndim!=1 or not 8000<=len(x)<=240000 or x.std()<1e-4:skips["audio"]+=1;continue
+              with torch.inference_mode():lp=m(**ex(x,sampling_rate=16000,return_tensors="pt")).logits[0].log_softmax(-1).numpy()
+              spans=align(lp,[ids[p] for p in ref],blank)
+              if spans is None:skips["align"]+=1;continue
+              snd=parselmouth.Sound(x,sampling_frequency=sr);pitch=snd.to_pitch(time_step=.01,pitch_floor=60,pitch_ceiling=450)
+              times=pitch.xs();hz=pitch.selected_array["frequency"]
+              centers=(np.arange(len(lp))*stride+(receptive-1)/2)/16000
+              for vowels,y in words:
+                  values=[];stress=[]
+                  for j,st in vowels:
+                      ss=spans[j];lo=max(0,centers[ss[0]]-stride/32000);hi=min(len(x)/16000,centers[ss[-1]]+stride/32000)
+                      a=x[round(lo*16000):round(hi*16000)]
+                      if len(a)<160:break
+                      v=hz[(times>=lo)&(times<hi)&(hz>=60)&(hz<=450)]
+                      values.append([np.log(max(hi-lo,.001)),20*np.log10(max(np.sqrt(np.mean(a*a)),1e-6)),12*np.log2(np.median(v)) if len(v) else np.nan])
+                      stress.append(st)
+                  if len(values)!=len(vowels):skips["short_word"]+=1;continue
+                  z=np.array(values);target=np.array(stress)==1
+                  other=z[~target];primary=z[target][0]
+                  # Word-relative timing, loudness and pitch, not absolute speaker pitch.
+                  med=np.array([np.median(v[np.isfinite(v)]) if np.isfinite(v).any() else np.nan for v in other.T])
+                  contrast=primary-med
+                  ranges=np.array([np.ptp(v[np.isfinite(v)]) if np.isfinite(v).sum()>=2 else np.nan for v in z.T])
+                  X.append([len(values),int(np.flatnonzero(target)[0])/(len(values)-1),contrast[0],ranges[0],contrast[1],ranges[1],contrast[2],ranges[2]])
+                  Y.append(y);S.append(sp)
+              if (i+1)%50==0:print("STRESS_PROCESSED",i+1,len(Y),flush=True)
+          X=np.array(X);Y=np.array(Y);S=np.array(S);P=np.array([part[s] for s in S]);f,c,d=[np.flatnonzero(P==k) for k in range(3)]
+          assert min(map(len,(f,c,d)))>=30
+          print("STRESS_DATA",json.dumps(dict(words=list(map(len,(f,c,d))),low_scores=[int((Y[i]<8).sum()) for i in (f,c,d)],speakers=[len(set(S[i])) for i in (f,c,d)],skips=skips)),flush=True)
+          def metric(y,p):
+              p=np.clip(p,0,10)
+              return dict(mae=float(np.mean(abs(y-p))),pearson=float(np.corrcoef(y,p)[0,1]) if np.std(p)>1e-9 and np.std(y)>1e-9 else None,spearman=float(np.corrcoef(rankdata(y),rankdata(p))[0,1]) if np.std(p)>1e-9 and np.std(y)>1e-9 else None)
+          result=[]
+          for width,label in [(2,"dictionary_only"),(4,"duration"),(6,"duration_energy"),(8,"duration_energy_f0")]:
+              for name,model in [("ridge",make_pipeline(SimpleImputer(strategy="median",add_indicator=True),StandardScaler(),Ridge(alpha=10))),("hgb",HistGradientBoostingRegressor(max_iter=80,max_leaf_nodes=7,l2_regularization=5,random_state=762))]:
+                  model.fit(X[f,:width],Y[f])
+                  result.append(dict(arm=label+"_"+name,cal=metric(Y[c],model.predict(X[c,:width])),dev=metric(Y[d],model.predict(X[d,:width]))))
+          chosen=min(result,key=lambda a:a["cal"]["mae"])
+          print("STRESS_REGRESSION",json.dumps(dict(baseline=metric(Y[d],np.full(len(d),np.median(Y[f]))),selected=chosen,all=result)),flush=True)
+          low=Y<8
+          if all(len(np.unique(low[i]))==2 for i in (f,c,d)):
+              for width,label in [(2,"dictionary_only"),(8,"acoustic")]:
+                  model=make_pipeline(SimpleImputer(strategy="median",add_indicator=True),StandardScaler(),LogisticRegression(C=.2,class_weight="balanced",max_iter=300)).fit(X[f,:width],low[f])
+                  cp=model.predict_proba(X[c,:width])[:,1];dp=model.predict_proba(X[d,:width])[:,1]
+                  best=None
+                  for t in np.linspace(0,1,101):
+                      a=cp>=t;tp=int((a&low[c]).sum());fp=int((a&~low[c]).sum())
+                      if tp+fp>=20 and tp/(tp+fp)>=.9 and len(set(S[c][a]))>=3 and (best is None or tp>best[0]):best=(tp,float(t))
+                  a=dp>=(best[1] if best else np.inf);tp=int((a&low[d]).sum());fp=int((a&~low[d]).sum());fn=int((~a&low[d]).sum())
+                  print("STRESS_DETECT",json.dumps(dict(arm=label,threshold=best[1] if best else None,tp=tp,fp=fp,fn=fn,precision=tp/(tp+fp) if tp+fp else None,recall=tp/(tp+fn) if tp+fn else None,ap=float(average_precision_score(low[d],dp)),release_approved=False,scope="word rubric score only; forced CTC spans not manual, cannot identify which syllable was wrong")),flush=True)
+          PY
+      - name: Cleanup
+        if: always()
+        run: rm -f train.parquet
