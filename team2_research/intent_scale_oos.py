@@ -51,42 +51,51 @@ def clinc(work):
     out(dict(experiment='clinc_oos_coverage',fit=len(fit),cal=len(cal),dev=len(dev),fit_oos=sum(y=='oos' for _,y in fit),sha256=h))
     train(work,'clinc_oos_incremental',fit,cal,dev,(2048,8192,len(fit)))
 def massive(work):
-    import pyarrow.parquet as pq
+    # Official HF main contains a dataset script, not parquet data. Read the
+    # publisher's v1.1 tar stream directly without executing remote code.
+    import tarfile,urllib.request,re,yaml
     from huggingface_hub import HfApi,hf_hub_download
-    repo='AmazonScience/massive'
-    info=HfApi(token=False).dataset_info(repo,revision='main',files_metadata=True);rev=info.sha
-    import yaml,re
+    repo='AmazonScience/massive';info=HfApi(token=False).dataset_info(repo,revision='main',files_metadata=True);rev=info.sha
     assert re.fullmatch('[0-9a-f]{40}',rev or ''),'invalid revision'
     card=pathlib.Path(hf_hub_download(repo,'README.md',repo_type='dataset',revision=rev,token=False,cache_dir=work)).read_text()
-    front=card.split('---',2)
-    assert len(front)==3,'missing license front matter'
-    card_license=yaml.safe_load(front[1]).get('license')
-    assert license_is(card_license,'cc-by-4.0'),'unapproved source license'
-    out(dict(event='massive_preflight',revision=info.sha,license='CC BY 4.0'))
-    # English and German plus Turkish: generic multilingual intent, no learner claim.
-    langs=('en-US','de-DE','tr-TR')
-    groups={};seen_ids={};seen_text=set()
-    for split in ('train','validation','test'):
-        rows=[]
-        for lang in langs:
-            names={s.rfilename:s for s in info.siblings}
-            candidates=[lang+'/'+split+'/0000.parquet',lang+'/massive-'+split+'.parquet']
-            candidates.extend(sorted(n for n in names if n.startswith(lang+'/'+split+'-') and n.endswith('.parquet')))
-            name=next(n for n in candidates if n in names)
-            spec=names[name]
-            path=pathlib.Path(hf_hub_download(repo,name,repo_type='dataset',revision=rev,local_dir=work/'massive'))
-            if spec.lfs: assert digest(path)==spec.lfs.sha256
-            else:
-                payload=path.read_bytes();assert hashlib.sha1(('blob '+str(len(payload))+'\0').encode()+payload).hexdigest()==spec.blob_id
-            p=pq.ParquetFile(path)
-            for batch in p.iter_batches(batch_size=256,columns=['id','utt','intent']):
-                for row in batch.to_pylist():
+    front=card.split('---',2);assert len(front)==3
+    assert license_is(yaml.safe_load(front[1]).get('license'),'cc-by-4.0'),'unapproved source license'
+    url='https://amazon-massive-nlu-dataset.s3.amazonaws.com/amazon-massive-dataset-1.1.tar.gz'
+    script=pathlib.Path(hf_hub_download(repo,'massive.py',repo_type='dataset',revision=rev,token=False,cache_dir=work)).read_text()
+    assert url in script,'upstream archive changed'
+    archive=work/'massive-1.1.tar.gz';h=hashlib.sha256();total=0
+    with urllib.request.urlopen(url,timeout=90) as response,open(archive,'wb') as dest:
+        while True:
+            b=response.read(1048576)
+            if not b:break
+            total+=len(b);assert total<=512*1024*1024,'archive size budget'
+            dest.write(b);h.update(b)
+    out(dict(event='massive_preflight',revision=rev,license='CC BY 4.0',archive_version='1.1',archive_sha256=h.hexdigest(),archive_bytes=total,integrity='observed hash; no publisher checksum claimed'))
+    langs={'en-US','de-DE','tr-TR'};found=set()
+    groups={s:[] for s in ('train','validation','test')};seen_ids={}
+    with tarfile.open(archive,'r|gz') as tf:
+        for member in tf:
+            name=pathlib.PurePosixPath(member.name)
+            lang=name.stem
+            if not member.isfile() or name.suffix!='.jsonl' or lang not in langs:continue
+            assert lang not in found and member.size<=64*1024*1024,'duplicate or oversized locale'
+            found.add(lang)
+            with tf.extractfile(member) as stream:
+                for line in stream:
+                    if not line.strip():continue
+                    assert len(line)<=1048576
+                    row=json.loads(line);assert row['locale']==lang
+                    split={'train':'train','dev':'validation','test':'test'}[row['partition']]
                     ident=str(row['id']);old=seen_ids.setdefault(ident,split)
-                    if old!=split:raise ValueError('translation split overlap')
-                    rows.append((str(row['utt']),str(row['intent'])))
-            path.unlink(missing_ok=True)
-        groups[split]=dedup(rows,seen_text)
-    out(dict(experiment='massive_coverage',revision=rev,locales=list(langs),fit=len(groups['train']),cal=len(groups['validation']),dev=len(groups['test']),translation_group_guard=True))
+                    if old!=split:raise ValueError('translation group leakage')
+                    assert isinstance(row['utt'],str) and isinstance(row['intent'],str)
+                    groups[split].append((row['utt'],row['intent']))
+    assert found==langs,'missing locales'
+    archive.unlink()
+    seen=set()
+    for split in ('train','validation','test'):groups[split]=dedup(groups[split],seen)
+    assert all(len(v)>1000 for v in groups.values())
+    out(dict(experiment='massive_coverage',revision=rev,locales=sorted(langs),fit=len(groups['train']),cal=len(groups['validation']),dev=len(groups['test']),translation_group_guard=True))
     train(work,'massive_incremental',groups['train'],groups['validation'],groups['test'],(4096,16384,len(groups['train'])))
 class Test(unittest.TestCase):
     def test_dedup(self):
