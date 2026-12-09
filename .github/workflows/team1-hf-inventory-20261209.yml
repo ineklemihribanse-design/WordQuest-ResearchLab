@@ -1,0 +1,104 @@
+name: SpeechLab dataset inventory and bounded schema audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-hf-inventory-20261209.yml']
+permissions: {}
+concurrency:
+  group: team1-hf-inventory
+  cancel-in-progress: false
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install metadata readers (without credentials)
+        run: python -m pip install huggingface_hub==0.36.0 fsspec==2025.9.0 pyarrow==18.1.0
+      - name: Audit metadata and archive directories only
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+        run: |
+          python -u - <<'PY'
+          import os, sys, json, collections, re, zipfile, logging
+          from pathlib import PurePosixPath
+          from huggingface_hub import HfApi,HfFileSystem
+          import pyarrow.parquet as pq
+          logging.disable(logging.CRITICAL)
+          repo="ineklemihribanse-design/SpeechLab-Data"
+          token=os.environ.pop("HF_TOKEN","").strip()
+          if not token:
+              print("INVENTORY_STATUS: SECRET_MISSING");sys.exit(1)
+          known=set("cc-by-4.0 cc-by-3.0 cc0-1.0 cc-by-nc-4.0 cc-by-nc-sa-4.0 cc-by-sa-4.0 apache-2.0 mit other unknown".split())
+          def kind(name):
+              n=name.lower()
+              for suffix in (".tar.gz",".tar.bz2",".tar.xz",".parquet",".zip",".wav",".flac",".mp3",".m4a",".ogg",".jsonl",".json",".csv",".tsv",".textgrid",".txt",".md",".arrow",".npz",".npy",".safetensors",".pt",".pth",".pkl",".joblib",".gz"):
+                  if n.endswith(suffix):return suffix[1:]
+              return "other"
+          def license_class(v):
+              if isinstance(v,str) and v.lower() in known:return v.lower()
+              if isinstance(v,list):return sorted({license_class(x) for x in v if isinstance(x,str)})
+              return "unverified"
+          def safe_schema(names):
+              fields={str(x).lower().replace("-","_").replace(" ","_") for x in names}
+              aliases={
+                "audio":["audio","wav","waveform","pcm","audio_path","audio_file","path","file"],
+                "speaker":["speaker","speaker_id","client_id","spk","spk_id","participant_id"],
+                "session":["session","session_id"],
+                "reference":["text","sentence","transcript","reference","prompt","canonical","canonical_phones"],
+                "perceived":["actual","observed","perceived","observed_phones","actual_phones","pronounced_phone"],
+                "phoneme":["phone","phones","phoneme","phonemes","target_phone"],
+                "errors":["mispronunciations","error_type","errors","phone_errors","phones_accuracy","is_error"],
+                "boundaries":["start","end","start_sample","end_sample","start_time","end_time","intervals","segments"],
+                "scores":["accuracy","fluency","prosodic","stress","score","words"],
+                "split":["split","partition","subset"],
+                "source":["source","dataset","source_revision","license","consent","consent_scope"],
+              }
+              return {k:bool(fields.intersection(v)) for k,v in aliases.items()}
+          try:
+              api=HfApi(token=token)
+              info=api.dataset_info(repo,files_metadata=True)
+              rev=info.sha
+              assert re.fullmatch("[0-9a-f]{40}",rev or "")
+              card=info.card_data.to_dict() if info.card_data else {}
+              fs=HfFileSystem(token=token)
+              sib=sorted(info.siblings or [],key=lambda f:f.rfilename)
+              assert len(sib)<=2000
+              totals=collections.Counter()
+              counts=collections.Counter()
+              print("DATASET_SUMMARY",json.dumps(dict(private=bool(info.private),gated=bool(info.gated),license=license_class(card.get("license")),files=len(sib),bytes=sum(int(s.size or 0) for s in sib),size_unknown=sum(s.size is None for s in sib))),flush=True)
+              for f in sib:
+                  k=kind(f.rfilename);counts[k]+=1;totals[k]+=int(f.size or 0)
+              print("FILE_TYPES",json.dumps({k:dict(count=v,bytes=totals[k]) for k,v in counts.items()}),flush=True)
+              # No file names, row values, speaker identifiers or card text in public logs.
+              for i,f in enumerate(sib):
+                  k=kind(f.rfilename)
+                  if k not in ("zip","parquet"):continue
+                  result=dict(slot=i+1,kind=k,bytes=int(f.size or 0))
+                  try:
+                      p="datasets/"+repo+"@"+rev+"/"+f.rfilename
+                      with fs.open(p,"rb",block_size=1024*1024,cache_type="readahead") as obj:
+                          if k=="zip":
+                              with zipfile.ZipFile(obj) as z:
+                                  entries=z.infolist()
+                                  if len(entries)>300000:raise ValueError("entry limit")
+                                  c=collections.Counter(kind(e.filename) for e in entries if not e.is_dir())
+                                  result.update(entries=sum(c.values()),member_types=dict(c),uncompressed_bytes=sum(e.file_size for e in entries if not e.is_dir()),encrypted=sum(bool(e.flag_bits&1) for e in entries))
+                          else:
+                              pf=pq.ParquetFile(obj)
+                              result.update(rows=pf.metadata.num_rows,row_groups=pf.metadata.num_row_groups,columns=len(pf.schema_arrow.names),recognized_fields=safe_schema(pf.schema_arrow.names))
+                      result["status"]="ok"
+                  except Exception as exc:
+                      result["status"]="inspection_failed"
+                      result["category"]=type(exc).__name__ if type(exc).__name__ in {"ValueError","OSError","BadZipFile","ArrowInvalid","FileNotFoundError","PermissionError","HTTPError","TimeoutError"} else "other"
+                  print("FILE_AUDIT",json.dumps(result),flush=True)
+              print("INVENTORY_STATUS: COMPLETE_METADATA_ONLY")
+          except Exception:
+              print("INVENTORY_STATUS: FAILED_WITHOUT_DISCLOSURE")
+              sys.exit(1)
+          PY
