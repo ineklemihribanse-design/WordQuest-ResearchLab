@@ -1,0 +1,51 @@
+name: Team1 public 39 experts, alignment and crossfit fusion
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-learner-boundary-public-20261209.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-learner-boundary-public
+  cancel-in-progress: false
+jobs:
+  experts:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [spectral, paired]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned acoustic dependencies
+        run: python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2
+      - name: Label and feature checks
+        run: python team1_research/learner_boundary_experts.py --self-test
+      - name: Install CPU HuBERT only for paired experiment
+        if: matrix.mode == 'paired'
+        run: |
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install transformers==4.56.2 huggingface_hub==0.34.4 safetensors==0.6.2
+      - name: Fit real learner experts and evaluate matched windows
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = paired ]; then
+            python -u team1_research/learner_boundary_experts.py --work "$RUNNER_TEMP/l2pilot" --per-speaker 12 --hubert
+          else
+            python -u team1_research/learner_boundary_experts.py --work "$RUNNER_TEMP/l2pilot" --per-speaker 20
+          fi
+      - name: Delete noncommercial research data and models
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/l2pilot"
