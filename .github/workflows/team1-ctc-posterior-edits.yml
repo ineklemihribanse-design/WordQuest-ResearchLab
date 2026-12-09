@@ -1,0 +1,44 @@
+name: Team1 whole-sequence CTC posterior and independent encoder comparison
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-ctc-posterior-edits.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-ctc-posterior-edits
+  cancel-in-progress: false
+jobs:
+  edit:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        encoder: [hubert, wav2vec2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 230
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+      ENCODER: ${{ matrix.encoder }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU research dependencies
+        run: |
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 praat-parselmouth==0.4.6 transformers==4.56.2 huggingface_hub==0.36.0 safetensors==0.6.2
+          python -m py_compile team1_research/ctc_posterior_edits.py
+      - name: Compare whole-utterance edit likelihood on common reference inventory
+        run: python -u team1_research/ctc_posterior_edits.py --work "$RUNNER_TEMP/posterior-edits" --model "$ENCODER" --common
+      - name: Delete local corpus and features
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/posterior-edits"
