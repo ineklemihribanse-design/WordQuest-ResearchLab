@@ -15,7 +15,8 @@ def features():
 def dedup(rows,seen):
     result=[]
     for x,y in rows:
-        n=' '.join(tokens(x))
+        import unicodedata,re
+        n=' '.join(re.findall(r'\w+',unicodedata.normalize('NFKC',x).casefold(),flags=re.UNICODE))
         # Preserve non-Latin utterances rather than collapsing their text to empty.
         if not n:n=' '.join(x.casefold().split())
         if not n or n in seen:continue
@@ -52,18 +53,26 @@ def clinc(work):
 def massive(work):
     import pyarrow.parquet as pq
     from huggingface_hub import HfApi,hf_hub_download
-    repo='AmazonScience/massive';rev='cf8448dca459d700b8a250b270e57f6d1444bf3e'
-    info=HfApi().dataset_info(repo,revision=rev,files_metadata=True);assert info.sha==rev and license_is(info.card_data.license,'cc-by-4.0')
+    repo='AmazonScience/massive';rev='652cfbfc9b0c5bc87b7e8213127601725b2e6be5'
+    info=HfApi(token=False).dataset_info(repo,revision=rev,files_metadata=True)
+    card_license=getattr(info.card_data,'license',None)
+    tags=set(info.tags or [])
+    assert info.sha==rev and (license_is(card_license,'cc-by-4.0') or (card_license is None and {t for t in tags if t.startswith('license:')}=={'license:cc-by-4.0'}))
+    out(dict(event='massive_preflight',revision=info.sha,license='CC BY 4.0'))
     # English and German plus Turkish: generic multilingual intent, no learner claim.
     langs=('en-US','de-DE','tr-TR')
     groups={};seen_ids={};seen_text=set()
     for split in ('train','validation','test'):
         rows=[]
         for lang in langs:
-            name=lang+'/massive-'+split+'.parquet'
-            spec=next(s for s in info.siblings if s.rfilename==name)
+            names={s.rfilename:s for s in info.siblings}
+            candidates=[lang+'/'+split+'/0000.parquet',lang+'/massive-'+split+'.parquet']
+            name=next(n for n in candidates if n in names)
+            spec=names[name]
             path=pathlib.Path(hf_hub_download(repo,name,repo_type='dataset',revision=rev,local_dir=work/'massive'))
-            assert spec.lfs and digest(path)==spec.lfs.sha256
+            if spec.lfs: assert digest(path)==spec.lfs.sha256
+            else:
+                payload=path.read_bytes();assert hashlib.sha1(('blob '+str(len(payload))+'\0').encode()+payload).hexdigest()==spec.blob_id
             p=pq.ParquetFile(path)
             for batch in p.iter_batches(batch_size=256,columns=['id','utt','intent']):
                 for row in batch.to_pylist():
@@ -78,11 +87,12 @@ class Test(unittest.TestCase):
     def test_dedup(self):
         s=set();self.assertEqual(len(dedup([('Hello','a'),('hello','b')],s)),1);self.assertEqual(dedup([('HELLO','a')],s),[])
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--work',type=pathlib.Path,required=True);a=p.parse_args();a.work.mkdir(parents=True,exist_ok=True)
+    p=argparse.ArgumentParser();p.add_argument('--work',type=pathlib.Path,required=True);p.add_argument('--track',choices=['clinc','massive','both'],default='both');a=p.parse_args();a.work.mkdir(parents=True,exist_ok=True)
     if not unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(Test)).wasSuccessful():raise SystemExit(1)
     errors=0
     for name,fn in [('clinc',clinc),('massive',massive)]:
+        if a.track not in ('both',name):continue
         try:fn(a.work)
-        except Exception as e:out(dict(experiment=name,status='FAILED',error_type=type(e).__name__));errors+=1
+        except Exception as e:out(dict(experiment=name,status='FAILED',error_type=type(e).__name__,detail=str(e)[:300]));errors+=1
     out(dict(status='COMPLETE' if not errors else 'PARTIAL_FAILURE',release_eligible=False))
     raise SystemExit(bool(errors))
