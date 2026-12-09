@@ -1,4 +1,5 @@
 name: Team2 DuplexLab V2 automatic research
+# Retry after correcting aggregate report syntax; use new commit, not old run.
 on:
   workflow_dispatch:
   push:
