@@ -103,9 +103,38 @@ def speech(work,cfg):
     for kind,thresholds in [('webrtc',[.25,.5,.75]),('silero',[.3,.5,.7])]:
         t=max(thresholds,key=lambda z:vad_metrics(c,kind,z)['f1'] or 0)
         out(dict(experiment='vad_'+kind,threshold=t,cal=vad_metrics(c,kind,t),dev=vad_metrics(d,kind,t),by_snr={str(s):vad_metrics([r for r in d if r[0]==s],kind,t) for s in (None,0,10)},model_sha256=model_hash if kind=='silero' else None,scope='human read audio + synthetic white noise, weak region labels only'))
+    # Freeze all candidate thresholds using calibration speakers only.
+    from sklearn.linear_model import LogisticRegression
+    def feature_rows(rows):
+        return np.concatenate([np.column_stack([w,s,np.r_[0,w[:-1]],np.r_[0,s[:-1]]])[lab>=0] for _,lab,w,s in rows]),np.concatenate([lab[lab>=0] for _,lab,w,s in rows])
+    cx,cy=feature_rows(c); clf=LogisticRegression(max_iter=200,random_state=762).fit(cx,cy)
+    def predictions(w,s,kind,t):
+        if kind=='and': return (w>=.25)&(s>=t)
+        if kind=='hysteresis':
+            active=False; result=[]
+            for a,b in zip(w,s):
+                active=bool((b>=t and a>=.25) or b>=.7 or (active and (b>=t/2 or a>=.5)))
+                result.append(active)
+            return np.array(result)
+        if kind=='adaptive':
+            # Causal disagreement-sensitive confirmation, not oracle SNR.
+            return (s>=t)|((w>=.75)&(s>=t/2))
+        return clf.predict_proba(np.column_stack([w,s,np.r_[0,w[:-1]],np.r_[0,s[:-1]]]))[:,1]>=t
+    def hybrid_metrics(rows,kind,t):
+        ys=[];ps=[]
+        for _,lab,w,s in rows:
+            mask=lab>=0;ys.extend(lab[mask]);ps.extend(predictions(w,s,kind,t)[mask])
+        return counts(ys,ps)
+    for kind in ['and','hysteresis','adaptive','logistic']:
+        choices=[(t,hybrid_metrics(c,kind,t)) for t in (.2,.3,.4,.5,.6,.7,.8,.9)]
+        # Prefer low false-alert rate, then recall; report if none meet ceiling.
+        good=[(t,r) for t,r in choices if r['far']<=.05]
+        t,r=max(good or choices,key=lambda z:z[1]['f1'] or 0)
+        out(dict(experiment='vad_hybrid_'+kind,threshold=t,cal=r,cal_far_gate=bool(good),dev=hybrid_metrics(d,kind,t),by_snr={str(s):hybrid_metrics([row for row in d if row[0]==s],kind,t) for s in (None,0,10)},scope='same weak read-speech region development cohort; not frame gold or real-time device evidence'))
     for model_id in ['Systran/faster-whisper-tiny.en','Systran/faster-whisper-base.en']:
         try:
-            meta=api.model_info(model_id,files_metadata=True); assert license_is(meta.card_data.license,'mit')
+            revisions={'Systran/faster-whisper-tiny.en':'0d3d19a32d3338f10357c0889762bd8d64bbdeba','Systran/faster-whisper-base.en':'3d3d5dee26484f91867d81cb899cfcf72b96be6c'}
+            meta=api.model_info(model_id,revision=revisions[model_id],files_metadata=True); assert license_is(meta.card_data.license,'mit')
             revision=meta.sha
             folder=snapshot_download(model_id,revision=revision,allow_patterns=['config.json','model.bin','tokenizer.json','vocabulary.*','preprocessor_config.json'],cache_dir=work)
             spec=next(x for x in meta.siblings if x.rfilename=='model.bin'); h=digest(pathlib.Path(folder)/'model.bin')
@@ -124,12 +153,36 @@ def speech(work,cfg):
                     seg,_=m.transcribe(np.zeros(48000,dtype='float32'),language='en',beam_size=beam,condition_on_previous_text=False,temperature=0.0)
                     hallucination=bool(tokens(' '.join(s.text for s in seg)))
                     out(dict(experiment='asr',model=model_id,revision=revision,sha256=h,beam=beam,snr=snr,clips=len(dev),word_errors=errors,reference_words=total,read_transcript_wer=errors/total,empty=int(empty),silence_nonempty=hallucination,p95_ms=float(np.percentile(ts,95)*1000),rtf=sum(ts)/duration,scope='native read development only, not L2 spontaneous'))
+            # Hard negatives are synthetic, with known absence of speech.
+            rng=np.random.default_rng(764)
+            negatives=[np.zeros(48000,dtype='float32')]
+            for amp in (.001,.01,.05):
+                for _ in range(3):
+                    negatives.append((rng.normal(size=48000)*amp).astype('float32'))
+            for freq in (100,440,1000):
+                negatives.append((.03*np.sin(np.arange(48000)*2*np.pi*freq/16000)).astype('float32'))
+            for use_vad in (False,True):
+                false=words=0; times=[]
+                for y in negatives:
+                    start=time.perf_counter()
+                    seg,_=m.transcribe(y,language='en',beam_size=1,condition_on_previous_text=False,temperature=0.0,vad_filter=use_vad)
+                    hyp=tokens(' '.join(s.text for s in seg));false+=bool(hyp);words+=len(hyp);times.append(time.perf_counter()-start)
+                errors=total=empty=0; positives=[];rng=np.random.default_rng(764)
+                for x,ref,_ in dev:
+                    for snr in (None,10):
+                        y=x.copy()
+                        if snr is not None: y=np.clip(y+rng.normal(size=len(y)).astype('float32')*np.sqrt(np.mean(y*y)/10),-1,1)
+                        t=time.perf_counter()
+                        seg,_=m.transcribe(y,language='en',beam_size=1,condition_on_previous_text=False,temperature=0.0,vad_filter=use_vad)
+                        hyp=tokens(' '.join(s.text for s in seg));positives.append(time.perf_counter()-t)
+                        errors+=distance(ref,hyp);total+=len(ref);empty+=not hyp
+                out(dict(experiment='asr_silence_guard',model=model_id,vad_filter=use_vad,negative_cases=len(negatives),false_transcripts=int(false),false_words=words,positive_cases=len(positives),word_errors=errors,reference_words=total,wer=errors/total,empty=int(empty),p95_positive_ms=float(np.percentile(positives,95)*1000),scope='synthetic nonspeech and same native read development cohort; no echo/music or L2 claim'))
             del m
         except Exception as e:
             out(dict(experiment='asr',model=model_id,status='FAILED',error_type=type(e).__name__));raise
 def intent(work,cfg):
     from sklearn.feature_extraction.text import TfidfVectorizer
-    from sklearn.pipeline import make_pipeline
+    from sklearn.pipeline import make_pipeline, FeatureUnion
     from sklearn.linear_model import LogisticRegression
     from sklearn.metrics import f1_score
     root='https://raw.githubusercontent.com/clinc/oos-eval/'+cfg['clinc_revision']+'/'
@@ -153,8 +206,9 @@ def intent(work,cfg):
         known=np.array(y)!='oos';correct=known&(labels==np.array(y));tp=int((accepted&correct).sum());fp=int((accepted&~correct).sum());fn=int(known.sum())-tp
         return dict(known=int(known.sum()),unknown=int((~known).sum()),tp=tp,fp=fp,fn=fn,precision=tp/(tp+fp) if tp+fp else None,recall=tp/int(known.sum()),unknown_false_accept=int((accepted&~known).sum()),coverage=float(accepted.mean()),closed_macro_f1=float(f1_score(np.array(y)[known],labels[known],average='macro')))
     for seed in SEEDS:
-        for analyzer,ngrams in [('word',(1,2)),('char_wb',(3,5))]:
-            m=make_pipeline(TfidfVectorizer(analyzer=analyzer,ngram_range=ngrams,min_df=2,max_features=40000),LogisticRegression(max_iter=300,random_state=seed,C=10))
+        for analyzer,ngrams in [('word',(1,2)),('char_wb',(3,5)),('union',(1,2))]:
+            features=(FeatureUnion([('word',TfidfVectorizer(ngram_range=(1,2),min_df=2,max_features=40000)),('char',TfidfVectorizer(analyzer='char_wb',ngram_range=(3,5),min_df=2,max_features=40000))]) if analyzer=='union' else TfidfVectorizer(analyzer=analyzer,ngram_range=ngrams,min_df=2,max_features=40000))
+            m=make_pipeline(features,LogisticRegression(max_iter=300,random_state=seed,C=10))
             x,y=zip(*fit);start=time.monotonic();m.fit(x,y)
             candidates=[(t,eval_rows(cal,m,t)) for t in (.25,.4,.55,.7,.85,.95)]
             valid=[(t,r) for t,r in candidates if r['precision'] is not None and r['precision']>=.95 and r['tp']>=20]
