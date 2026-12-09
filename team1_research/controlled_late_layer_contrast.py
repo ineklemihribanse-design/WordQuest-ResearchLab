@@ -118,7 +118,7 @@ def metric(o,E,Y,S,idx,t):
     e=E[idx];y=Y[idx];a=(o[:,0]>=t)&(o[:,1]!=e);err=e!=y
     ok=a&err&(o[:,1]==y);tp=int(ok.sum());fp=int(a.sum())-tp;fn=int(err.sum())-tp
     return dict(tp=tp,fp=fp,fn=fn,precision=tp/(tp+fp) if tp+fp else None,recall=tp/(tp+fn) if tp+fn else None,clean_far=float((a&~err).sum()/max(1,(~err).sum())),true_speakers=len(set(S[idx][ok])))
-def report(mode+("_contrast" if contrast else "_multitask"),co,vo,E,Y,S,c,d):
+def report(mode,co,vo,E,Y,S,c,d):
     best=None;front=None
     for t in np.unique(np.r_[np.linspace(0,1,201),np.quantile(co[:,0],np.linspace(.5,1,201))]):
         m=metric(co,E,Y,S,c,t);n=m["tp"]+m["fp"]
@@ -155,7 +155,7 @@ def train(folder,mode,X,H,E,Y,S,parts,epochs,contrast):
             opt.zero_grad();loss.backward();torch.nn.utils.clip_grad_norm_(trainable,2.);opt.step();losses.append(float(loss.detach()));updates+=1
         print("ADAPT_EPOCH",json.dumps(dict(arm=mode,epoch=ep+1,updates=updates,loss=float(np.mean(losses)))),flush=True)
     co,_=scores(net,X,H,E,c);vo,_=scores(net,X,H,E,d)
-    report(mode,co,vo,E,Y,S,c,d)
+    report(mode+("_contrast" if contrast else "_multitask"),co,vo,E,Y,S,c,d)
     del net,opt
 def main():
     p=argparse.ArgumentParser();p.add_argument("--work",type=Path,required=True);p.add_argument("--modes",nargs="+",choices=["frozen","last2","last4","lora"],default=["frozen","last2"]);p.add_argument("--epochs",type=int,default=2);p.add_argument("--contrast",action="store_true");a=p.parse_args()
