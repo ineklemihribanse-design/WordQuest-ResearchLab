@@ -1,0 +1,37 @@
+name: Team1 DecisionLab complementary calibration and directional experts
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-decisionlab-specialists.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-decisionlab-specialists
+  cancel-in-progress: false
+jobs:
+  specialists:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies and mathematical tests
+        run: |
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 praat-parselmouth==0.4.6 transformers==4.56.2 huggingface_hub==0.36.0 safetensors==0.6.2
+          python -m py_compile team1_research/decisionlab_v1.py
+          python -c 'import sys;sys.path.insert(0,"team1_research");import decisionlab_v1 as m;m.selftest()'
+      - name: Compare complementary rules and clean vs rival vs other directional models
+        run: python -u team1_research/decisionlab_v1.py --work "$RUNNER_TEMP/decisionlab-specialists" --epochs 12
+      - name: Remove local audio, features and weights
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/decisionlab-specialists"
