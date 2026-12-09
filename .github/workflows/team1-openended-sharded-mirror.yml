@@ -1,0 +1,137 @@
+name: Team1 OpenEnded full speech mirror
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-openended-sharded-mirror.yml']
+permissions: {}
+concurrency:
+  group: team1-openended-mirror
+  cancel-in-progress: false
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned client
+        run: python -m pip install huggingface_hub==0.36.0
+      - name: Mirror original speech files in resumable checksummed shards
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_UPLOAD_TOKEN: ${{ secrets.HF_UPLOAD_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,sys,json,hashlib,logging,warnings,tempfile,tarfile,concurrent.futures,time
+          from pathlib import Path,PurePosixPath
+          from huggingface_hub import HfApi,hf_hub_download,CommitOperationAdd
+          logging.disable(logging.CRITICAL);warnings.filterwarnings("ignore")
+          source="yuwchen/OpenEnded";target="ineklemihribanse-design/SpeechLab-Data"
+          token=os.environ.pop("HF_UPLOAD_TOKEN","").strip() or os.environ.get("HF_TOKEN","").strip()
+          os.environ.pop("HF_TOKEN",None)
+          if not token:print("OPENENDED_MIRROR: SECRET_MISSING");sys.exit(1)
+          src=HfApi(token=False);dst=HfApi(token=token)
+          start=time.monotonic()
+          def sha(p):
+              h=hashlib.sha256()
+              with p.open("rb") as f:
+                  for b in iter(lambda:f.read(4*1024*1024),b""):h.update(b)
+              return h.hexdigest()
+          def status(e):return getattr(getattr(e,"response",None),"status_code",None)
+          def inventory():
+              m=dst.dataset_info(target,files_metadata=True)
+              assert m.private
+              return m,{f.rfilename:f for f in m.siblings}
+          def commit(ops,msg):
+              for _ in range(4):
+                  m,files=inventory()
+                  if any(op.path_in_repo in files for op in ops):raise ValueError("append collision")
+                  try:
+                      dst.create_commit(repo_id=target,repo_type="dataset",operations=ops,commit_message=msg,parent_commit=m.sha,token=token)
+                      return
+                  except Exception as e:
+                      if status(e) not in (409,412):raise
+              raise RuntimeError("concurrent conflict")
+          try:
+              assert dst.whoami(token=token).get("auth",{}).get("accessToken",{}).get("role")!="read"
+              inventory()
+              m=src.dataset_info(source,files_metadata=True)
+              lic=m.card_data.to_dict().get("license") if m.card_data else None
+              assert not m.private and not m.gated and lic in ("cc-by-4.0",["cc-by-4.0"])
+              prefix="team1_public_sources/openended/"+m.sha+"/"
+              audio=sorted([f for f in m.siblings if f.rfilename.startswith("openended_data/wav/") and f.rfilename.endswith(".wav")],key=lambda f:f.rfilename)
+              meta=sorted([f for f in m.siblings if f.rfilename.startswith("openended_data/csv/") and f.rfilename.endswith(".csv")],key=lambda f:f.rfilename)
+              assert len(audio)==9782 and len(meta)==4 and all(isinstance(f.size,int) and f.size>0 for f in audio+meta)
+              assert len({PurePosixPath(f.rfilename).name for f in audio})==len(audio)
+              assert all(".." not in PurePosixPath(f.rfilename).parts for f in audio+meta)
+              CAP=256*1024*1024;groups=[];g=[];n=0
+              for f in audio:
+                  if g and n+f.size>CAP:groups.append(g);g=[];n=0
+                  g.append(f);n+=f.size
+              if g:groups.append(g)
+              policy=dict(source=source,revision=m.sha,license="CC BY 4.0",license_url="https://creativecommons.org/licenses/by/4.0/",attribution="Yu-Wen Chen, Eric Zhou, Evelyn Ding, Tianyi Shen, Zhou Yu, Julia Hirschberg; OpenEnded (SLT 2026)",source_url="https://huggingface.co/datasets/yuwchen/OpenEnded",audio_count=len(audio),audio_bytes=sum(f.size for f in audio),shards=len(groups),modified=False,packaging="unmodified audio bytes in deterministic tar archives; original relative paths retained",split_policy="Use publisher CSV assignments; human_test is reserved, never fit. Train/dev overlap speakers: derive new speaker-disjoint calibration only from training records; ALM labels are weak labels, not gold. No model checkpoints copied.")
+              print("OPENENDED_INVENTORY",json.dumps({k:policy[k] for k in ("audio_count","audio_bytes","shards")}),flush=True)
+              def fetch(f,cache):
+                  p=Path(hf_hub_download(source,f.rfilename,repo_type="dataset",revision=m.sha,token=False,cache_dir=cache))
+                  assert p.stat().st_size==f.size
+                  actual=sha(p)
+                  if f.lfs:assert actual==f.lfs.sha256
+                  else:
+                      with p.open("rb") as h:raw=h.read()
+                      assert hashlib.sha1(("blob "+str(len(raw))+"\0").encode()+raw).hexdigest()==f.blob_id
+                  return p,actual
+              # Preserve original split metadata without opening or printing test labels.
+              with tempfile.TemporaryDirectory() as w:
+                  ops=[]
+                  _,existing=inventory()
+                  for f in meta:
+                      dest=prefix+f.rfilename
+                      if dest in existing:continue
+                      p,digest=fetch(f,w)
+                      ops.append(CommitOperationAdd(path_in_repo=dest,path_or_fileobj=str(p)))
+                  if prefix+"MIRROR_POLICY.json" not in existing:
+                      ops.append(CommitOperationAdd(path_in_repo=prefix+"MIRROR_POLICY.json",path_or_fileobj=json.dumps(policy,indent=2).encode()))
+                  if ops:commit(ops,"Append OpenEnded original split tables and attribution")
+              uploaded=0;count=0;total=0
+              for i,g in enumerate(groups):
+                  if time.monotonic()-start>310*60:
+                      print("OPENENDED_MIRROR: TIME_BUDGET_REACHED",flush=True);break
+                  name=prefix+f"audio-shards/part-{i:04d}.tar"
+                  prov=name+".provenance.json"
+                  _,existing=inventory()
+                  identity=hashlib.sha256(json.dumps([(f.rfilename,f.size,f.blob_id,getattr(f.lfs,"sha256",None)) for f in g],separators=(",",":")).encode()).hexdigest()
+                  if name in existing:
+                      assert prov in existing and existing[name].lfs
+                      # Verify resume record against source inventory and remote archive hash.
+                      with tempfile.TemporaryDirectory() as w:
+                          p=hf_hub_download(target,prov,repo_type="dataset",token=token,cache_dir=w)
+                          j=json.load(open(p))
+                      assert j["source_inventory_sha256"]==identity and j["archive_sha256"]==existing[name].lfs.sha256 and j["files"]==len(g)
+                  else:
+                      with tempfile.TemporaryDirectory() as w:
+                          root=Path(w);archive=root/"part.tar"
+                          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                              local=list(pool.map(lambda f:fetch(f,root/"source-cache"),g))
+                          with tarfile.open(archive,"w",format=tarfile.PAX_FORMAT) as tf:
+                              for f,(p,digest) in zip(g,local):
+                                  ti=tarfile.TarInfo(f.rfilename);ti.size=f.size;ti.mtime=0;ti.mode=0o644
+                                  with p.open("rb") as fp:tf.addfile(ti,fp)
+                          digest=sha(archive)
+                          record=dict(source=source,revision=m.sha,license="CC BY 4.0",source_inventory_sha256=identity,archive_sha256=digest,files=len(g),audio_bytes=sum(f.size for f in g),entries=[dict(path=f.rfilename,bytes=f.size,sha256=p[1]) for f,p in zip(g,local)])
+                          commit([CommitOperationAdd(path_in_repo=name,path_or_fileobj=str(archive)),CommitOperationAdd(path_in_repo=prov,path_or_fileobj=json.dumps(record,indent=2).encode())],"Append OpenEnded verified audio shard")
+                          _,after=inventory()
+                          assert after[name].lfs.sha256==digest and prov in after
+                      uploaded+=1
+                  count+=len(g);total+=sum(f.size for f in g)
+                  print("OPENENDED_PROGRESS",json.dumps(dict(verified_shards=i+1,total_shards=len(groups),new_shards=uploaded,verified_audio=count,verified_audio_bytes=total)),flush=True)
+              print("OPENENDED_MIRROR_RESULT",json.dumps(dict(complete=count==len(audio),verified_audio=count,total_audio=len(audio),verified_audio_bytes=total,new_shards=uploaded)),flush=True)
+          except Exception as e:
+              print("OPENENDED_MIRROR: FAILED_REDACTED", "HTTP",status(e),flush=True);sys.exit(1)
+          PY
