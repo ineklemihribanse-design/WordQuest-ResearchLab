@@ -1,0 +1,85 @@
+name: Team2 V3 noise and teacher voice quality follow-up
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-v3-quality.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team2-real-voice-pilot
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile team2_research/v3_*.py
+  research:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        track: [noise-mirror, noise-train, voice-pocket, voice-kokoro, teacher-q4, teacher-q8, teacher-large]
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install bounded CPU dependencies
+        run: |
+          python -m pip install huggingface-hub==0.36.0
+          if [ "${{ matrix.track }}" != noise-mirror ]; then
+            python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 soundfile==0.13.1
+          fi
+          case "${{ matrix.track }}" in
+            noise-train) python -m pip install onnxruntime==1.20.1 webrtcvad-wheels==2.0.14 ;;
+            voice-pocket)
+              python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+              python -m pip install sherpa-onnx==1.12.39 pocket-tts==3.2.0 ;;
+            voice-kokoro) python -m pip install sherpa-onnx==1.12.39 ;;
+            teacher-*) CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install llama-cpp-python==0.3.16 ;;
+          esac
+          python -m pip check
+      - name: Verify licensed ESC-10 subset and append training files
+        if: matrix.track == 'noise-mirror'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          export HF_HOME="$RUNNER_TEMP/team2-v3-quality/cache"
+          python -u team2_research/v3_esc10_noise.py --track mirror --work "$RUNNER_TEMP/team2-v3-quality" 2>/dev/null
+      - name: Run model benchmark
+        if: matrix.track != 'noise-mirror'
+        run: |
+          export HF_HOME="$RUNNER_TEMP/team2-v3-quality/cache"
+          work="$RUNNER_TEMP/team2-v3-quality"
+          case "${{ matrix.track }}" in
+            noise-train) python -u team2_research/v3_esc10_noise.py --track train --work "$work" ;;
+            voice-pocket) python -u team2_research/v3_voice_quality.py --track pocket --work "$work" ;;
+            voice-kokoro) python -u team2_research/v3_voice_quality.py --track kokoro --work "$work" ;;
+            teacher-q4) python -u team2_research/v3_teacher_quality.py --size 0.6B --quant Q4_0 --work "$work" ;;
+            teacher-q8) python -u team2_research/v3_teacher_quality.py --size 0.6B --quant Q8_0 --work "$work" ;;
+            teacher-large) python -u team2_research/v3_teacher_quality.py --size 1.7B --quant Q4_K_M --work "$work" ;;
+          esac
+      - name: Clean local research files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/team2-v3-quality"
