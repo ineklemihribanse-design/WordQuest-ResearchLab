@@ -1,0 +1,6 @@
+{
+  "librispeech_revision": "71cacbfb7e2354c4226d01e70d77d5fca3d04ba1",
+  "silero_url": "https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.1/src/silero_vad/data/silero_vad.onnx",
+  "silero_sha256": "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3",
+  "clinc_revision": "828f8093932c8fe6ca7936c3d2e52903b1c523de"
+}
