@@ -34,6 +34,8 @@ def download(url,path):
         while (block:=r.read(1048576)): f.write(block)
     return digest(path)
 def out(row): print(json.dumps(row,allow_nan=False),flush=True)
+def license_is(value, expected):
+    return value == expected or (isinstance(value,(list,tuple)) and list(value)==[expected])
 def speech(work,cfg):
     import pyarrow.parquet as pq
     import soundfile as sf
@@ -43,7 +45,8 @@ def speech(work,cfg):
     from faster_whisper import WhisperModel
     source='openslr/librispeech_asr';rev=cfg['librispeech_revision']
     api=HfApi(); info=api.dataset_info(source,revision=rev,files_metadata=True)
-    assert info.sha==rev and info.card_data.license=='cc-by-4.0'
+    out(dict(experiment='source_preflight',revision=info.sha,license=info.card_data.license))
+    assert info.sha==rev and license_is(info.card_data.license,'cc-by-4.0')
     name='clean/validation/0000.parquet'
     spec=next(x for x in info.siblings if x.rfilename==name)
     path=hf_hub_download(source,name,repo_type='dataset',revision=rev,cache_dir=work)
@@ -102,7 +105,7 @@ def speech(work,cfg):
         out(dict(experiment='vad_'+kind,threshold=t,cal=vad_metrics(c,kind,t),dev=vad_metrics(d,kind,t),by_snr={str(s):vad_metrics([r for r in d if r[0]==s],kind,t) for s in (None,0,10)},model_sha256=model_hash if kind=='silero' else None,scope='human read audio + synthetic white noise, weak region labels only'))
     for model_id in ['Systran/faster-whisper-tiny.en','Systran/faster-whisper-base.en']:
         try:
-            meta=api.model_info(model_id,files_metadata=True); assert meta.card_data.license=='mit'
+            meta=api.model_info(model_id,files_metadata=True); assert license_is(meta.card_data.license,'mit')
             revision=meta.sha
             folder=snapshot_download(model_id,revision=revision,allow_patterns=['config.json','model.bin','tokenizer.json','vocabulary.*','preprocessor_config.json'],cache_dir=work)
             spec=next(x for x in meta.siblings if x.rfilename=='model.bin'); h=digest(pathlib.Path(folder)/'model.bin')
@@ -159,6 +162,8 @@ def intent(work,cfg):
             t,r=max(valid,key=lambda z:z[1]['recall'])
             out(dict(experiment='intent',seed=seed,analyzer=analyzer,threshold=t,cal=r,dev=eval_rows(dev,m,t),runtime_s=time.monotonic()-start,scope='generic OOS robustness only, not WordQuest teacher acceptance'))
 class Test(unittest.TestCase):
+    def test_license(self):
+        self.assertTrue(license_is(['cc-by-4.0'],'cc-by-4.0')); self.assertFalse(license_is(['cc-by-nc-4.0'],'cc-by-4.0')); self.assertFalse(license_is(None,'cc-by-4.0'))
     def test_counts(self): self.assertEqual(counts([1,0,1],[1,1,0])['fn'],1)
     def test_empty(self): self.assertIsNone(counts([0],[0])['precision'])
     def test_distance(self): self.assertEqual(distance(tokens('he go'),tokens('he goes')),1)
