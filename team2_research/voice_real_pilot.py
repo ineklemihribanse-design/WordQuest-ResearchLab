@@ -239,6 +239,47 @@ def intent(work,cfg):
             if not valid: out(dict(experiment='intent',seed=seed,analyzer=analyzer,status='REJECTED_CAL',cal=candidates));continue
             t,r=max(valid,key=lambda z:z[1]['recall'])
             out(dict(experiment='intent',seed=seed,analyzer=analyzer,threshold=t,cal=r,dev=eval_rows(dev,m,t),runtime_s=time.monotonic()-start,scope='generic OOS robustness only, not WordQuest teacher acceptance'))
+    # Frozen semantic encoder, training only a small classifier on human text.
+    import torch
+    from huggingface_hub import HfApi,hf_hub_download
+    from transformers import AutoTokenizer,AutoModel
+    torch.set_num_threads(1)
+    repo='sentence-transformers/all-MiniLM-L6-v2'
+    meta=HfApi().model_info(repo,revision='b8903db39f65d93ae28d49a37c4f3fa90c5f94e0',files_metadata=True)
+    assert license_is(meta.card_data.license,'apache-2.0')
+    import hashlib
+    required=['config.json','model.safetensors','tokenizer.json','tokenizer_config.json','vocab.txt','special_tokens_map.json']
+    for name in required:
+        spec=next(x for x in meta.siblings if x.rfilename==name)
+        p=hf_hub_download(repo,name,revision=meta.sha,cache_dir=work)
+        if spec.lfs: assert digest(p)==spec.lfs.sha256
+        else:
+            data=pathlib.Path(p).read_bytes(); assert hashlib.sha1(('blob '+str(len(data))+'\0').encode()+data).hexdigest()==spec.blob_id
+    folder=str(pathlib.Path(p).parent)
+    tokenizer=AutoTokenizer.from_pretrained(folder,local_files_only=True,trust_remote_code=False)
+    encoder=AutoModel.from_pretrained(folder,local_files_only=True,trust_remote_code=False,use_safetensors=True).eval()
+    def embed(rows):
+        features=[]
+        with torch.inference_mode():
+            for i in range(0,len(rows),64):
+                batch=tokenizer([r[0] for r in rows[i:i+64]],return_tensors='pt',padding=True,truncation=True,max_length=64)
+                v=encoder(**batch).last_hidden_state;mask=batch['attention_mask'].unsqueeze(-1)
+                v=(v*mask).sum(1)/mask.sum(1).clamp(min=1)
+                features.append(torch.nn.functional.normalize(v,p=2,dim=1).numpy())
+        return np.concatenate(features)
+    train_x=embed(fit);cal_x=embed(cal);dev_x=embed(dev)
+    m=LogisticRegression(C=20,max_iter=300,random_state=762).fit(train_x,[y for _,y in fit])
+    def metrics(rows,x,t):
+        p=m.predict_proba(x);labels=m.classes_[p.argmax(1)];accepted=p.max(1)>=t
+        y=np.array([r[1] for r in rows]);known=y!='oos';correct=known&(labels==y)
+        tp=int((accepted&correct).sum());fp=int((accepted&~correct).sum())
+        return dict(tp=tp,fp=fp,fn=int(known.sum())-tp,precision=tp/(tp+fp) if tp+fp else None,recall=tp/int(known.sum()),unknown_false_accept=int((accepted&~known).sum()),coverage=float(accepted.mean()))
+    candidates=[(t,metrics(cal,cal_x,t)) for t in (.25,.4,.55,.7,.85,.95)]
+    valid=[(t,r) for t,r in candidates if (r['precision'] or 0)>=.95 and r['tp']>=20]
+    if valid:
+        t,r=max(valid,key=lambda z:z[1]['recall'])
+        out(dict(experiment='intent_semantic',revision=meta.sha,threshold=t,cal=r,dev=metrics(dev,dev_x,t),scope='CLINC150 generic human text, not learner-specific'))
+    else: out(dict(experiment='intent_semantic',revision=meta.sha,status='REJECTED_CAL',cal=candidates))
 class Test(unittest.TestCase):
     def test_license(self):
         self.assertTrue(license_is(['cc-by-4.0'],'cc-by-4.0')); self.assertFalse(license_is(['cc-by-nc-4.0'],'cc-by-4.0')); self.assertFalse(license_is(None,'cc-by-4.0'))
