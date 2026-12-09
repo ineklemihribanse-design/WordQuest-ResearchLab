@@ -22,7 +22,7 @@ jobs:
           python-version: '3.11'
       - name: Compile all V3 scripts and run state policy regression
         run: |
-          python -m py_compile team2_research/v3_source_mirror.py team2_research/intent_v3_targeted.py team2_research/predictive_turn_v3.py team2_research/real_conversation_vad_v3.py team2_research/duplex_v3_integrated.py
+          python -m py_compile team2_research/v3_source_mirror.py team2_research/intent_v3_targeted.py team2_research/predictive_turn_v3.py team2_research/real_conversation_vad_v3.py team2_research/duplex_v3_integrated.py team2_research/grammar_v3_robustness.py team2_research/voice_v3_quality.py team2_research/echo_v3_smooth.py team2_research/lena_v3_teacher_proxy.py
           python team2_research/live_policy_regression.py
   research:
     needs: preflight
@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        track: [mirror, intent, turn, real-vad, integrated]
+        track: [mirror, intent, turn, real-vad, integrated, echo, grammar, voice, teacher]
     env:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
@@ -55,11 +55,14 @@ jobs:
           else
             python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0 soundfile==0.13.1
             case "${{ matrix.track }}" in
-              intent|real-vad|integrated) python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu ;;
+              intent|real-vad|integrated|voice) python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu ;;
             esac
             case "${{ matrix.track }}" in
               intent) python -m pip install transformers==4.51.3 safetensors==0.5.3 ;;
               real-vad) python -m pip install onnxruntime==1.20.1 webrtcvad-wheels==2.0.14 ;;
+              echo) python -m pip install pywebrtc-audio==0.2.0 ;;
+              voice) python -m pip install sherpa-onnx==1.12.39 pocket-tts==3.2.0 ;;
+              teacher) CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install llama-cpp-python==0.3.16 ;;
               integrated)
                 python -m pip install sherpa-onnx==1.12.39 onnxruntime==1.20.1 transformers==4.48.3 pocket-tts==3.2.0
                 CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install llama-cpp-python==0.3.16 ;;
@@ -83,6 +86,10 @@ jobs:
             turn) python -u team2_research/predictive_turn_v3.py --work "$work" ;;
             real-vad) python -u team2_research/real_conversation_vad_v3.py --work "$work" ;;
             integrated) python -u team2_research/duplex_v3_integrated.py --work "$work" ;;
+            echo) python -u team2_research/echo_v3_smooth.py --work "$work" ;;
+            grammar) python -u team2_research/grammar_v3_robustness.py ;;
+            voice) python -u team2_research/voice_v3_quality.py --work "$work" ;;
+            teacher) python -u team2_research/lena_v3_teacher_proxy.py --work "$work" ;;
             *) exit 1 ;;
           esac
       - name: Delete temporary audio, weights and data
