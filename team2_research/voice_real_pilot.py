@@ -131,6 +131,7 @@ def speech(work,cfg):
         good=[(t,r) for t,r in choices if r['far']<=.05]
         t,r=max(good or choices,key=lambda z:z[1]['f1'] or 0)
         out(dict(experiment='vad_hybrid_'+kind,threshold=t,cal=r,cal_far_gate=bool(good),dev=hybrid_metrics(d,kind,t),by_snr={str(s):hybrid_metrics([row for row in d if row[0]==s],kind,t) for s in (None,0,10)},scope='same weak read-speech region development cohort; not frame gold or real-time device evidence'))
+    selection={}
     for model_id in ['Systran/faster-whisper-tiny.en','Systran/faster-whisper-base.en']:
         try:
             revisions={'Systran/faster-whisper-tiny.en':'0d3d19a32d3338f10357c0889762bd8d64bbdeba','Systran/faster-whisper-base.en':'3d3d5dee26484f91867d81cb899cfcf72b96be6c'}
@@ -177,9 +178,32 @@ def speech(work,cfg):
                         hyp=tokens(' '.join(s.text for s in seg));positives.append(time.perf_counter()-t)
                         errors+=distance(ref,hyp);total+=len(ref);empty+=not hyp
                 out(dict(experiment='asr_silence_guard',model=model_id,vad_filter=use_vad,negative_cases=len(negatives),false_transcripts=int(false),false_words=words,positive_cases=len(positives),word_errors=errors,reference_words=total,wer=errors/total,empty=int(empty),p95_positive_ms=float(np.percentile(positives,95)*1000),scope='synthetic nonspeech and same native read development cohort; no echo/music or L2 claim'))
+            selection[model_id]={}
+            for split,rows in [('cal',cal),('dev',dev)]:
+                estimates=[];rng=np.random.default_rng(765)
+                for x,ref,_ in rows:
+                    for snr in (None,10):
+                        y=x.copy()
+                        if snr is not None: y=np.clip(y+rng.normal(size=len(y)).astype('float32')*np.sqrt(np.mean(y*y)/10),-1,1)
+                        start=time.perf_counter()
+                        seg,_=m.transcribe(y,language='en',beam_size=1,condition_on_previous_text=False,temperature=0.0,vad_filter=True)
+                        parts=list(seg); hyp=tokens(' '.join(p.text for p in parts))
+                        estimates.append((distance(ref,hyp),len(ref),min((p.avg_logprob for p in parts),default=-100.),time.perf_counter()-start))
+                selection[model_id][split]=estimates
             del m
         except Exception as e:
             out(dict(experiment='asr',model=model_id,status='FAILED',error_type=type(e).__name__));raise
+    def cascade(split,threshold):
+        a=selection['Systran/faster-whisper-tiny.en'][split];b=selection['Systran/faster-whisper-base.en'][split]
+        total=errors=escalated=0;times=[]
+        for tiny,base in zip(a,b):
+            use_base=tiny[2]<threshold
+            total+=tiny[1];errors+=(base if use_base else tiny)[0];escalated+=use_base
+            times.append(tiny[3]+(base[3] if use_base else 0))
+        return dict(wer=errors/total,word_errors=errors,reference_words=total,escalated=escalated,clips=len(a),p95_serial_compute_ms=float(np.percentile(times,95)*1000))
+    candidates=[(t,cascade('cal',t)) for t in (-100.,-1.2,-.8,-.6,-.4,-.2,0.)]
+    threshold,metric=min(candidates,key=lambda z:(z[1]['wer']+.05*z[1]['escalated']/z[1]['clips'],z[1]['p95_serial_compute_ms']))
+    out(dict(experiment='asr_selective_cascade',threshold=threshold,cal=metric,dev=cascade('dev',threshold),scope='native read; serial compute estimate, not live streaming latency'))
 def intent(work,cfg):
     from sklearn.feature_extraction.text import TfidfVectorizer
     from sklearn.pipeline import make_pipeline, FeatureUnion
