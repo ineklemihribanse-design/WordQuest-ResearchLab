@@ -12,7 +12,19 @@ def model_assets(api,repo,work,names,license_text):
     assert 'LICENSE' in available,'missing license'
     lp=verify_file(api,repo,m,'LICENSE',work,'model')
     assert license_text.lower() in lp.read_text().lower(),'license mismatch'
-    files={n:verify_file(api,repo,m,n,work,'model') for n in names}
+    from huggingface_hub import snapshot_download
+    missing=set(names)-available
+    assert not missing,'missing assets: '+','.join(sorted(missing))
+    specs={x.rfilename:x for x in m.siblings}
+    assert all(isinstance(specs[n].size,int) for n in names),'unknown asset size'
+    assert sum(specs[n].size for n in names)<=4*1024**3,'model asset budget'
+    base=pathlib.Path(snapshot_download(repo,revision=m.sha,allow_patterns=names,token=False,cache_dir=work,max_workers=4))
+    files={n:base/n for n in names}
+    for n,p in files.items():
+        spec=specs[n]
+        if spec.lfs:assert digest(p)==spec.lfs.sha256,'LFS checksum: '+n
+        else:
+            b=p.read_bytes();assert hashlib.sha1(('blob '+str(len(b))+'\0').encode()+b).hexdigest()==spec.blob_id,'git blob checksum: '+n
     out(dict(event='model_preflight',repo=repo,revision=m.sha,bytes=sum(p.stat().st_size for p in files.values())))
     return m,files
 def cohort(work):
@@ -51,10 +63,14 @@ def asr(work,track):
         repo='csukuangfj/sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000'
         # Original source license checked independently; converted files verified by hash.
         origin=api.model_info('nvidia/parakeet-tdt_ctc-110m',files_metadata=True)
-        assert license_is(origin.card_data.license,'cc-by-4.0') or license_is(origin.card_data.license,'cc-by-nc-4.0') is False and license_is(origin.card_data.license,'apache-2.0'),'upstream license not approved'
+        assert license_is(origin.card_data.license,'cc-by-4.0'),'upstream license not approved'
         m=api.model_info(repo,revision='main',files_metadata=True)
         f={n:verify_file(api,repo,m,n,work,'model') for n in ('model.onnx','tokens.txt')}
         recognizer=so.OfflineRecognizer.from_nemo_ctc(model=str(f['model.onnx']),tokens=str(f['tokens.txt']),num_threads=1,provider='cpu')
+    # Verify actual constructor and a real utterance before the full cohort.
+    smoke=recognizer.create_stream();smoke.accept_waveform(16000,rows[0][0]);recognizer.decode_stream(smoke)
+    assert isinstance(smoke.result.text,str),'ASR result API mismatch'
+    out(dict(event='asr_smoke_ok',track=track,revision=m.sha))
     for snr in (None,10):
         errors=words=empty=0;lat=[];samples=0
         for i,(x,ref) in enumerate(rows):
@@ -76,7 +92,9 @@ def kokoro(work):
         base=f[file].parent
         cfg=so.OfflineTtsConfig(model=so.OfflineTtsModelConfig(kokoro=so.OfflineTtsKokoroModelConfig(model=str(f[file]),voices=str(f['voices.bin']),tokens=str(f['tokens.txt']),data_dir=str(base/'espeak-ng-data'),lexicon=str(f['lexicon-us-en.txt']),lang='en-us'),num_threads=1,provider='cpu'),max_num_sentences=1)
         assert cfg.validate()
-        tts=so.OfflineTts(cfg);tts.generate('Hello.',sid=0,speed=1.)
+        tts=so.OfflineTts(cfg);warm=tts.generate('Hello.',sid=0,speed=1.)
+        assert warm.sample_rate>0 and len(warm.samples)>0,'TTS smoke failed'
+        out(dict(event='tts_smoke_ok',mode=mode,revision=m.sha,sample_rate=warm.sample_rate))
         for chunk in ('whole','first_sentence'):
             lat=[];rtf=[];clipped=0
             for text in prompts:
@@ -97,7 +115,11 @@ def teacher(work,track):
     m=api.model_info(repo,revision='main',files_metadata=True);assert license_is(m.card_data.license,'apache-2.0')
     names=[s.rfilename for s in m.siblings if s.rfilename.endswith('.safetensors') or s.rfilename in ('config.json','generation_config.json','tokenizer.json','tokenizer_config.json','vocab.json','merges.txt','model.safetensors.index.json','chat_template.jinja')]
     f={n:verify_file(api,repo,m,n,work,'model') for n in names};base=f['config.json'].parent
-    torch.set_num_threads(1);tok=AutoTokenizer.from_pretrained(base,local_files_only=True);model=AutoModelForCausalLM.from_pretrained(base,local_files_only=True,torch_dtype=torch.float32).eval()
+    torch.set_num_threads(1);tok=AutoTokenizer.from_pretrained(base,local_files_only=True,trust_remote_code=False);model=AutoModelForCausalLM.from_pretrained(base,local_files_only=True,trust_remote_code=False,torch_dtype=torch.float32,use_safetensors=True,low_cpu_mem_usage=True).eval()
+    smoke=tok('Hello',return_tensors='pt')
+    with torch.inference_mode():result=model.generate(**smoke,do_sample=False,max_new_tokens=2,pad_token_id=tok.eos_token_id)
+    assert result.shape[1]>smoke.input_ids.shape[1],'teacher smoke failed'
+    out(dict(event='teacher_smoke_ok',model=repo,revision=m.sha))
     fixtures=[('A1','Explain the word book.',False),('A1','Ask me about my day.',False),('B1','Give one example of past tense.',False),('A2','I am still talking.',True),('A2','Can you repeat that?',False),('B2','I need an example of a conditional.',False)]
     for policy in ('prompt','hard_gate'):
         lat=[];wait_ok=0;short=0;n=0
