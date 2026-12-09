@@ -1,4 +1,4 @@
-name: Team2 large text intent research
+name: Team2 MASSIVE repair and live safety regression
 on:
   workflow_dispatch:
   push:
@@ -30,8 +30,10 @@ jobs:
           python-version: '3.11'
       - name: Install CPU dependencies
         run: python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0
-      - name: Train incremental intent experts
-        run: python -u team2_research/intent_scale_oos.py --work "$RUNNER_TEMP/team2-intent-scale"
+      - name: Run live dialogue safety regression
+        run: python -u team2_research/live_policy_regression.py
+      - name: Retry MASSIVE incremental intent training only
+        run: python -u team2_research/intent_scale_oos.py --track massive --work "$RUNNER_TEMP/team2-intent-scale"
       - name: Clean local checkpoints and source data
         if: always()
         run: rm -rf "$RUNNER_TEMP/team2-intent-scale"
