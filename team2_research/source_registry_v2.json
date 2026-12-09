@@ -1,0 +1,145 @@
+{
+  "schema": "wordquest-source-registry-v2",
+  "date": "2026-12-09",
+  "mode": "external_sources_first",
+  "notes": "Preserve original attribution, source revision, individual license/consent, split and SHA256. No private data or restricted recordings mirrored. No voice cloning. No sealed test use for training.",
+  "sources": [
+    {
+      "id": "facebook/voxpopuli",
+      "license": "CC0-1.0; dataset card also has other tag; EU Parliament legal notice",
+      "url": "https://huggingface.co/datasets/facebook/voxpopuli",
+      "use": "ASR, VAD, accent robustness; en_accented test only",
+      "status": "public_metadata_and_bounded_en_train_development"
+    },
+    {
+      "id": "edinburghcstr/ami",
+      "license": "CC BY 4.0",
+      "url": "https://huggingface.co/datasets/edinburghcstr/ami",
+      "use": "ASR, VAD, natural pauses; meeting and speaker groups",
+      "status": "public_metadata_and_bounded_ihm_train_development"
+    },
+    {
+      "id": "corypaik/musan",
+      "license": "mixed per recording; CC BY 4.0 collection",
+      "url": "https://huggingface.co/datasets/corypaik/musan",
+      "use": "AudioQuality, VAD hard negatives",
+      "status": "hold_per_record_license"
+    },
+    {
+      "id": "common_voice_spontaneous_en_5",
+      "license": "CC0",
+      "url": "https://mozilladatacollective.com/datasets?locale=en&q=Common+Voice+Spontaneous+Speech",
+      "use": "spontaneous ASR and turn behavior",
+      "status": "hold_access_terms"
+    },
+    {
+      "id": "aimpower_stuttered",
+      "license": "CC BY-SA 4.0",
+      "url": "https://mozilladatacollective.com/datasets?locale=en&q=AImpower",
+      "use": "hesitations, ASR, VAD",
+      "status": "hold_access_and_sharealike_review"
+    },
+    {
+      "id": "indolearner",
+      "license": "CC BY-SA 4.0",
+      "url": "https://mozilladatacollective.com/datasets?locale=en&q=IndoLearner",
+      "use": "L2 ASR and Team1 candidate",
+      "status": "hold_access_and_sharealike_review"
+    },
+    {
+      "id": "bahana",
+      "license": "CC BY-SA 4.0",
+      "url": "https://mozilladatacollective.com/datasets?locale=en&q=BAHANA",
+      "use": "L2 ASR and Team1 candidate",
+      "status": "hold_access_and_sharealike_review"
+    },
+    {
+      "id": "mexico_learners",
+      "license": "CC BY-SA 4.0; no speaker imitation",
+      "url": "https://mozilladatacollective.com/datasets/cmo29suhm00gjo2078rhmqn3p",
+      "use": "L2 ASR, no TTS cloning",
+      "status": "hold_access_and_sharealike_review"
+    },
+    {
+      "id": "aec_challenge",
+      "license": "verify each subset",
+      "url": "https://github.com/microsoft/AEC-Challenge",
+      "use": "AEC and double-talk",
+      "status": "hold_subset_license"
+    },
+    {
+      "id": "pipecat-ai/smart-turn-data-v3.2-train",
+      "license": "CC BY 4.0",
+      "url": "https://huggingface.co/datasets/pipecat-ai/smart-turn-data-v3.2-train",
+      "use": "endpoint training",
+      "status": "existing_pipeline"
+    },
+    {
+      "id": "AmazonScience/massive",
+      "license": "CC BY 4.0",
+      "url": "https://huggingface.co/datasets/AmazonScience/massive",
+      "use": "multilingual intent",
+      "status": "repair_metadata_revision"
+    },
+    {
+      "id": "mrpl2",
+      "license": "CC BY 4.0 declared; controlled access",
+      "url": "https://github.com/tweddan/MRPL2_Corpus",
+      "use": "Team1 pronunciation candidate only",
+      "status": "hold_access"
+    }
+  ],
+  "research_program": [
+    {
+      "motor": "AudioIO",
+      "count": 5,
+      "work": "capture buffers, sample continuity, routing, cancellation, long duplex device"
+    },
+    {
+      "motor": "AudioQuality",
+      "count": 8,
+      "work": "AEC3, hardware AEC, noise, double-talk, playback reference, changing rooms, phoneme preservation, CPU"
+    },
+    {
+      "motor": "VAD",
+      "count": 7,
+      "work": "real boundaries, silence, overlap, temporal GRU, TCN, calibrated hybrid, device latency"
+    },
+    {
+      "motor": "TurnManager",
+      "count": 7,
+      "work": "completion, hesitation, adaptive pause, lexical evidence, barge-in, stale state, endpoint latency"
+    },
+    {
+      "motor": "ASR",
+      "count": 8,
+      "work": "Whisper tiny/base, Moonshine, Zipformer, Parakeet EOU, streaming stability, L2 verbatim, conditional LoRA"
+    },
+    {
+      "motor": "IntentLab",
+      "count": 4,
+      "work": "MASSIVE, OOS, learner intents, semantic calibration"
+    },
+    {
+      "motor": "GrammarLab",
+      "count": 6,
+      "work": "12 types, hard negatives, rule specialists, compact GEC, exact edits, teacher gold"
+    },
+    {
+      "motor": "Lena Intelligence",
+      "count": 7,
+      "work": "Qwen3 0.6B/1.7B, compact Gemma, RAG, CEFR, constrained responses, conditional LoRA"
+    },
+    {
+      "motor": "LearningLab",
+      "count": 3,
+      "work": "FSRS, HLR, actual retention"
+    },
+    {
+      "motor": "VoiceLab",
+      "count": 5,
+      "work": "Kokoro FP32/INT8, chunking, warmup, naturalness, cancellation"
+    }
+  ],
+  "integration_scenarios": 12
+}
