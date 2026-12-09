@@ -28,6 +28,9 @@ def endpoint(work):
     assert license_is(meta.card_data.license,'cc-by-4.0')
     names=sorted(s.rfilename for s in meta.siblings if s.rfilename.endswith('.parquet'))
     if not names: raise ValueError('no data')
+    import os
+    cap=int(os.environ.get('TEAM2_ENDPOINT_PER_CLASS','60'))
+    if not 60<=cap<=500:raise ValueError('bounded endpoint cap')
     rows=[]; n={False:0,True:0}; hashes=set()
     from collections import Counter
     for name in names[:4]:
@@ -40,7 +43,7 @@ def endpoint(work):
                 observed[(language,str(r['synthetic']))]+=1
                 if r['synthetic'] is not False or not (language in ('en','eng','english') or language.startswith('en-')) or r['endpoint_bool'] is None: continue
                 label=bool(r['endpoint_bool'])
-                if n[label]>=60: continue
+                if n[label]>=cap: continue
                 data=r['audio']['bytes']
                 import hashlib
                 key=hashlib.sha256(data).hexdigest()
@@ -51,9 +54,10 @@ def endpoint(work):
                     g=math.gcd(sr,16000); x=resample_poly(x,16000//g,sr//g)
                 if not len(x): continue
                 hashes.add(key);rows.append((x.astype('float32')[-128000:],label));n[label]+=1
-            if min(n.values())>=60: break
+            if min(n.values())>=cap: break
         out(dict(experiment='turn_cohort_scan',source_shard=name,counts={str(k):v for k,v in observed.items()},complete=n[True],incomplete=n[False]))
-        if min(n.values())>=60: break
+        if min(n.values())>=cap: break
+    out(dict(experiment='turn_coverage',complete=n[True],incomplete=n[False],target_per_class=cap,hours=sum(len(x) for x,_ in rows)/57600000,scope='publisher test; no training or independent acceptance'))
     if min(n.values())<10: raise ValueError('insufficient non-synthetic English records after bounded four-shard scan')
     model='pipecat-ai/smart-turn-v3';m=api.model_info(model,revision='f766f81d3cfdf7737ac64aad813d91bbfd56bf93',files_metadata=True)
     assert license_is(m.card_data.license,'bsd-2-clause')
