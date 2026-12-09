@@ -1,0 +1,64 @@
+name: SpeechLab dataset read access check
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-hf-read-check-20261209.yml']
+permissions: {}
+jobs:
+  access:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check credential and dataset metadata without disclosure
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.error
+          token=os.environ.get("HF_TOKEN","").strip()
+          if not token:
+              print("HF_ACCESS: SECRET_MISSING")
+              raise SystemExit(1)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(path,method="GET"):
+              req=urllib.request.Request("https://huggingface.co"+path,headers={"Authorization":"Bearer "+token,"Accept":"application/json"},method=method)
+              try:
+                  with opener.open(req,timeout=25) as r:
+                      return r.status,r.read(2_000_001) if method=="GET" else b""
+              except urllib.error.HTTPError as e:
+                  return e.code,b""
+              except Exception:
+                  return 0,b""
+          status,_=get("/api/whoami-v2")
+          print("HF_TOKEN_AUTH_HTTP:",status)
+          if status!=200:raise SystemExit(1)
+          repo="ineklemihribanse-design/SpeechLab-Data"
+          status,body=get("/api/datasets/"+repo)
+          print("HF_DATASET_METADATA_HTTP:",status)
+          if status!=200:raise SystemExit(1)
+          try:
+              obj=json.loads(body)
+              rev=obj["sha"]
+              siblings=obj.get("siblings",[])
+              import re
+              from urllib.parse import quote
+              assert re.fullmatch(r"[0-9a-f]{40}",rev)
+              names=[x["rfilename"] for x in siblings if isinstance(x.get("rfilename"),str)]
+              files=[n for n in names if n.lower().endswith((".parquet",".zip",".tar.gz",".wav",".flac",".jsonl",".csv",".arrow",".npz"))]
+              print("HF_DATA_FILE_CANDIDATES:",len(files))
+              if not files:
+                  print("HF_ACCESS: METADATA_ONLY_NO_RECOGNIZED_DATA_FILES")
+                  raise SystemExit(0)
+              status,_=get("/datasets/"+repo+"/resolve/"+rev+"/"+quote(files[0],safe="/"),"HEAD")
+              print("HF_FILE_RESOLVE_HTTP:",status)
+              if status not in (200,301,302,303,307,308):raise SystemExit(1)
+              print("HF_ACCESS: AUTH_AND_RESOLVE_OK")
+          except SystemExit:raise
+          except Exception:
+              print("HF_ACCESS: METADATA_PARSE_FAILED")
+              raise SystemExit(1)
+          PY
