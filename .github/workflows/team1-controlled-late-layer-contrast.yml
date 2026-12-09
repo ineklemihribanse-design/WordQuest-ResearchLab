@@ -1,4 +1,4 @@
-name: Team1 controlled late-layer contrastive adaptation
+name: Team1 controlled late-layer contrastive adaptation (syntax repaired)
 on:
   workflow_dispatch:
   push:
@@ -35,6 +35,7 @@ jobs:
           python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 praat-parselmouth==0.4.6 transformers==4.56.2 huggingface_hub==0.36.0 safetensors==0.6.2
           python -m py_compile team1_research/controlled_late_layer_contrast.py
+          python -c 'import sys; sys.path.insert(0,"team1_research"); import controlled_late_layer_contrast'
       - name: Train matched objective on larger learner cohort
         run: |
           set -euo pipefail
