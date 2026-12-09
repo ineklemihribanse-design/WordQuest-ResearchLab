@@ -1,0 +1,101 @@
+name: Team2 V3 critical bottleneck experiments
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-v3-critical.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team2-real-voice-pilot
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Syntax and policy checks
+        run: |
+          python -m py_compile team2_research/v3_*.py
+          python team2_research/live_policy_regression.py
+  research:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        track: [catalog, real-dual-channel, intent, deep-chain]
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install bounded CPU dependencies
+        run: |
+          python -m pip install huggingface-hub==0.36.0
+          if [ "${{ matrix.track }}" != catalog ]; then
+            python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 soundfile==0.13.1
+          fi
+          case "${{ matrix.track }}" in
+            real-dual-channel) python -m pip install webrtcvad-wheels==2.0.14 ;;
+            intent|deep-chain)
+              python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+              python -m pip install transformers==4.51.3 safetensors==0.5.3 sentencepiece==0.2.0
+              ;;
+          esac
+          if [ "${{ matrix.track }}" = deep-chain ]; then
+            python -m pip install sherpa-onnx==1.12.39 onnxruntime==1.20.1 pocket-tts==3.2.0
+            CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install llama-cpp-python==0.3.16
+          fi
+          python -m pip check
+      - name: Import and actual API checks
+        if: matrix.track != 'catalog'
+        run: |
+          python - "${{ matrix.track }}" <<'PY'
+          import sys,importlib
+          track=sys.argv[1]
+          modules={'real-dual-channel':['soundfile','webrtcvad'],'intent':['torch','transformers','sentencepiece'],'deep-chain':['torch','pocket_tts','llama_cpp','sherpa_onnx','onnxruntime','transformers']}
+          for name in modules[track]:importlib.import_module(name)
+          if track=='deep-chain':
+              from pocket_tts import TTSModel
+              assert callable(TTSModel.generate_audio_stream)
+          print('V3_PREFLIGHT_OK',track)
+          PY
+      - name: Transfer licensed open sample to private HF dataset
+        if: matrix.track == 'catalog'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          export HF_HOME="$RUNNER_TEMP/team2-v3/cache"
+          python -u team2_research/v3_datahive_sync.py 2>/dev/null
+      - name: Run real dual-channel or intent or deep-chain experiment
+        if: matrix.track != 'catalog'
+        run: |
+          export HF_HOME="$RUNNER_TEMP/team2-v3/cache"
+          work="$RUNNER_TEMP/team2-v3"
+          case "${{ matrix.track }}" in
+            real-dual-channel) python -u team2_research/v3_real_dual_channel.py --work "$work" 2>/dev/null ;;
+            intent) python -u team2_research/v3_intent.py --work "$work" ;;
+            deep-chain) python -u team2_research/v3_deep_chain.py --work "$work" ;;
+          esac
+      - name: Remove local data and model files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/team2-v3"
