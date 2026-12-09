@@ -1,0 +1,32 @@
+name: Team1 rare phoneme support and targeted learner training
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-rare-support-20261209.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-rare-support
+  cancel-in-progress: false
+jobs:
+  rare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2
+      - name: Compare fit-only rare enrichment with fixed calibration and development
+        run: python -u team1_research/rare_support.py --work "$RUNNER_TEMP/rare"
+      - name: Discard research corpus
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/rare"
