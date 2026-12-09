@@ -1,0 +1,126 @@
+name: Team2 audited selective repair queue
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-audited-repair.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: team2-real-voice-pilot
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    outputs:
+      tracks: ${{ steps.select.outputs.tracks }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Compile audited research scripts
+        run: |
+          python -m py_compile team2_research/intent_scale_oos.py team2_research/temporal_vad_queue.py team2_research/model_upgrade_queue.py team2_research/specialist_upgrade_queue.py team2_research/streaming_zipformer_queue.py
+          python -u team2_research/live_policy_regression.py
+      - name: Select only corrected and unsuccessful previous tracks
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json,os,urllib.request
+          repo=os.environ['GITHUB_REPOSITORY']
+          assert repo=='ineklemihribanse-design/WordQuest-ResearchLab'
+          req=urllib.request.Request('https://api.github.com/repos/'+repo+'/actions/runs/48399963600/jobs?per_page=100',headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
+          with urllib.request.urlopen(req,timeout=30) as r:data=json.load(r)
+          jobs=data['jobs']
+          assert len(jobs)==10 and all(j['status']=='completed' for j in jobs),'previous queue not complete'
+          allowed={'temporal','zipformer','moonshine','parakeet','kokoro','grammar','qwen-small','qwen-large','integration','aec'}
+          selected={'massive','temporal','grammar'}
+          for j in jobs:
+              name=j['name'];assert name.startswith('upgrade (') and name.endswith(')')
+              track=name[9:-1];assert track in allowed
+              if j['conclusion']!='success':selected.add(track)
+          tracks=sorted(selected)
+          print(json.dumps({'previous_jobs':len(jobs),'selected':tracks,'successful_unchanged_jobs_not_repeated':True}))
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('tracks='+json.dumps(tracks,separators=(',',':'))+'\n')
+          PY
+  repair:
+    needs: preflight
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        track: ${{ fromJSON(needs.preflight.outputs.tracks) }}
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install exact CPU packages
+        run: |
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0 soundfile==0.13.1 PyYAML==6.0.2
+          case "${{ matrix.track }}" in
+            temporal)
+              python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+              python -m pip install onnxruntime==1.20.1 webrtcvad-wheels==2.0.14 ;;
+            aec) python -m pip install pywebrtc-audio==0.2.0 ;;
+            zipformer|moonshine|parakeet|kokoro) python -m pip install sherpa-onnx==1.12.39 ;;
+            qwen-small|qwen-large)
+              python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+              python -m pip install transformers==4.51.3 safetensors==0.5.3 accelerate==1.6.0 ;;
+          esac
+          python -m pip check
+      - name: Verify imports and installed inference API before downloading large assets
+        run: |
+          python - "${{ matrix.track }}" <<'PY'
+          import sys,importlib
+          track=sys.argv[1]
+          modules={'temporal':['torch','onnxruntime','webrtcvad'],'aec':['pywebrtc_audio'],'zipformer':['sherpa_onnx'],'moonshine':['sherpa_onnx'],'parakeet':['sherpa_onnx'],'kokoro':['sherpa_onnx'],'qwen-small':['torch','transformers','accelerate'],'qwen-large':['torch','transformers','accelerate']}
+          for name in modules.get(track,[]):importlib.import_module(name)
+          if track in ('zipformer','moonshine','parakeet','kokoro'):
+              import sherpa_onnx as so
+              if track=='zipformer':assert callable(so.OnlineRecognizer.from_transducer)
+              elif track=='moonshine':assert callable(so.OfflineRecognizer.from_moonshine)
+              elif track=='parakeet':assert callable(so.OfflineRecognizer.from_nemo_ctc)
+              else:assert callable(so.OfflineTts) and callable(so.OfflineTtsKokoroModelConfig)
+          if track.startswith('qwen'):
+              from transformers import Qwen3ForCausalLM
+          print('DEPENDENCY_API_PREFLIGHT_OK',track)
+          PY
+      - name: Execute corrected research
+        run: |
+          export HF_HOME="$RUNNER_TEMP/team2-repair/hf-cache"
+          work="$RUNNER_TEMP/team2-repair"
+          case "${{ matrix.track }}" in
+            massive) python -u team2_research/intent_scale_oos.py --track massive --work "$work" ;;
+            temporal) python -u team2_research/temporal_vad_queue.py --work "$work" ;;
+            zipformer) python -u team2_research/streaming_zipformer_queue.py --work "$work" ;;
+            moonshine|parakeet|kokoro) python -u team2_research/model_upgrade_queue.py --track "${{ matrix.track }}" --work "$work" ;;
+            qwen-small) python -u team2_research/model_upgrade_queue.py --track 0.6B --work "$work" ;;
+            qwen-large) python -u team2_research/model_upgrade_queue.py --track 1.7B --work "$work" ;;
+            aec|grammar|integration) python -u team2_research/specialist_upgrade_queue.py --track "${{ matrix.track }}" --work "$work" ;;
+            *) exit 1 ;;
+          esac
+      - name: Clean ephemeral model and data files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/team2-repair"
