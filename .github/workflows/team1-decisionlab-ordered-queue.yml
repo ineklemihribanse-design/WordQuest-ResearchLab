@@ -1,0 +1,124 @@
+name: Team1 DecisionLab ordered follow-through
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-decisionlab-ordered-queue.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: team1-decisionlab-ordered-follow-through
+  cancel-in-progress: false
+jobs:
+  prior:
+    name: 00 - Wait for already launched DecisionLab experiments
+    runs-on: ubuntu-24.04
+    timeout-minutes: 165
+    steps:
+      - name: Observe existing runs without starting duplicates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          python -u - <<'PY'
+          import os,json,time,urllib.request,urllib.error
+          runs=[48408976593,48409274611,48409339376,48409637840]
+          token=os.environ.pop("GH_TOKEN")
+          repo=os.environ["REPO"]
+          deadline=time.monotonic()+150*60
+          done={}
+          while len(done)<len(runs):
+              if time.monotonic()>deadline:raise TimeoutError("Prior run wait exceeded bounded budget; resume with a new workflow dispatch")
+              for rid in runs:
+                  if rid in done:continue
+                  req=urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs/{rid}",headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"})
+                  try:
+                      with urllib.request.urlopen(req,timeout=30) as response:r=json.load(response)
+                  except urllib.error.HTTPError as e:
+                      if e.code in (429,500,502,503,504):continue
+                      raise RuntimeError("Cannot verify prior run: HTTP "+str(e.code)) from None
+                  if r["status"]=="completed":
+                      done[rid]=r["conclusion"]
+                      print("PRIOR_TERMINAL",json.dumps(dict(run=rid,conclusion=done[rid])),flush=True)
+              if len(done)<len(runs):time.sleep(60)
+          print("PRIOR_SUMMARY",json.dumps(done),flush=True)
+          # Follow-through experiments have their own data and mathematical
+          # preflight, so a failed prior research comparison is not a dependency
+          # of these independent experiments. Never treat it as successful.
+          PY
+  all39:
+    name: 01 - All 39 phones and pooled decision calibration
+    needs: prior
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned dependencies and test statistical contract
+        run: |
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 praat-parselmouth==0.4.6 transformers==4.56.2 huggingface_hub==0.36.0 safetensors==0.6.2
+          python -m py_compile team1_research/decisionlab_all39_queue.py
+          python -c 'import sys;sys.path.insert(0,"team1_research");import decisionlab_all39_queue as m;m.selftest()'
+      - name: Execute shared 39-phone model and risk feasibility experiments
+        run: python -u team1_research/decisionlab_all39_queue.py --work "$RUNNER_TEMP/decision-all39" --epochs 12
+      - name: Remove local research data and weights
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/decision-all39"
+  abc:
+    name: 02 - Independent C retrieval and A/B/C fusion
+    needs: [prior, all39]
+    if: ${{ always() && needs.prior.result == 'success' && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned dependencies and verify retrieval contract
+        run: |
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 praat-parselmouth==0.4.6 transformers==4.56.2 huggingface_hub==0.36.0 safetensors==0.6.2 faiss-cpu==1.10.0
+          python -m py_compile team1_research/decisionlab_abc_retrieval.py
+          python -c 'import sys;sys.path.insert(0,"team1_research");import decisionlab_abc_retrieval as m;m.selftest()'
+      - name: Execute independent C retrieval and speaker-crossfit fusion
+        run: python -u team1_research/decisionlab_abc_retrieval.py --work "$RUNNER_TEMP/decision-abc" --cap 36
+      - name: Remove local research data and weights
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/decision-abc"
+  report:
+    name: 03 - Record terminal job states and blocked acceptance gates
+    needs: [prior, all39, abc]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PRIOR: ${{ needs.prior.result }}
+      ALL39: ${{ needs.all39.result }}
+      ABC: ${{ needs.abc.result }}
+    steps:
+      - name: Publish honest aggregate status
+        run: |
+          printf '## DecisionLab ordered research queue\n\n' >> "$GITHUB_STEP_SUMMARY"
+          printf 'Prior-run observation: %s\n\nAll-39 and risk: %s\n\nA/B/C fusion: %s\n\n' "$PRIOR" "$ALL39" "$ABC" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Development only. Successful execution is not acceptance. Independent learner test, validated real-device evaluation, full OTTC and deployment license review remain unresolved. No automatic release or APK build.\n' >> "$GITHUB_STEP_SUMMARY"
+          test "$PRIOR" = success && test "$ALL39" = success && test "$ABC" = success
