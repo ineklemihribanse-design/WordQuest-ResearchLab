@@ -1,0 +1,208 @@
+name: SpeechLab Fusion V2 - resume ten rankers from verified saved shards
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-fusion-v2-rank-recovery.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  rank:
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        arm: [group-softmax, raw-logit, temporal, canerr, lora, physical, hard-negative, full-fusion, phone-graph, edit-specialist]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ARM: ${{ matrix.arm }}
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 48244088733
+          github-token: ${{ github.token }}
+          pattern: fusion-v2-bank-*
+          path: shards
+          merge-multiple: false
+      - run: python -m pip install numpy scipy scikit-learn joblib safetensors
+      - run: python -m pip install 'torch==2.7.1' --index-url https://download.pytorch.org/whl/cpu
+      - name: Train groupwise ranker against explicit no-error alternative
+        run: |
+          python - <<'PY'
+          import os,json,joblib,math,copy
+          from pathlib import Path
+          from collections import Counter,defaultdict
+          import numpy as np
+          import torch
+          from torch import nn
+          from torch.nn import functional as F
+          from sklearn.feature_extraction import DictVectorizer
+          from sklearn.preprocessing import StandardScaler
+          from safetensors.torch import save_file
+          torch.set_num_threads(2);torch.manual_seed(762);rng=np.random.default_rng(762)
+          from scipy import sparse
+          arm=os.environ["ARM"]
+          paths=sorted(Path("shards").glob("*/fusion-bank-shard.joblib"))
+          assert len(paths)==9, f"expected 9 complete shards, got {len(paths)}"
+          manifest=[json.loads(p.with_name("fusion-bank-shard.json").read_text()) for p in paths]
+          assert len({(m["part"],m["index"]) for m in manifest})==9
+          assert all(m["source_sha"]=="8adb54d4f0c3ac386211b272f4f2af3830505cf3" for m in manifest)
+          assert len({m["aux_hash"] for m in manifest})==1
+          counts=manifest[0]["counts"];inventory=manifest[0]["inventory"]
+          assert all(m["counts"]==counts and m["inventory"]==inventory for m in manifest)
+          for part,total in (("fit",4),("calibration",2),("development",3)):
+              ms=[m for m in manifest if m["part"]==part]
+              assert {m["index"] for m in ms}==set(range(total)) and all(m["total"]==total for m in ms)
+              ids=[i for m in ms for i in m["selected_ids"]]
+              assert sorted(ids)==list(range(counts[part])),(part,len(ids),counts[part])
+          print("FUSION_SHARDS_VALIDATED",json.dumps(counts),flush=True)
+          base={"kind","expected","alternative","previous","next","gap","pos","aligned"}
+          def included(name):
+              k=name.split('=',1)[0]
+              common=k in base or k.endswith(("_available","_mass","_exp","_alt","_blank")) and not ("raw_" in k or k.startswith(("can_","lora_")))
+              raw="_raw_" in k
+              temporal="_temporal" in k or "_logprob" in k
+              aux=k.startswith(("can_","err","attr","boundary"))
+              lora=k.startswith("lora_")
+              phys=k.startswith("phys")
+              path=k.endswith("_ctc_delta")
+              use=common or (arm in ("raw-logit","temporal","full-fusion","hard-negative","phone-graph","edit-specialist") and raw) or (arm in ("temporal","full-fusion","hard-negative","phone-graph","edit-specialist") and temporal and not lora) or (arm in ("canerr","full-fusion","hard-negative","phone-graph","edit-specialist") and aux) or (arm in ("lora","full-fusion","hard-negative","phone-graph","edit-specialist") and lora) or (arm in ("physical","full-fusion","hard-negative","phone-graph","edit-specialist") and phys) or (arm in ("full-fusion","hard-negative","phone-graph","edit-specialist") and path)
+              return use
+          # Build common column vocabulary from fit only; unknown calibration/dev
+          # categories are ignored. Load only one shard at a time.
+          feature_names=set()
+          for p,m in zip(paths,manifest):
+              if m["part"]!="fit":continue
+              z=joblib.load(p);feature_names.update(n for n in z["feature_names"] if included(n));del z
+          names=sorted(feature_names);lookup={n:i for i,n in enumerate(names)};assert names
+          def load_part(part):
+              groups=[];mat=[]
+              for p,m in zip(paths,manifest):
+                  if m["part"]!=part:continue
+                  z=joblib.load(p);assert z["meta"]==m and z["X"].shape[0]==40*len(z["groups"])
+                  old=np.array([i for i,n in enumerate(z["feature_names"]) if n in lookup]);new=np.array([lookup[z["feature_names"][i]] for i in old])
+                  co=z["X"][:,old].tocoo()
+                  x=sparse.csr_matrix((co.data,(co.row,new[co.col])),shape=(co.shape[0],len(names)),dtype=np.float32)
+                  rs=z["groups"]
+                  if part=="fit":
+                      good=np.array([i for i,r in enumerate(rs) if r["target"]>=0 and not r["ambiguous"]],dtype=np.int64)
+                      x=x[(good[:,None]*40+np.arange(40)).ravel()];rs=[rs[i] for i in good]
+                  mat.append(x);groups.extend(rs);del z,co,x
+              X=sparse.vstack(mat,format="csr",dtype=np.float32)
+              assert X.shape==(40*len(groups),len(names))
+              return groups,X
+          fit,X=load_part("fit");assert len(fit)>1000
+          conf=Counter();tot=Counter()
+          if arm=="phone-graph":
+              for r in fit:
+                  e=r["options"][0][2];p=r["options"][r["target"]][2]
+                  conf[e,p]+=1;tot[e]+=1
+          def graph_col(rs,X):
+              if arm!="phone-graph":return X
+              vals=np.array([(conf[r["options"][0][2],a[2]]+1)/(tot[r["options"][0][2]]+40) for r in rs for a in r["options"]],dtype=np.float32)
+              return sparse.hstack((X,sparse.csr_matrix(vals[:,None])),format="csr",dtype=np.float32)
+          X=graph_col(fit,X);Y=np.array([r["target"] for r in fit])
+          scale=StandardScaler(with_mean=False).fit(X)
+          mean=scale.mean_.astype(np.float32);std=scale.scale_.astype(np.float32)
+          def batch_tensor(mat,ids):
+              rows=(np.asarray(ids)[:,None]*40+np.arange(40)).ravel()
+              a=mat[rows].toarray();a-=mean;a/=std
+              return torch.from_numpy(a.reshape(len(ids),40,-1))
+          source={"counts":counts}
+          class Ranker(nn.Module):
+              def __init__(self,d):
+                  super().__init__();self.shared=nn.Sequential(nn.Linear(d,96),nn.GELU(),nn.Dropout(.1),nn.Linear(96,48),nn.GELU());self.head=nn.Linear(48,1);self.gap=nn.Linear(48,1)
+              def forward(self,x,g):
+                  h=self.shared(x);z=self.head(h).squeeze(-1)
+                  if arm=="edit-specialist":z=torch.where(g[:,None],self.gap(h).squeeze(-1),z)
+                  return z
+          model=Ranker(X.shape[1]);opt=torch.optim.AdamW(model.parameters(),lr=.001,weight_decay=.01)
+          gap=torch.tensor([r["g"]=="gap" for r in fit]);ty=torch.from_numpy(Y);history=[]
+          for ep in range(20):
+              model.train();ls=[]
+              for ids in np.array_split(rng.permutation(len(Y)),math.ceil(len(Y)/48)):
+                  q=model(batch_tensor(X,ids),gap[ids]);target=ty[ids]
+                  loss=F.cross_entropy(q,target,reduction="none")
+                  weight=torch.where(target!=0,3.,1.)
+                  if arm=="hard-negative":
+                      # Focus on incorrect high-scoring alternatives and missed errors,
+                      # preserving an explicit canonical class in each softmax group.
+                      with torch.no_grad():p=q.softmax(1).gather(1,target[:,None]).squeeze(1);weight=weight*(1.+4*(1-p)**2)
+                  loss=(loss*weight).mean()
+                  opt.zero_grad();loss.backward();torch.nn.utils.clip_grad_norm_(model.parameters(),2.);opt.step();ls.append(float(loss.detach()))
+              history.append(dict(epoch=ep+1,loss=float(np.mean(ls))))
+              if ep%4==3:print("FUSION_RANK_EPOCH",arm,history[-1],flush=True)
+          model.eval()
+          def predict(rs,mat):
+              result=[]
+              with torch.inference_mode():
+                  for st in range(0,len(rs),64):
+                      batch=rs[st:st+64];ids=np.arange(st,st+len(batch))
+                      q=model(batch_tensor(mat,ids),torch.tensor([r["g"]=="gap" for r in batch])).softmax(1).numpy()
+                      for r,p in zip(batch,q):
+                          j=int(p[1:].argmax()+1)
+                          result.append((r["options"][j],float(p[j]),float(p[0])))
+              return result
+          save_file({k:v.cpu().contiguous() for k,v in model.state_dict().items()},"fusion-ranker.safetensors",metadata={"arm":arm,"research_only":"true","input_dim":str(len(mean))})
+          joblib.dump(dict(feature_names=names,scaler=scale,phone_graph=conf if arm=="phone-graph" else None,phone_totals=tot if arm=="phone-graph" else None),"fusion-ranker-preprocessing.joblib",compress=3)
+          del X
+          cal,cx=load_part("calibration");cp=predict(cal,graph_col(cal,cx));del cx
+          dev,dx=load_part("development");dp=predict(dev,graph_col(dev,dx));del dx
+          def metrics(rs,ps,t):
+              c=Counter({k:0 for k in ("gold","gold_groups","clean","alerts","det","false_clean","exact")});by={k:Counter({"gold":0,"alerts":0,"exact":0}) for k in ("sub","del","ins")};sp=set()
+              for r,(a,p,ok) in zip(rs,ps):
+                  gold=set(r["gold"]);pred=p>=t and p>ok
+                  c["gold"]+=len(gold);c["gold_groups"]+=bool(gold);c["clean"]+=not gold
+                  for k in ("sub","del","ins"):by[k]["gold"]+=sum(g[0]==k for g in gold)
+                  if not pred:continue
+                  c["alerts"]+=1;c["det"]+=bool(gold);c["false_clean"]+=not gold;by[a[0]]["alerts"]+=1
+                  if a in gold:c["exact"]+=1;by[a[0]]["exact"]+=1;sp.add(r["sp"])
+              return dict(c,precision=c["exact"]/max(1,c["alerts"]),recall=c["exact"]/max(1,c["gold"]),detection_recall=c["det"]/max(1,c["gold_groups"]),detection_precision=c["det"]/max(1,c["alerts"]),clean_false_rate=c["false_clean"]/max(1,c["clean"]),true_speakers=len(sp),by_kind={k:dict(v,precision=v["exact"]/max(1,v["alerts"]),recall=v["exact"]/max(1,v["gold"])) for k,v in by.items()})
+          # Regression checks: no alerts, a false alert, and a correct alert.
+          _r=[dict(gold=[('sub',0,'x')],sp='test')]
+          _p=[(('sub',0,'x'),.8,.1)]
+          assert metrics(_r,_p,1.01)['exact']==0 and metrics(_r,_p,1.01)['alerts']==0
+          assert metrics(_r,_p,.5)['exact']==1
+          assert metrics([dict(gold=[],sp='test')],_p,.5)['false_clean']==1
+          ts=sorted(set([0.,.05,.1,.2,.3,.4,.5,.6,.7,.8,.9,.95,.98,.99,1.01]+np.quantile([p for _,p,_ in cp],np.linspace(0,.999,80)).tolist()))
+          trials=[dict(t=t,cal=metrics(cal,cp,t)) for t in ts]
+          def select(cond,key):
+              good=[a for a in trials if cond(a["cal"])]
+              if not good:return None
+              a=max(good,key=lambda a:key(a["cal"]));return dict(a,development=metrics(dev,dp,a["t"]))
+          safe=select(lambda m:m["precision"]>=.93 and m["clean_false_rate"]<=.005 and m["exact"]>=10 and m["true_speakers"]>=3,lambda m:m["recall"])
+          high=select(lambda m:m["detection_recall"]>=.7,lambda m:m["precision"])
+          frontier=select(lambda m:m["clean_false_rate"]<=.005 and m["exact"]>0,lambda m:m["recall"])
+          # Audit where decisions fail, separately from tuning: candidate group contains
+          # every phone but cannot predict multiple insertions in one gap.
+          audit=Counter()
+          for r,(a,p,ok) in zip(dev,dp):
+              gold=set(r["gold"])
+              if gold:
+                  if a in gold:audit["correct_best_alternative"]+=1
+                  else:audit["wrong_best_alternative"]+=1
+                  if p<=ok:audit["canonical_preferred_despite_error"]+=1
+                  if r["ambiguous"]:audit["multiple_insertions"]+=1
+              elif p>ok:audit["alternative_preferred_on_clean"]+=1
+              else:audit["canonical_preferred_on_clean"]+=1
+          report=dict(source_run=48244088733,arm=arm,fit_groups=len(fit),cal_groups=len(cal),dev_groups=len(dev),source=source["counts"],history=history,safe=safe,frontier=frontier,high_recall=high,audit=dict(audit),release_approved=False,limitations="Research only; four fit speakers for verifier and four disjoint acoustic adaptation speakers, calibration and reused development, final test untouched. All 39 alternatives plus canonical/no-insertion; one insertion per gap. Fixed pretrained raw logits, bounded CTC paths, formants/pitch/spectral proxies not full VOT. No true external device test or full corpus bank. Shared features are derived from restricted research recordings; no commercial release.")
+          Path("fusion-ranker-report.json").write_text(json.dumps(dict(report,trials=trials),ensure_ascii=False,indent=2))
+          print("FUSION_RANK_RESULT",json.dumps(report,ensure_ascii=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fusion-v2-recovery-${{ matrix.arm }}
+          path: |
+            fusion-ranker-report.json
+            fusion-ranker.safetensors
+            fusion-ranker-preprocessing.joblib
+          overwrite: true
+          retention-days: 30
