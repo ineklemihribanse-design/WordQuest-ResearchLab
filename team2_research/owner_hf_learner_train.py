@@ -76,7 +76,20 @@ def run(work,report):
         opts=[(t,metrics(None,db,'cal',t,kind)) for t in (.2,.3,.5,.7,.9)]
         good=[(t,r) for t,r in opts if r['far'] is not None and r['far']<=.05]
         t,r=max(good or opts,key=lambda z:z[1]['f1'] or 0)
-        report.append(dict(experiment='learner_'+kind,threshold=t,cal=r,dev=metrics(None,db,'dev',t)))
+        report.append(dict(experiment='learner_'+kind,threshold=t,cal=r,dev=metrics(None,db,'dev',t,kind)))
+    # Compare a nonlinear frame expert using the same speaker-disjoint feature bank.
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    xfit=[];yfit=[]
+    for i,(x,y) in enumerate(blocks(db,'fit')):
+        if i>=32:break
+        xfit.append(x);yfit.append(y)
+    xfit=np.concatenate(xfit);yfit=np.concatenate(yfit)
+    expert=HistGradientBoostingClassifier(max_iter=80,max_leaf_nodes=15,l2_regularization=2,random_state=762)
+    t0=time.monotonic();expert.fit(xfit,yfit);elapsed=time.monotonic()-t0
+    opts=[(t,metrics(expert,db,'cal',t)) for t in (.3,.5,.7,.85,.95)]
+    good=[(t,r) for t,r in opts if r['far'] is not None and r['far']<=.05]
+    t,r=max(good or opts,key=lambda z:z[1]['f1'] or 0)
+    report.append(dict(experiment='learner_nonlinear_vad',fit_frames=len(yfit),train_s=elapsed,cal_gate=bool(good),threshold=t,cal=r,dev=metrics(expert,db,'dev',t),scope='weak region development only'))
     # ASR inference only: reference prompt is not actual transcript. Dev speakers only.
     from huggingface_hub import HfApi,snapshot_download
     from faster_whisper import WhisperModel
