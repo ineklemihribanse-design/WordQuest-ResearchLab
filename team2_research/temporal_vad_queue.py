@@ -16,12 +16,12 @@ def run(work):
     assert digest(p)=='1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3'
     opt=ort.SessionOptions();opt.intra_op_num_threads=1;opt.inter_op_num_threads=1
     session=ort.InferenceSession(str(p),sess_options=opt,providers=['CPUExecutionProvider'])
-    cap={'fit':384,'cal':96,'dev':96};coh={k:[] for k in cap};speaker={};seen=set();coverage=collections.Counter();speaker_sets={k:set() for k in cap};start=time.monotonic()
+    cap={'fit':384,'cal':96,'dev':96};coh={k:[] for k in cap};speaker={};seen=set();coverage=collections.Counter();per_speaker=collections.Counter();speaker_sets={k:set() for k in cap};start=time.monotonic()
     for name,pq in stream(work,4):
         for batch in pq.iter_batches(batch_size=8,columns=['audio','speaker_id','id']):
             for r in batch.to_pylist():
                 sid=str(r['speaker_id']);split=partition(sid)
-                if coverage[split]>=cap[split]:continue
+                if coverage[split]>=cap[split] or per_speaker[sid]>=cap[split]//4:continue
                 result=decode(r)
                 if result is None:continue
                 x,h=result
@@ -38,11 +38,11 @@ def run(work):
                         for j in range(a,b,64):
                             z=xf[j:min(j+64,b)];v=yf[j:min(j+64,b)];n=len(v)
                             coh[split].append((np.pad(z,((0,64-n),(0,0))),np.pad(v,(0,64-n)),np.arange(64)<n))
-                speaker_sets[split].add(sid);seen.add(h);coverage[split]+=1
+                speaker_sets[split].add(sid);seen.add(h);coverage[split]+=1;per_speaker[sid]+=1
             if all(coverage[k]>=cap[k] for k in cap):break
-        out(dict(event='temporal_bank_checkpoint',coverage=dict(coverage),elapsed_s=time.monotonic()-start))
+        out(dict(event='temporal_bank_checkpoint',coverage=dict(coverage),speakers={k:len(v) for k,v in speaker_sets.items()},elapsed_s=time.monotonic()-start))
         if all(coverage[k]>=cap[k] for k in cap):break
-    assert all(coverage[k]>=32 and len(speaker_sets[k])>=3 for k in cap)
+    assert all(coverage[k]>=32 and len(speaker_sets[k])>=3 for k in cap),'insufficient distinct speakers after shard scan'
     assert not any(speaker_sets[a]&speaker_sets[b] for a,b in [('fit','cal'),('fit','dev'),('cal','dev')])
     def pack(rows):
         return tuple(torch.from_numpy(np.stack([r[i] for r in rows])) for i in range(3))
