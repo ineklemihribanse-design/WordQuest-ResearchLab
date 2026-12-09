@@ -53,11 +53,15 @@ def clinc(work):
 def massive(work):
     import pyarrow.parquet as pq
     from huggingface_hub import HfApi,hf_hub_download
-    repo='AmazonScience/massive';rev='652cfbfc9b0c5bc87b7e8213127601725b2e6be5'
-    info=HfApi(token=False).dataset_info(repo,revision=rev,files_metadata=True)
-    card_license=getattr(info.card_data,'license',None)
-    tags=set(info.tags or [])
-    assert info.sha==rev and (license_is(card_license,'cc-by-4.0') or (card_license is None and {t for t in tags if t.startswith('license:')}=={'license:cc-by-4.0'}))
+    repo='AmazonScience/massive'
+    info=HfApi(token=False).dataset_info(repo,revision='main',files_metadata=True);rev=info.sha
+    import yaml,re
+    assert re.fullmatch('[0-9a-f]{40}',rev or ''),'invalid revision'
+    card=pathlib.Path(hf_hub_download(repo,'README.md',repo_type='dataset',revision=rev,token=False,cache_dir=work)).read_text()
+    front=card.split('---',2)
+    assert len(front)==3,'missing license front matter'
+    card_license=yaml.safe_load(front[1]).get('license')
+    assert license_is(card_license,'cc-by-4.0'),'unapproved source license'
     out(dict(event='massive_preflight',revision=info.sha,license='CC BY 4.0'))
     # English and German plus Turkish: generic multilingual intent, no learner claim.
     langs=('en-US','de-DE','tr-TR')
@@ -67,6 +71,7 @@ def massive(work):
         for lang in langs:
             names={s.rfilename:s for s in info.siblings}
             candidates=[lang+'/'+split+'/0000.parquet',lang+'/massive-'+split+'.parquet']
+            candidates.extend(sorted(n for n in names if n.startswith(lang+'/'+split+'-') and n.endswith('.parquet')))
             name=next(n for n in candidates if n in names)
             spec=names[name]
             path=pathlib.Path(hf_hub_download(repo,name,repo_type='dataset',revision=rev,local_dir=work/'massive'))
