@@ -1,0 +1,35 @@
+name: Team1 full L2-ARCTIC target specialist training
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-full-l2-target-experts-20261209.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-full-l2-target
+  cancel-in-progress: false
+jobs:
+  full_l2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU acoustic dependencies
+        run: python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 praat-parselmouth==0.4.6
+      - name: Process all paired annotated recordings and compare five models
+        run: |
+          python -m py_compile team1_research/full_l2_target_experts.py
+          python -u team1_research/full_l2_target_experts.py --work "$RUNNER_TEMP/team1-l2full"
+      - name: Discard local research-only data and features
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/team1-l2full"
