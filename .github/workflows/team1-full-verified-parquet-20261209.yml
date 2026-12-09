@@ -1,0 +1,74 @@
+name: Team1 full verified parquet acoustic bank and experts
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-full-verified-parquet-20261209.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-full-verified-parquet
+  cancel-in-progress: false
+jobs:
+  full_train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install metadata client without credential
+        run: python -m pip install huggingface_hub==0.36.0
+      - name: Retrieve only byte-identical approved public training split
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,sys,hashlib,logging,re,warnings,shutil
+          from pathlib import Path
+          from huggingface_hub import HfApi,hf_hub_download
+          logging.disable(logging.CRITICAL)
+          warnings.filterwarnings("ignore")
+          repo="ineklemihribanse-design/SpeechLab-Data"
+          sha="b06fe00f49d2c02c7239677714c68502706e914e029bc01d8e8c6c52416326a7"
+          token=os.environ.pop("HF_TOKEN","").strip()
+          if not token:print("SOURCE_GATE: SECRET_MISSING");sys.exit(1)
+          try:
+              info=HfApi(token=token).dataset_info(repo,files_metadata=True)
+              assert re.fullmatch("[0-9a-f]{40}",info.sha or "")
+              match=[f for f in info.siblings if f.rfilename.lower().endswith(".parquet") and getattr(f.lfs,"sha256",None)==sha]
+              if not match:match=[f for f in info.siblings if f.rfilename.lower().endswith(".parquet") and f.size==311543671]
+              if len(match)!=1:print("SOURCE_GATE: NO_UNIQUE_TRAIN_CANDIDATE");sys.exit(1)
+              tmp=Path(os.environ["RUNNER_TEMP"])/"team1-verified"
+              tmp.mkdir(exist_ok=True)
+              p=hf_hub_download(repo,match[0].rfilename,repo_type="dataset",revision=info.sha,token=token,cache_dir=tmp/"cache")
+              h=hashlib.sha256()
+              with open(p,"rb") as f:
+                  for b in iter(lambda:f.read(4*1024*1024),b""):h.update(b)
+              if h.hexdigest()!=sha:print("SOURCE_GATE: HASH_MISMATCH_NO_TRAINING");sys.exit(1)
+              shutil.copyfile(p,tmp/"train.parquet")
+              print("SOURCE_GATE: VERIFIED_SPEECHOCEAN762_PUBLIC_TRAIN_CC_BY_4_0")
+              print("SOURCE_BYTES:",(tmp/"train.parquet").stat().st_size)
+          except SystemExit:raise
+          except Exception:print("SOURCE_GATE: ACCESS_OR_INVENTORY_FAILED");sys.exit(1)
+          PY
+      - name: Install pinned CPU acoustic training dependencies
+        run: |
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 transformers==4.56.2 huggingface_hub==0.36.0 safetensors==0.6.2 praat-parselmouth==0.4.6 pyarrow==18.1.0 soundfile==0.13.1
+      - name: Build complete adult training bank and evaluate target-conditioned models
+        run: |
+          python -m py_compile team1_research/full_verified_parquet_bank.py
+          python -u team1_research/full_verified_parquet_bank.py --parquet "$RUNNER_TEMP/team1-verified/train.parquet" --work "$RUNNER_TEMP/team1-verified/bank"
+      - name: Cleanup local-only source and feature cache
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/team1-verified"
