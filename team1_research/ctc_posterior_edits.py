@@ -119,17 +119,21 @@ def collect(root,kind,common):
     folder=snapshot_download(repo,revision=rev,allow_patterns=["config.json","model.safetensors","pytorch_model.bin","vocab.json","preprocessor_config.json","tokenizer_config.json","special_tokens_map.json"])
     ex=AutoFeatureExtractor.from_pretrained(folder,local_files_only=True)
     m=AutoModelForCTC.from_pretrained(folder,local_files_only=True).eval()
-    vocab=json.load(open(folder+"/vocab.json"));ids={}
+    vocab=json.load(open(folder+"/vocab.json"));raw_ids=collections.defaultdict(set)
     for k,v in vocab.items():
         p=norm(k)
-        if p in IDX:
-            assert IDX[p] not in ids or ids[IDX[p]]==v
-            ids[IDX[p]]=v
-    blank=m.config.pad_token_id
-    assert blank not in ids.values()
-    assert len(ids)==(39 if kind=="hubert" else 38)
+        if p in IDX:raw_ids[IDX[p]].add(int(v))
+    raw_blank=int(m.config.pad_token_id);dim=int(m.config.vocab_size)
+    assert len(raw_ids)==(39 if kind=="hubert" else 38)
+    keys=sorted(raw_ids);used={raw_blank};merged=[]
+    for k in keys:
+        a=sorted(raw_ids[k]);assert not used.intersection(a) and min(a)>=0 and max(a)<dim
+        used.update(a);merged.append(a)
+    ids={k:i for i,k in enumerate(keys)};blank=len(merged);merged.append([raw_blank])
+    unknown=sorted(set(range(dim))-used)
+    if unknown:merged.append(unknown)
     if common:ids.pop(IDX["ER"],None)
-    print("EDIT_INVENTORY",json.dumps(dict(model=kind,supported=len(ids),common=common)),flush=True)
+    print("EDIT_INVENTORY",json.dumps(dict(model=kind,supported=len(ids),common=common,merged_stress_phone_groups=sum(len(v)>1 for v in raw_ids.values()),unknown_raw_tokens=len(unknown),normalized_frame_ctc=True)),flush=True)
     X=[];Y=[];G=[];A=[];groups=[];audit=collections.Counter();seen={}
     for sp,clips in tree(root):
         # A fixed hash sample, not selected by the presence of errors.
@@ -153,7 +157,12 @@ def collect(root,kind,common):
             if sr!=16000:x=resample_poly(x,16000,sr)
             if not .5<=len(x)/16000<=12 or not np.isfinite(x).all():audit["audio"]+=1;continue
             with torch.inference_mode():
-                lp=m(**ex(x,sampling_rate=16000,return_tensors="pt")).logits[0].log_softmax(-1).numpy()
+                raw_lp=m(**ex(x,sampling_rate=16000,return_tensors="pt")).logits[0].log_softmax(-1).numpy()
+            # Normalize stress variants BEFORE CTC using sum of frame mass.
+            # Unknown tokens are kept separate from blank, never silently dropped.
+            assert raw_lp.shape[1]==dim
+            lp=np.stack([logsumexp(raw_lp[:,a],axis=1) for a in merged],axis=1)
+            assert np.allclose(logsumexp(lp,axis=1),0,atol=1e-5)
             # Register every known event before alignment, including failures.
             # The cap depends on eligible audio, not model success.
             local={}
