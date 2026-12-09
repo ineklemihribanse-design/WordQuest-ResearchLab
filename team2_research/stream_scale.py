@@ -72,9 +72,9 @@ def features(x,session):
         labels=np.r_[np.zeros(2),np.full(2,-1),np.ones(n//2560),np.full(2,-1),np.zeros(2)]
         mask=labels>=0;allx.append(f[mask]);ally.append(labels[mask].astype('u1'))
     return np.concatenate(allx),np.concatenate(ally)
-def blocks(db,split,limit=None):
+def blocks(db,split,limit=None,offset=0):
     q='select features,labels from records where split=? order by audio_hash'
-    if limit is not None:q+=' limit '+str(int(limit))
+    if limit is not None:q+=' limit '+str(int(limit))+' offset '+str(int(offset))
     cursor=db.execute(q,(split,))
     while True:
         rows=cursor.fetchmany(32)
@@ -121,11 +121,24 @@ def vad(work,shards):
     cov=coverage(db)
     if any(cov.get(s,{}).get('speakers',0)<3 for s in caps):raise ValueError('insufficient disjoint speakers')
     assert not db.execute('select speaker_id from records group by speaker_id having count(distinct split)>1').fetchone()
+    import joblib
+    checkpoint=work/'training-local.joblib'
+    # Bind local checkpoint to exact completed feature inventory, not just row count.
+    inventory=hashlib.sha256()
+    for (ah,) in db.execute('select audio_hash from records order by audio_hash'):inventory.update(ah.encode())
+    bank_id=inventory.hexdigest();done=0
+    m=SGDClassifier(loss='log_loss',random_state=SEED,alpha=.001)
+    if checkpoint.exists():
+        state=joblib.load(checkpoint) # trusted local file only; never download or publish
+        if state['bank_id']!=bank_id:raise ValueError('checkpoint feature bank changed')
+        m,done=state['model'],state['done']
     for size in (512,2048,4096):
         if cov['fit']['records']<size:continue
-        t0=time.monotonic();m=SGDClassifier(loss='log_loss',random_state=SEED,alpha=.001)
-        for epoch in range(2):
-            for x,y in blocks(db,'fit',size):m.partial_fit(x,y,classes=np.array([0,1]))
+        if size<=done:continue
+        t0=time.monotonic()
+        for x,y in blocks(db,'fit',size-done,done):m.partial_fit(x,y,classes=np.array([0,1]))
+        done=size
+        temp=checkpoint.with_suffix('.tmp');joblib.dump(dict(bank_id=bank_id,model=m,done=done),temp);os.replace(temp,checkpoint)
         choices=[(t,metrics(m,db,'cal',t)) for t in (.3,.5,.7,.85,.95)]
         good=[(t,r) for t,r in choices if r['far']<=.05]
         t,r=max(good or choices,key=lambda z:z[1]['f1'] or 0)
