@@ -1,0 +1,298 @@
+name: SpeechLab Fusion V3 - twenty two-stage detection and diagnosis experiments
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/speechlab-fusion-v3-twenty.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  rank:
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        arm: [two-stage, separate-heads, focal-detection, balanced-detection, hard-mining, pairwise-auc, recall-constraint, canonical-margin, pairwise-ranking, contrastive-ranking, type-experts, phone-experts, list-context, raw-temporal, auxiliary-evidence, physical-evidence, edit-path-evidence, speaker-balanced, speaker-ensemble, regularized]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    env:
+      ARM: ${{ matrix.arm }}
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 48244088733
+          github-token: ${{ github.token }}
+          pattern: fusion-v2-bank-*
+          path: shards
+          merge-multiple: false
+      - run: python -m pip install numpy scipy scikit-learn joblib safetensors
+      - run: python -m pip install 'torch==2.7.1' --index-url https://download.pytorch.org/whl/cpu
+      - name: Train independent detection and conditional diagnosis
+        run: |
+          python - <<'PY'
+          import os,json,joblib,math,copy
+          from pathlib import Path
+          from collections import Counter,defaultdict
+          import numpy as np
+          import torch
+          from torch import nn
+          from torch.nn import functional as F
+          from sklearn.feature_extraction import DictVectorizer
+          from sklearn.preprocessing import StandardScaler
+          from safetensors.torch import save_file
+          torch.set_num_threads(2);torch.manual_seed(762);rng=np.random.default_rng(762)
+          from scipy import sparse
+          arm=os.environ["ARM"]
+          paths=sorted(Path("shards").glob("*/fusion-bank-shard.joblib"))
+          assert len(paths)==9, f"expected 9 complete shards, got {len(paths)}"
+          manifest=[json.loads(p.with_name("fusion-bank-shard.json").read_text()) for p in paths]
+          assert len({(m["part"],m["index"]) for m in manifest})==9
+          assert all(m["source_sha"]=="8adb54d4f0c3ac386211b272f4f2af3830505cf3" for m in manifest)
+          assert len({m["aux_hash"] for m in manifest})==1
+          counts=manifest[0]["counts"];inventory=manifest[0]["inventory"]
+          assert all(m["counts"]==counts and m["inventory"]==inventory for m in manifest)
+          for part,total in (("fit",4),("calibration",2),("development",3)):
+              ms=[m for m in manifest if m["part"]==part]
+              assert {m["index"] for m in ms}==set(range(total)) and all(m["total"]==total for m in ms)
+              ids=[i for m in ms for i in m["selected_ids"]]
+              assert sorted(ids)==list(range(counts[part])),(part,len(ids),counts[part])
+          print("FUSION_SHARDS_VALIDATED",json.dumps(counts),flush=True)
+          base={"kind","expected","alternative","previous","next","gap","pos","aligned"}
+          def included(name):
+              k=name.split('=',1)[0]
+              common=k in base or k.endswith(("_available","_mass","_exp","_alt","_blank")) and not ("raw_" in k or k.startswith(("can_","lora_")))
+              if arm=="raw-temporal":return common or "_raw_" in k or "_temporal" in k or "_logprob" in k
+              if arm=="auxiliary-evidence":return common or k.startswith(("can_","err","attr","boundary","lora_"))
+              if arm=="physical-evidence":return common or k.startswith("phys")
+              if arm=="edit-path-evidence":return common or k.endswith("_ctc_delta")
+              return True
+          # Build common column vocabulary from fit only; unknown calibration/dev
+          # categories are ignored. Load only one shard at a time.
+          feature_names=set()
+          for p,m in zip(paths,manifest):
+              if m["part"]!="fit":continue
+              z=joblib.load(p);feature_names.update(n for n in z["feature_names"] if included(n));del z
+          names=sorted(feature_names);lookup={n:i for i,n in enumerate(names)};assert names
+          def load_part(part):
+              groups=[];mat=[]
+              for p,m in zip(paths,manifest):
+                  if m["part"]!=part:continue
+                  z=joblib.load(p);assert z["meta"]==m and z["X"].shape[0]==40*len(z["groups"])
+                  old=np.array([i for i,n in enumerate(z["feature_names"]) if n in lookup]);new=np.array([lookup[z["feature_names"][i]] for i in old])
+                  co=z["X"][:,old].tocoo()
+                  x=sparse.csr_matrix((co.data,(co.row,new[co.col])),shape=(co.shape[0],len(names)),dtype=np.float32)
+                  rs=z["groups"]
+                  if part=="fit":
+                      good=np.array([i for i,r in enumerate(rs) if r["target"]>=0 and not r["ambiguous"]],dtype=np.int64)
+                      x=x[(good[:,None]*40+np.arange(40)).ravel()];rs=[rs[i] for i in good]
+                  mat.append(x);groups.extend(rs);del z,co,x
+              X=sparse.vstack(mat,format="csr",dtype=np.float32)
+              assert X.shape==(40*len(groups),len(names))
+              return groups,X
+          fit,X=load_part("fit");assert len(fit)>1000
+          Y=np.array([r["target"] for r in fit])
+          assert set(Y)<=set(range(40))
+          S=np.array([r["sp"] for r in fit])
+          assert len(set(S))==4
+          phone_ids={p:i+1 for i,p in enumerate(inventory)}
+          def phones(rs):
+              return torch.tensor([phone_ids.get(r["options"][0][2],0) for r in rs],dtype=torch.long)
+          def gaps(rs):
+              return torch.tensor([r["g"]=="gap" for r in rs],dtype=torch.bool)
+          scale=StandardScaler(with_mean=False).fit(X)
+          mean=scale.mean_.astype(np.float32);std=scale.scale_.astype(np.float32)
+          def batch_tensor(mat,ids):
+              rows=(np.asarray(ids)[:,None]*40+np.arange(40)).ravel()
+              a=mat[rows].toarray();a-=mean;a/=std
+              return torch.from_numpy(a.reshape(len(ids),40,-1))
+          source={"counts":counts}
+          # A candidate ranker has no canonical competitor in its conditional
+          # softmax. A distinct detector decides whether any error is present.
+          class TwoStage(nn.Module):
+              def __init__(self,d):
+                  super().__init__()
+                  drop=.30 if arm=="regularized" else .12
+                  width=64 if arm=="regularized" else 96
+                  def encoder():return nn.Sequential(nn.Linear(d,width),nn.LayerNorm(width),nn.GELU(),nn.Dropout(drop),nn.Linear(width,48),nn.GELU())
+                  self.enc=encoder()
+                  self.det_enc=encoder() if arm=="separate-heads" else None
+                  self.rank=nn.Linear(48,1);self.rank_gap=nn.Linear(48,1);self.rank_del=nn.Linear(48,1)
+                  self.det=nn.Sequential(nn.Linear(48*3+1,64),nn.GELU(),nn.Dropout(drop),nn.Linear(64,1))
+                  self.det_gap=nn.Sequential(nn.Linear(48*3+1,48),nn.GELU(),nn.Linear(48,1))
+                  self.context=nn.MultiheadAttention(48,4,dropout=drop,batch_first=True) if arm=="list-context" else None
+                  self.phone=nn.Embedding(40,48) if arm=="phone-experts" else None
+                  self.phone_gate=nn.Linear(48,48) if self.phone is not None else None
+              def forward(self,x,g,p):
+                  h=self.enc(x)
+                  if self.context is not None:
+                      q,_=self.context(h,h,h,need_weights=False);h=h+q
+                  if self.phone is not None:
+                      gate=1.+.5*torch.tanh(self.phone_gate(self.phone(p)))
+                      h=h*gate[:,None,:]
+                  d=self.det_enc(x) if self.det_enc is not None else h
+                  alt=d[:,1:];can=d[:,0];pool=torch.cat([can,alt.mean(1),alt.max(1).values-can,g.float()[:,None]],dim=1)
+                  det=self.det(pool).squeeze(1)
+                  q=self.rank(h[:,1:]).squeeze(-1)
+                  if arm=="type-experts":
+                      det=torch.where(g,self.det_gap(pool).squeeze(1),det)
+                      q=torch.where(g[:,None],self.rank_gap(h[:,1:]).squeeze(-1),q)
+                      # Slot alternative #1 is deletion, alternatives #2..39 substitutions.
+                      q=torch.cat([torch.where(g[:,None],q[:,:1],self.rank_del(h[:,1:2]).squeeze(-1)),q[:,1:]],1)
+                  return det,q,h
+          gap=gaps(fit);ph=phones(fit);ty=torch.from_numpy(Y)
+          def train_one(train_idx,seed):
+              torch.manual_seed(seed);local_rng=np.random.default_rng(seed)
+              net=TwoStage(X.shape[1]);opt=torch.optim.AdamW(net.parameters(),lr=.001,weight_decay=.06 if arm=="regularized" else .012)
+              y=Y[train_idx]!=0;assert y.any() and (~y).any()
+              ratio=float((~y).sum()/y.sum())
+              sp_counts=Counter(S[train_idx]);sp_pos=Counter(S[train_idx][y])
+              history=[];epochs=10 if arm=="regularized" else 14
+              for ep in range(epochs):
+                  net.train();losses=[];d_losses=[];r_losses=[]
+                  for ids in np.array_split(local_rng.permutation(train_idx),math.ceil(len(train_idx)/64)):
+                      xb=batch_tensor(X,ids);target=ty[ids];positive=target>0
+                      d,q,h=net(xb,gap[ids],ph[ids]);yf=positive.float()
+                      pw=min(8.,max(2.,ratio*.45)) if arm=="balanced-detection" else 2.5
+                      if arm=="recall-constraint":pw=min(12.,max(4.,ratio*.8))
+                      raw=F.binary_cross_entropy_with_logits(d,yf,reduction="none")
+                      weight=torch.where(positive,pw,1.)
+                      if arm=="focal-detection":
+                          pt=torch.where(positive,d.sigmoid(),1-d.sigmoid());weight=weight*(1-pt.detach())**2
+                      if arm=="hard-mining":
+                          with torch.no_grad():
+                              err=torch.where(positive,1-d.sigmoid(),d.sigmoid())
+                              weight=weight*(1+8*err**2)
+                      if arm=="speaker-balanced":
+                          weight=weight*torch.tensor([len(train_idx)/(len(sp_counts)*sp_counts[S[i]]) for i in ids],dtype=torch.float32)
+                          if positive.any():
+                              mult=torch.tensor([float(y.sum())/(len(sp_pos)*max(1,sp_pos[S[i]])) for i in ids],dtype=torch.float32)
+                              weight=torch.where(positive,weight*mult,weight)
+                      dl=(raw*weight).mean()
+                      if arm=="pairwise-auc" and positive.any() and (~positive).any():
+                          dp=d[positive];dn=d[~positive];hard=dn.topk(min(16,len(dn))).values
+                          dl=dl+.8*F.softplus(hard[None,:]-dp[:,None]+.5).mean()
+                      if arm=="recall-constraint" and positive.any():
+                          # Differentiable recall proxy at logit zero; not a formal guarantee.
+                          dl=dl+3*F.relu(.80-d[positive].sigmoid().mean())**2
+                      if arm=="canonical-margin":
+                          # Explicit signed margin between canonical acceptance and error evidence.
+                          dl=dl+.6*F.relu(1.25-(2*yf-1)*d).mean()
+                      rl=q.sum()*0
+                      if positive.any():
+                          qp=q[positive];yp=target[positive]-1
+                          rl=F.cross_entropy(qp,yp)
+                          if arm=="pairwise-ranking":
+                              true=qp.gather(1,yp[:,None]);mask=F.one_hot(yp,39).bool();wrong=qp.masked_fill(mask,-1e9).topk(5,dim=1).values
+                              rl=rl+.7*F.softplus(wrong-true+.75).mean()
+                          if arm=="contrastive-ranking":
+                              hp=F.normalize(h[positive,1:],dim=-1);ref=hp[torch.arange(len(yp)),yp]
+                              # Compare each observed candidate to true candidate embedding,
+                              # with detached positive anchor and non-self alternatives.
+                              sim=(hp*ref.detach()[:,None,:]).sum(-1);neg=sim.masked_fill(F.one_hot(yp,39).bool(),-1e9).topk(5,dim=1).values
+                              rl=rl+.5*F.relu(neg-.35).mean()
+                          if arm=="type-experts":
+                              # Balance rare insertion and deletion diagnoses within error groups.
+                              kinds=torch.where(gap[ids][positive],2,torch.where(yp==0,1,0))
+                              ce=F.cross_entropy(qp,yp,reduction="none")
+                              rl=(ce*torch.where(kinds==2,2.5,torch.where(kinds==1,1.5,1.))).mean()
+                      loss=dl+1.2*rl
+                      assert torch.isfinite(loss)
+                      opt.zero_grad();loss.backward();torch.nn.utils.clip_grad_norm_(net.parameters(),2.);opt.step()
+                      losses.append(float(loss.detach()));d_losses.append(float(dl.detach()));r_losses.append(float(rl.detach()))
+                  rec=dict(epoch=ep+1,loss=float(np.mean(losses)),detection_loss=float(np.mean(d_losses)),conditional_rank_loss=float(np.mean(r_losses)),updates=len(losses))
+                  history.append(rec)
+                  if ep%3==2 or ep==epochs-1:print("FUSION_V3_EPOCH",arm,seed,json.dumps(rec),flush=True)
+              net.eval();return net,history
+          models=[];histories=[]
+          if arm=="speaker-ensemble":
+              for j,sp in enumerate(sorted(set(S))):
+                  ids=np.flatnonzero(S!=sp);net,h=train_one(ids,762+j)
+                  models.append(net);histories.append(dict(excluded_speaker=str(sp),history=h))
+          else:
+              net,h=train_one(np.arange(len(Y)),762);models.append(net);histories.append(dict(history=h))
+          weights={f"member{i}.{k}":v.cpu().contiguous() for i,net in enumerate(models) for k,v in net.state_dict().items()}
+          save_file(weights,"fusion-v3-ranker.safetensors",metadata={"arm":arm,"research_only":"true","input_dim":str(len(mean)),"members":str(len(models))})
+          joblib.dump(dict(feature_names=names,scaler=scale,inventory=inventory,source_run=48244088733),"fusion-v3-preprocessing.joblib",compress=3)
+          del X
+          def predict(rs,mat):
+              out=[]
+              g=gaps(rs);p=phones(rs)
+              with torch.inference_mode():
+                  for st in range(0,len(rs),64):
+                      ids=np.arange(st,min(st+64,len(rs)));x=batch_tensor(mat,ids)
+                      dps=[];qps=[]
+                      for net in models:
+                          d,q,_=net(x,g[ids],p[ids]);dps.append(d.sigmoid().numpy());qps.append(q.softmax(1).numpy())
+                      pd=np.mean(dps,axis=0);pq=np.mean(qps,axis=0)
+                      for i,j in enumerate(ids):
+                          k=int(pq[i].argmax());out.append((rs[j]["options"][k+1],float(pd[i]),float(pq[i,k])))
+              assert len(out)==len(rs)
+              return out
+          cal,cx=load_part("calibration");cp=predict(cal,cx);del cx
+          dev,dx=load_part("development");dp=predict(dev,dx);del dx
+          # Persist scores before threshold evaluation, permitting reporting-only repair.
+          joblib.dump(dict(cal=[(r["sp"],r["gold"],p) for r,p in zip(cal,cp)],development=[(r["sp"],r["gold"],p) for r,p in zip(dev,dp)]),"fusion-v3-predictions.joblib",compress=3)
+          def metrics(rs,ps,td,tq,mode="product"):
+              c=Counter({k:0 for k in ("gold","gold_groups","clean","alerts","det","false_clean","exact")});by={k:Counter({"gold":0,"alerts":0,"exact":0}) for k in ("sub","del","ins")};sp=set()
+              assert len(rs)==len(ps)
+              for r,(a,p,q) in zip(rs,ps):
+                  gold=set(r["gold"])
+                  alert=(p*q>=td) if mode=="product" else (p>=td and q>=tq)
+                  c["gold"]+=len(gold);c["gold_groups"]+=bool(gold);c["clean"]+=not gold
+                  for k in ("sub","del","ins"):by[k]["gold"]+=sum(g[0]==k for g in gold)
+                  if not alert:continue
+                  c["alerts"]+=1;c["det"]+=bool(gold);c["false_clean"]+=not gold;by[a[0]]["alerts"]+=1
+                  if a in gold:c["exact"]+=1;by[a[0]]["exact"]+=1;sp.add(r["sp"])
+              return dict(c,precision=c["exact"]/max(1,c["alerts"]),recall=c["exact"]/max(1,c["gold"]),detection_recall=c["det"]/max(1,c["gold_groups"]),detection_precision=c["det"]/max(1,c["alerts"]),clean_false_rate=c["false_clean"]/max(1,c["clean"]),true_speakers=len(sp),by_kind={k:dict(v,precision=v["exact"]/max(1,v["alerts"]),recall=v["exact"]/max(1,v["gold"])) for k,v in by.items()})
+          _r=[dict(gold=[("sub",0,"x")],sp="test")];_p=[(("sub",0,"x"),.8,.9)]
+          assert metrics(_r,_p,1.01,0)["exact"]==0
+          assert metrics(_r,_p,.5,0)["exact"]==1
+          assert metrics([dict(gold=[],sp="test")],_p,.5,0)["false_clean"]==1
+          thresholds=sorted(set([0.,.01,.05,.1,.2,.3,.4,.5,.6,.7,.8,.9,.95,.98,.99,1.01]+np.quantile([p*q for _,p,q in cp],np.linspace(0,.999,60)).tolist()))
+          trials=[]
+          for t in thresholds:trials.append(dict(mode="product",td=t,tq=0.,cal=metrics(cal,cp,t,0.)))
+          for t in sorted(set([0.,.05,.1,.2,.3,.4,.5,.6,.7,.8,.9,.95,.99,1.01]+np.quantile([p for _,p,_ in cp],np.linspace(0,.999,40)).tolist())):
+              for q in [0.,.3,.5,.7,.9]:trials.append(dict(mode="cascade",td=t,tq=q,cal=metrics(cal,cp,t,q,"cascade")))
+          def select(cond,key):
+              good=[a for a in trials if cond(a["cal"])]
+              if not good:return None
+              a=max(good,key=lambda a:key(a["cal"]));return dict(a,development=metrics(dev,dp,a["td"],a["tq"],a["mode"]))
+          safe=select(lambda m:m["precision"]>=.93 and m["clean_false_rate"]<=.005 and m["exact"]>=10 and m["true_speakers"]>=3,lambda m:m["recall"])
+          frontier=select(lambda m:m["clean_false_rate"]<=.005 and m["exact"]>0,lambda m:m["recall"])
+          high=select(lambda m:m["detection_recall"]>=.70,lambda m:m["precision"])
+          mid=select(lambda m:m["recall"]>=.50,lambda m:m["precision"])
+          from sklearn.metrics import average_precision_score,roc_auc_score
+          audit=Counter();sp_audit=defaultdict(Counter)
+          for r,(a,p,q) in zip(dev,dp):
+              gold=set(r["gold"]);c=sp_audit[r["sp"]]
+              if gold:
+                  audit["error_groups"]+=1;c["errors"]+=1
+                  if a in gold:audit["correct_best_alternative"]+=1;c["correct_alt"]+=1
+                  else:audit["wrong_best_alternative"]+=1
+                  if p<.5:audit["detector_below_half_on_error"]+=1;c["miss_half"]+=1
+                  if r["ambiguous"]:audit["multiple_insertions"]+=1
+              else:
+                  audit["clean_groups"]+=1;c["clean"]+=1
+                  if p>=.5:audit["detector_above_half_on_clean"]+=1;c["false_half"]+=1
+          truth=np.array([bool(r["gold"]) for r in dev]);prob=np.array([p for _,p,_ in dp])
+          report=dict(arm=arm,source_run=48244088733,fit_groups=len(fit),fit_speakers=len(set(S)),cal_groups=len(cal),dev_groups=len(dev),history=histories,detector_auc=float(roc_auc_score(truth,prob)),detector_ap=float(average_precision_score(truth,prob)),safe=safe,frontier=frontier,high_recall=high,exact50=mid,audit=dict(audit),speaker_audit={k:dict(v) for k,v in sp_audit.items()},release_approved=False,limitations="All arms reuse the same nine restricted research feature shards and four verifier-fit speakers. No additional raw corpus, no real device or independent final holdout accessed. Full evidence ablations and two-stage neural rankers are research pilots, not published-method reproductions. One insertion per gap; ambiguous fit groups excluded and all distinct gold edits kept in recall denominator. Thresholds chosen on calibration only; development repeatedly used. Speaker ensemble is four leave-one-fit-speaker-out members, not external validation.")
+          Path("fusion-v3-report.json").write_text(json.dumps(dict(report,trials=trials),ensure_ascii=False,indent=2))
+          print("FUSION_V3_RESULT",json.dumps(report,ensure_ascii=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fusion-v3-${{ matrix.arm }}
+          path: |
+            fusion-v3-report.json
+            fusion-v3-ranker.safetensors
+            fusion-v3-preprocessing.joblib
+            fusion-v3-predictions.joblib
+          retention-days: 30
+          overwrite: true
