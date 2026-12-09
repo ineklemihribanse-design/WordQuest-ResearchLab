@@ -12,7 +12,7 @@ def grammar():
     # Independent lexical groups for fit, calibration, development. Every pair
     # contains one deliberately wrong form and a grammatical counterpart.
     templates=[
-      ('agreement','She reads the {n}.','She read the {n}.'),
+      ('agreement','They visit the {n}.','They visits the {n}.'),
       ('tense','Yesterday I visited the {n}.','Yesterday I visit the {n}.'),
       ('article','I bought an {v} {n}.','I bought a {v} {n}.'),
       ('preposition','I arrived at the {n}.','I arrived to the {n}.'),
@@ -21,7 +21,7 @@ def grammar():
       ('auxiliary','Does she need the {n}?','Do she need the {n}?'),
       ('modal','She can see the {n}.','She can sees the {n}.'),
       ('word_order','Where is the {n}?','Where the {n} is?'),
-      ('conditional','If I had time, I would visit the {n}.','If I had time, I will visit the {n}.'),
+      ('conditional','If I had time, I would visit the {n}.','If I had time, I would to visit the {n}.'),
       ('conjunction','Although it rained, I visited the {n}.','Although it rained, but I visited the {n}.'),
       ('verb_form','I enjoy visiting the {n}.','I enjoy visit the {n}.')]
     # These intentionally narrow templates cannot establish general grammar.
@@ -43,11 +43,16 @@ def grammar():
     fit=make(nouns[:18],vowels[:3],suffix[:3]);cal=make(nouns[18:24],vowels[3:4],suffix[3:5]);dev=make(nouns[24:],vowels[4:],suffix[5:])
     for kind in fit:
         # Other grammar families and disfluencies are negatives for this specialist.
-        def rows(d):
+        def rows(d,negatives):
             a=d[kind]+[(s,0) for k,v in d.items() if k!=kind for s,y in v if y==0]
-            a+= [('Um, let me think.',0),('Could you repeat that?',0),('I am not sure yet.',0)]
+            a+= [(s,0) for s in negatives]
             return list(dict.fromkeys(a))
-        a,b,c=rows(fit),rows(cal),rows(dev)
+        a=rows(fit,['Um, let me think.','Could you repeat that?','I am not sure yet.'])
+        b=rows(cal,['Well, maybe later.','Please say that again.','I need a moment.'])
+        c=rows(dev,['Hmm, one second.','What was the question?','I cannot decide.'])
+        sets=[{x.casefold().strip() for x,y in r} for r in (a,b,c)]
+        assert not any(sets[i]&sets[j] for i,j in ((0,1),(0,2),(1,2))),'cross-split exact duplicate'
+        assert all(len({y for text,y in r if text==x})==1 for r in (a,b,c) for x in {x for x,y in r}),'conflicting labels'
         assert not set(x for x,y in fit[kind])&set(x for x,y in dev[kind])
         m=make_pipeline(FeatureUnion([('w',TfidfVectorizer(ngram_range=(1,3))),('c',TfidfVectorizer(analyzer='char_wb',ngram_range=(3,5)))]),LogisticRegression(C=10,class_weight='balanced',random_state=762,max_iter=300))
         t0=time.monotonic();m.fit([x for x,y in a],[y for x,y in a]);elapsed=time.monotonic()-t0
