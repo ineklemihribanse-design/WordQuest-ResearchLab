@@ -154,21 +154,24 @@ def collect(root,kind,common):
             if not .5<=len(x)/16000<=12 or not np.isfinite(x).all():audit["audio"]+=1;continue
             with torch.inference_mode():
                 lp=m(**ex(x,sampling_rate=16000,return_tensors="pt")).logits[0].log_softmax(-1).numpy()
-            refids=[ids[e] for e in ref];p=posterior(lp,refids,blank)
-            if p is None:audit["impossible_ctc"]+=1;continue
-            cand=propose(lp,ref,ids,blank,p)
-            if cand is None:audit["viterbi_fail"]+=1;continue
+            # Register every known event before alignment, including failures.
+            # The cap depends on eligible audio, not model success.
             local={}
             for j,gold in enumerate(slots+gaps):
                 if gold is None:audit["masked_group"]+=1;continue
                 local[j]=len(groups)
                 groups.append((sp,j>=len(ref),gold))
                 audit["gold_insert" if j>=len(ref) else "gold_delete" if gold==[39] else "gold_sub"]+=len(gold)
+            usable+=1;audit["eligible_clips"]+=1
+            refids=[ids[e] for e in ref];p=posterior(lp,refids,blank)
+            if p is None:audit["impossible_ctc"]+=1;continue
+            cand=propose(lp,ref,ids,blank,p)
+            if cand is None:audit["viterbi_fail"]+=1;continue
             for j,alt,f in cand:
                 if j not in local:continue
                 ix=local[j];gold=groups[ix][2]
                 X.append(f);Y.append(alt in gold);G.append(ix);A.append(alt)
-            usable+=1;audit["usable_clips"]+=1
+            audit["usable_clips"]+=1
         print("EDIT_PROGRESS",json.dumps(dict(speakers=len({r[0] for r in groups}),clips=audit["usable_clips"],groups=len(groups),candidates=len(X))),flush=True)
     assert groups and X
     print("EDIT_BANK",json.dumps(dict(audit=audit,groups=len(groups),candidates=len(X),positive_candidates=sum(Y))),flush=True)
@@ -209,7 +212,7 @@ def train(X,Y,G,A,groups):
     sp=np.array([groups[g][0] for g in G]);fit=np.flatnonzero([SPLIT[s]=="fit" for s in sp]);test=np.flatnonzero([SPLIT[s]!="fit" for s in sp])
     assert Y[fit].sum()>=30 and Y[test].sum()>=30
     # Three comparisons: local Viterbi, posterior, full edit likelihood.
-    for name,cols in [("local_viterbi",np.r_[2:92]),("posterior_without_edit",np.r_[1:92]),("full_sequence_edit",np.arange(X.shape[1]))]:
+    for name,cols in [("local_viterbi",np.arange(2,X.shape[1])),("posterior_without_edit",np.arange(1,X.shape[1])),("full_sequence_edit",np.arange(X.shape[1]))]:
         # Do not accidentally include posterior in local baseline.
         if name=="local_viterbi":cols=np.r_[2,6,8,9,10:X.shape[1]]
         m=HistGradientBoostingClassifier(max_iter=100,max_leaf_nodes=15,l2_regularization=5,random_state=762)
