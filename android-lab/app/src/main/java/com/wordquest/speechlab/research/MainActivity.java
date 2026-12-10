@@ -23,19 +23,19 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainActivity extends Activity {
- static final int MIC=71,WAV=72,MODEL=73,EXPORT=74;
+ static final int MIC=71,WAV=72,MODEL=73,EXPORT=74,MODEL_B=75,MODEL_C=76;
  static final int BG=0xfff5f3fa,INK=0xff222038,PURPLE=0xff6242a4,MUTED=0xff605b70;
  final ExecutorService worker=Executors.newSingleThreadExecutor();
  final AtomicBoolean recording=new AtomicBoolean(false);
  volatile boolean busy=false; boolean listening=false,ttsReady=false,destroyed=false; int recognitionGeneration=0;
- short[] pcm; JSONObject phoneme,asr,report; String error="",recordOrigin=""; long recognizeAt;
+ short[] pcm; JSONObject phoneme,asr,report,comparison,turnResult; String error="",recordOrigin=""; long recognizeAt;
  LinearLayout body,bar;TextView status,signal,phones,conversation,models;EditText expected,utterance;
  Button capture,stop,analyze,asrButton,play,save,importModel,resetModel,export,ask,read;
  Spinner accent,format;TextToSpeech tts;SpeechRecognizer sr;AudioTrack playback;
- PhoneEngine engine; String pendingName,pendingMime;byte[] pendingBytes;
+ PhoneEngine engine,engineB,engineC; TurnEngine turnEngine; TextView comparisons,turnView; Button compareButton,turnButton; String pendingName,pendingMime;byte[] pendingBytes;
  final String[] prompts={"I saw three sheep.","The bed is bad.","What did you do yesterday?","Tell me about your favourite place."};
  int promptIndex=0,mode=0; String lastTranscript="";
- @Override public void onCreate(Bundle state){super.onCreate(state);getWindow().setStatusBarColor(PURPLE);getWindow().setNavigationBarColor(BG);engine=new PhoneEngine(getApplicationContext());build();tts=new TextToSpeech(this,result->{if(!destroyed){ttsReady=result==TextToSpeech.SUCCESS;render();}});render();}
+ @Override public void onCreate(Bundle state){super.onCreate(state);getWindow().setStatusBarColor(PURPLE);getWindow().setNavigationBarColor(BG);engine=new PhoneEngine(getApplicationContext());engineB=new PhoneEngine(getApplicationContext(),"B");engineC=new PhoneEngine(getApplicationContext(),"C");turnEngine=new TurnEngine(getApplicationContext());build();tts=new TextToSpeech(this,result->{if(!destroyed){ttsReady=result==TextToSpeech.SUCCESS;render();}});render();}
  int dp(float x){return Math.round(x*getResources().getDisplayMetrics().density);}
  TextView txt(String s,int size,int color){TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(color);t.setLineSpacing(dp(3),1);return t;}
  GradientDrawable rounded(int color,int r){GradientDrawable g=new GradientDrawable();g.setColor(color);g.setCornerRadius(dp(r));return g;}
@@ -50,7 +50,7 @@ public final class MainActivity extends Activity {
   LinearLayout outer=vertical();outer.setGravity(Gravity.CENTER_HORIZONTAL);outer.setPadding(dp(14),dp(12),dp(14),dp(28));sc.addView(outer,new ScrollView.LayoutParams(-1,-2));body=vertical();
   outer.addView(body,new LinearLayout.LayoutParams(-1,-2));outer.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{int w=Math.max(1,Math.min(r-l-v.getPaddingLeft()-v.getPaddingRight(),dp(820)));if(body.getLayoutParams().width!=w){body.getLayoutParams().width=w;body.requestLayout();}});setContentView(sc);sc.setOnApplyWindowInsetsListener((v,i)->{v.setPadding(i.getSystemWindowInsetLeft(),i.getSystemWindowInsetTop(),i.getSystemWindowInsetRight(),i.getSystemWindowInsetBottom());return i;});sc.requestApplyInsets();
   TextView title=txt("SpeechLab & Lena",28,INK);title.setTypeface(null,Typeface.BOLD);body.addView(title);
-  body.addView(txt("ARAŞTIRMA LABORATUVARI  /  0.1",12,PURPLE));
+  body.addView(txt("FULL LAB / AŞAMALI ARAŞTIRMA",12,PURPLE));
   status=txt("",14,MUTED);pad(body,status);
   LinearLayout nav=card("Test modu","İki ekip bağımsız; hazır olmayan modeller işaretlenir.");
   RadioGroup rg=new RadioGroup(this);String[] modes={"SpeechLab · Telaffuz","Lena · Konuşma","Birleşik test · Ayrı kayıt oturumları"};
@@ -67,17 +67,22 @@ public final class MainActivity extends Activity {
   signal=txt("Henüz kayıt yok.",14,INK);pad(a,signal);
   analyze=button(a,"Gerçek fonem analizi",this::analyzeAudio);
   phones=txt("Henüz analiz yok.",15,INK);pad(a,phones);
-  LinearLayout b=card("02  Lena konuşma laboratuvarı","Android yerel ASR / TTS kontrolü. V7, Parakeet ve özel Lena sesi henüz aktarılmadı.");
+  compareButton=button(a,"A / B / C — aynı kayıt karşılaştır",this::compareAudio);comparisons=txt("Henüz karşılaştırma yok.",14,INK);pad(a,comparisons);
+  LinearLayout b=card("02  Lena konuşma laboratuvarı","Android yerel ASR / TTS ve V7 Smart Turn araştırma kolu. Özel ASR, gramer ve Lena sesi henüz aktarılmadı.");
   accent=spin(b,new String[]{"US · Amerikan İngilizcesi","UK · Britanya İngilizcesi"});
   read=button(b,"Örnek cümleyi seslendir",()->speak(utterance.getText().toString()));
   asrButton=button(b,"Yerel konuşma tanıma",()->mic(true));
   button(b,"Konuşma tanımayı durdur",()->{if(sr!=null&&listening)sr.stopListening();});
   ask=button(b,"Lena test sorusu",()->{if(!busy&&!recording.get()&&!listening){promptIndex=(promptIndex+1)%prompts.length;speak(prompts[promptIndex]);conversation.setText("Lena kontrol sorusu: "+prompts[promptIndex]+"\nYanıt için yerel konuşma tanımayı başlat.");}});
   conversation=txt("Henüz transkript yok.",15,INK);pad(b,conversation);
+  turnButton=button(b,"V7 Smart Turn — mevcut kaydın bitiş olasılığı",this::analyzeTurn);turnView=txt("Henüz bitiş analizi yok.",14,INK);pad(b,turnView);
   LinearLayout c=card("03  Motorlar ve rapor","Model dosyaları uygulamadan bağımsız güncellenebilir.");
   models=txt("",14,INK);pad(c,models);
   importModel=button(c,"Güvenilir ONNX model ZIP'i içe aktar",()->{if(!busy&&!recording.get()&&!listening)open(MODEL,"application/zip");});
-  resetModel=button(c,"Dahili kontrol modeline dön",()->task("Model sıfırlanıyor",()->{engine.reset();phoneme=null;return null;}));
+  resetModel=button(c,"A: dahili kontrol modeline dön",()->task("Model sıfırlanıyor",()->{engine.reset();phoneme=null;comparison=null;return null;}));
+  button(c,"B: güvenilir CTC model ZIP seç",()->{if(!busy&&!recording.get()&&!listening)open(MODEL_B,"application/zip");});
+  button(c,"C: güvenilir CTC model ZIP seç",()->{if(!busy&&!recording.get()&&!listening)open(MODEL_C,"application/zip");});
+  button(c,"B ve C modellerini kaldır",()->task("Modeller kaldırılıyor",()->{engineB.reset();engineC.reset();comparison=null;return null;}));
   format=spin(c,new String[]{"JSON · tam rapor","CSV · fonem kareleri","TXT · okunabilir rapor"});
   export=button(c,"Test raporunu dışa aktar",this::exportReport);
   rg.setOnCheckedChangeListener((g,id)->{mode=id-100;a.setVisibility(mode==1?View.GONE:View.VISIBLE);b.setVisibility(mode==0?View.GONE:View.VISIBLE);});
@@ -88,18 +93,20 @@ public final class MainActivity extends Activity {
   status.setText(st+(error.isEmpty()?"":"\nHata / durum: "+error));
   boolean free=!busy&&!recording.get()&&!listening;
   capture.setEnabled(free);stop.setEnabled(recording.get());analyze.setEnabled(free&&pcm!=null&&pcm.length>=1600&&pcm.length<=160000);
-  play.setEnabled(free&&pcm!=null);save.setEnabled(free&&pcm!=null);importModel.setEnabled(free);resetModel.setEnabled(free);asrButton.setEnabled(free);read.setEnabled(free&&ttsReady);ask.setEnabled(free&&ttsReady);export.setEnabled(free);
+  compareButton.setEnabled(free&&pcm!=null&&pcm.length>=1600&&pcm.length<=160000);turnButton.setEnabled(free&&pcm!=null&&pcm.length>=1600&&pcm.length<=160000);play.setEnabled(free&&pcm!=null);save.setEnabled(free&&pcm!=null);importModel.setEnabled(free);resetModel.setEnabled(free);asrButton.setEnabled(free);read.setEnabled(free&&ttsReady);ask.setEnabled(free&&ttsReady);export.setEnabled(free);
   if(pcm!=null)signal.setText(String.format(Locale.US,"Kaynak: %s\nSüre: %.2f s · 16 kHz mono\nRMS: %.4f · Kırpılma: %.2f%%\nONNX sınırı: 0,1–10 saniye",recordOrigin,pcm.length/16000.,AudioData.rms(pcm),AudioData.clipped(pcm)*100));
   else signal.setText("Henüz ses kaydı yok.");
   if(phoneme!=null){String s=phoneme.optString("sequence","");phones.setText("A kontrol modeli — ham CTC\n"+(s.isEmpty()?"(Fonem üretilmedi)":s)+"\n"+phoneme.optString("alignment_text","")+"\nSüre: "+phoneme.optLong("inference_ms")+" ms · Blank: "+String.format(Locale.US,"%.1f%%",100*phoneme.optDouble("blank_fraction"))+"\nKesin teşhis: BELİRSİZ / KALİBRASYON YOK");}
   else phones.setText("Henüz analiz yok.");
-  models.setText("A: "+(new File(engine.root(),"imported").isDirectory()?"İçe aktarılan ONNX":"Dahili HuBERT ONNX kontrol modeli")+"\nB / C / DecisionLab / StressLab: araştırma modelleri aktarılmadı\nLena: Android yerel ASR ve sistem TTS ("+(ttsReady?"hazır":"bekleniyor")+")\nV7 / Smart Turn / gerçek dil bilgisi düzeltmesi: aktarılmadı\nKesin teşhis veya yayın onayı: YOK");
+  comparisons.setText(comparison==null?"Henüz karşılaştırma yok.":comparison.toString());
+  turnView.setText(turnResult==null?"Henüz bitiş analizi yok.":turnResult.toString());
+  models.setText("A: "+(engine.installed()?"İçe aktarılan ONNX":"Dahili HuBERT ONNX kontrol modeli")+"\nB: "+(engineB.installed()?"CTC modeli içe aktarıldı":"model bekleniyor")+"\nC: "+(engineC.installed()?"CTC modeli içe aktarıldı":"model bekleniyor")+"\nDecisionLab / StressLab: özel model aktarılmadı\nV7 Smart Turn: sabit ikili bitiş modeli\nLena: Android yerel ASR ve sistem TTS ("+(ttsReady?"hazır":"bekleniyor")+")\nÖzel gramer / Lena sesi: aktarılmadı\nKesin teşhis veya yayın onayı: YOK");
  }
  interface Work {Object go()throws Exception;}
  void task(String message,Work work){if(busy||recording.get()||listening)return;busy=true;error=message;render();worker.execute(()->{String problem="";try{work.go();}catch(Exception|LinkageError|OutOfMemoryError e){problem=e.getClass().getSimpleName()+": "+String.valueOf(e.getMessage());}String out=problem;runOnUiThread(()->{busy=false;error=out;render();});});}
  void mic(boolean speech){if(busy||recording.get()||listening)return;if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},speech?MIC+1:MIC);return;}if(speech)recognize();else startRecord();}
  @Override public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);if(g.length>0&&g[0]==PackageManager.PERMISSION_GRANTED){if(r==MIC)startRecord();else if(r==MIC+1)recognize();}else{error="Mikrofon izni verilmedi";render();}}
- void startRecord(){if(busy||listening||!recording.compareAndSet(false,true))return;busy=true;error="";phoneme=null;pcm=null;stopPlayback();if(tts!=null)tts.stop();render();worker.execute(()->{
+ void startRecord(){if(busy||listening||!recording.compareAndSet(false,true))return;busy=true;error="";phoneme=null;comparison=null;turnResult=null;pcm=null;stopPlayback();if(tts!=null)tts.stop();render();worker.execute(()->{
   AudioRecord rec=null;String fail="";short[] done=null;try{int size=AudioRecord.getMinBufferSize(16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT);if(size<=0)throw new IOException("Mikrofon biçimi desteklenmiyor");
    rec=new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,Math.max(size,6400));if(rec.getState()!=AudioRecord.STATE_INITIALIZED)throw new IOException("Mikrofon açılamadı");short[] all=new short[AudioData.MAX];int n=0;rec.startRecording();
    while(recording.get()&&n<all.length){int k=rec.read(all,n,Math.min(1600,all.length-n));if(k<0)throw new IOException("AudioRecord "+k);n+=k;}if(n>=1600)done=Arrays.copyOf(all,n);else fail="Kayıt çok kısa";
@@ -108,6 +115,8 @@ public final class MainActivity extends Activity {
  });}
  void stopPlayback(){if(playback!=null){try{playback.stop();}catch(Exception ignored){}playback.release();playback=null;}}
  void playAudio(){if(pcm==null||busy||recording.get()||listening)return;try{stopPlayback();if(tts!=null)tts.stop();playback=new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()).setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()).setBufferSizeInBytes(pcm.length*2).setTransferMode(AudioTrack.MODE_STATIC).build();int n=playback.write(pcm,0,pcm.length);if(n!=pcm.length)throw new IOException("Çalma tamponu hatası");playback.play();}catch(Exception e){error="Ses çalma: "+e.getMessage();stopPlayback();render();}}
+ void compareAudio(){if(pcm==null||AudioData.rms(pcm)<.0005)return;short[] data=pcm.clone();String reference=expected.getText().toString().trim();comparison=null;task("A/B/C aynı kayıt çalıştırılıyor",()->{JSONObject all=new JSONObject();for(PhoneEngine e:new PhoneEngine[]{engine,engineB,engineC}){try{JSONObject p=e.analyze(data);p.put("alignment_text",alignment(reference,p.optString("sequence")));all.put(e.slot,p);}catch(Exception|LinkageError|OutOfMemoryError ex){all.put(e.slot,new JSONObject().put("available",false).put("reason",ex.getClass().getSimpleName()+": "+String.valueOf(ex.getMessage())));}}comparison=all;return null;});}
+ void analyzeTurn(){if(pcm==null||AudioData.rms(pcm)<.0005)return;short[] data=pcm.clone();turnResult=null;task("Smart Turn çalıştırılıyor",()->{turnResult=turnEngine.analyze(data);return null;});}
  void analyzeAudio(){if(pcm==null||pcm.length<1600||pcm.length>160000)return;short[] data=pcm.clone();String reference=expected.getText().toString().trim();if(AudioData.rms(data)<.0005){error="Kayıt çok sessiz; teşhis yapılmadı";render();return;}phoneme=null;task("ONNX çalıştırılıyor",()->{JSONObject p=engine.analyze(data);p.put("expected_arpabet",reference);p.put("alignment_text",alignment(reference,p.optString("sequence")));phoneme=p;return null;});}
  static String alignment(String ref,String hyp){if(ref.trim().isEmpty())return "Beklenen dizi girilmedi.";String[] a=ref.toUpperCase(Locale.US).split("\\s+"),b=hyp.trim().isEmpty()?new String[0]:hyp.toUpperCase(Locale.US).split("\\s+");if(a.length>256||b.length>512)return "Dizi fazla uzun.";int[][] d=new int[a.length+1][b.length+1];for(int i=0;i<=a.length;i++)d[i][0]=i;for(int j=0;j<=b.length;j++)d[0][j]=j;for(int i=1;i<=a.length;i++)for(int j=1;j<=b.length;j++)d[i][j]=Math.min(Math.min(d[i-1][j]+1,d[i][j-1]+1),d[i-1][j-1]+(a[i-1].equals(b[j-1])?0:1));return "Beklenen: "+ref+"\nDizi düzenleme uzaklığı: "+d[a.length][b.length]+" (ham fark; kesin hata değil)";}
  Locale locale(){return accent.getSelectedItemPosition()==0?Locale.US:Locale.UK;}
@@ -125,13 +134,13 @@ public final class MainActivity extends Activity {
  }catch(Exception e){listening=false;error="Yerel ASR açılamadı: "+e.getMessage();render();}}
  void open(int request,String type){Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(type).addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,request);}
  void create(String name,String mime,byte[] bytes){pendingBytes=bytes;pendingName=name;pendingMime=mime;Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).setType(mime).addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,name);startActivityForResult(i,EXPORT);}
- @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(result!=RESULT_OK||data==null||data.getData()==null){if(request==EXPORT)pendingBytes=null;render();return;}Uri uri=data.getData();if(request==WAV){task("WAV okunuyor",()->{try(InputStream in=getContentResolver().openInputStream(uri)){if(in==null)throw new IOException("WAV açılamadı");short[] p=AudioData.readWav(in);pcm=p;phoneme=null;recordOrigin="WAV dosyası";}return null;});}else if(request==MODEL){task("Model ZIP doğrulanıyor",()->{try(InputStream in=getContentResolver().openInputStream(uri)){if(in==null)throw new IOException("ZIP açılamadı");engine.install(in);}phoneme=null;return null;});}else if(request==EXPORT&&pendingBytes!=null){byte[] b=pendingBytes;pendingBytes=null;task("Rapor kaydediliyor",()->{try(OutputStream out=getContentResolver().openOutputStream(uri,"w")){if(out==null)throw new IOException("Dosya açılamadı");out.write(b);}return null;});}}
- void exportReport(){try{JSONObject r=new JSONObject().put("schema",1).put("research_only",true).put("release_approved",false).put("time_ms",System.currentTimeMillis()).put("prompt",utterance.getText().toString()).put("mode",mode).put("error",error).put("phoneme",phoneme==null?JSONObject.NULL:phoneme).put("conversation",asr==null?JSONObject.NULL:asr).put("unavailable",new JSONArray(Arrays.asList("B","C","DecisionLab","StressLab","Team2 V7","custom Lena voice","grammar correction")));
+ @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(result!=RESULT_OK||data==null||data.getData()==null){if(request==EXPORT)pendingBytes=null;render();return;}Uri uri=data.getData();if(request==WAV){task("WAV okunuyor",()->{try(InputStream in=getContentResolver().openInputStream(uri)){if(in==null)throw new IOException("WAV açılamadı");short[] p=AudioData.readWav(in);pcm=p;phoneme=null;comparison=null;turnResult=null;recordOrigin="WAV dosyası";}return null;});}else if(request==MODEL||request==MODEL_B||request==MODEL_C){task("Model ZIP doğrulanıyor",()->{try(InputStream in=getContentResolver().openInputStream(uri)){if(in==null)throw new IOException("ZIP açılamadı");(request==MODEL?engine:request==MODEL_B?engineB:engineC).install(in);}phoneme=null;comparison=null;return null;});}else if(request==EXPORT&&pendingBytes!=null){byte[] b=pendingBytes;pendingBytes=null;task("Rapor kaydediliyor",()->{try(OutputStream out=getContentResolver().openOutputStream(uri,"w")){if(out==null)throw new IOException("Dosya açılamadı");out.write(b);}return null;});}}
+ void exportReport(){try{JSONObject r=new JSONObject().put("schema",1).put("research_only",true).put("release_approved",false).put("time_ms",System.currentTimeMillis()).put("prompt",utterance.getText().toString()).put("mode",mode).put("error",error).put("phoneme",phoneme==null?JSONObject.NULL:phoneme).put("conversation",asr==null?JSONObject.NULL:asr).put("same_record_comparison",comparison==null?JSONObject.NULL:comparison).put("smart_turn",turnResult==null?JSONObject.NULL:turnResult).put("unavailable",new JSONArray(Arrays.asList("DecisionLab","StressLab","Team2 full V7","custom Lena voice","grammar correction")));
   if(pcm!=null)r.put("audio",new JSONObject().put("source",recordOrigin).put("samples",pcm.length).put("duration_s",pcm.length/16000.).put("rms",AudioData.rms(pcm)).put("clipped_fraction",AudioData.clipped(pcm)));
   int f=format.getSelectedItemPosition();String result,ext,mime;
   if(f==0){result=r.toString(2);ext="json";mime="application/json";}
   else if(f==1){StringBuilder csv=new StringBuilder("phone,frame_start,frame_end_exclusive,uncalibrated_posterior,model_sha256\n");if(phoneme!=null){JSONArray arr=phoneme.getJSONArray("tokens");for(int i=0;i<arr.length();i++){JSONObject t=arr.getJSONObject(i);csv.append('"').append(t.getString("phone").replace("\"","\"\"")).append('"').append(',').append(t.getInt("frame_start")).append(',').append(t.getInt("frame_end_exclusive")).append(',').append(t.getDouble("mean_uncalibrated_posterior")).append(',').append(phoneme.getString("sha256")).append('\n');}}result=csv.toString();ext="csv";mime="text/csv";}
-  else{result="SpeechLab & Lena / ARAŞTIRMA\nKesin teşhis değildir.\n\n"+signal.getText()+"\n\n"+phones.getText()+"\n\n"+conversation.getText()+"\n\n"+models.getText();ext="txt";mime="text/plain";}
+  else{result="SpeechLab & Lena / ARAŞTIRMA\nKesin teşhis değildir.\n\n"+signal.getText()+"\n\n"+phones.getText()+"\n\n"+conversation.getText()+"\n\n"+comparisons.getText()+"\n\n"+turnView.getText()+"\n\n"+models.getText();ext="txt";mime="text/plain";}
   create("speechlab-report-"+System.currentTimeMillis()+"."+ext,mime,result.getBytes(StandardCharsets.UTF_8));
  }catch(Exception e){error="Rapor: "+e.getMessage();render();}}
  @Override protected void onStop(){super.onStop();recording.set(false);stopPlayback();if(tts!=null)tts.stop();if(sr!=null&&listening){recognitionGeneration++;sr.cancel();listening=false;}}

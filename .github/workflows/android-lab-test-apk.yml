@@ -44,6 +44,9 @@ jobs:
         run: |
           python -m pip install huggingface_hub==0.36.0 onnxruntime==1.20.0 numpy==1.26.4
           python -u android-lab/prepare_model.py
+          python -u android-lab/prepare_turn.py
+          javac -d /tmp/speechlab-tests android-lab/app/src/main/java/com/wordquest/speechlab/research/TurnFeatures.java android-lab/tests/TurnFeaturesTest.java
+          java -cp /tmp/speechlab-tests com.wordquest.speechlab.research.TurnFeaturesTest android-lab/build/turn-fixture android-lab/app/src/main/assets/smartturn/mel.f32
       - name: Install Android SDK and build independent debug APK
         working-directory: android-lab
         run: |
@@ -60,6 +63,8 @@ jobs:
           cp android-lab/app/src/main/assets/baseline/NOTICE.txt dist/NOTICE.txt
           cp android-lab/app/src/main/assets/baseline/LICENSE.txt dist/LICENSE.txt
           cp android-lab/README.md dist/README.md
+          cp android-lab/app/src/main/assets/smartturn/manifest.json dist/smart-turn-manifest.json
+          cp android-lab/app/src/main/assets/smartturn/NOTICE.txt dist/smart-turn-NOTICE.txt
           printf '%s\n' "$GITHUB_SHA" > dist/SOURCE_COMMIT.txt
           (cd dist; sha256sum SpeechLab-Lena-Lab-TEST.apk > SHA256SUMS.txt)
           ls -lh dist
