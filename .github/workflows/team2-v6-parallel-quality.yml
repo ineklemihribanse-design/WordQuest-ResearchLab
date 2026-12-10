@@ -1,0 +1,167 @@
+name: Team2 V6 parallel quality stage 3
+on:
+  workflow_run:
+    workflows: ["Team2 V5 parallel quality and reliability stage 2"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: team2-real-voice-pilot
+  cancel-in-progress: false
+jobs:
+  preflight:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.id == 48476373256 && github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verify previous stage is terminal
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os,json,urllib.request
+          repo=os.environ['GITHUB_REPOSITORY'];assert repo=='ineklemihribanse-design/WordQuest-ResearchLab'
+          req=urllib.request.Request('https://api.github.com/repos/'+repo+'/actions/runs/48476373256',headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
+          with urllib.request.urlopen(req,timeout=30) as r:run=json.load(r)
+          assert run['status']=='completed','previous stage not terminal'
+          print(json.dumps({'previous':run['id'],'conclusion':run['conclusion']}))
+          PY
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: edd794b81912ed1a7dbfa98b94192ca6d27f13ea
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Verify research code and safety contracts
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          python -m py_compile team2_research/lena_v6_quant.py team2_research/intent_v6_encoder.py team2_research/grammar_v6_edit.py team2_research/vad_v6_fusion.py team2_research/duplex_v6_q8.py team2_research/teacher_v6_lora.py team2_research/turn_v6_projection.py
+          python -m pip install numpy==1.26.4 scipy==1.15.3
+          python team2_research/reliability_v5.py
+          python team2_research/quality_policy_v5.py
+          python team2_research/live_policy_regression.py
+  research:
+    needs: preflight
+    name: Research - ${{ matrix.track }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        track: [q4km, q5km, q6k, qwen17q4, qwen17q8, encoder, edit, vad-fusion, turn-projection, duplex-q8, teacher-lora]
+    env:
+      TRACK: ${{ matrix.track }}
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+      HF_HUB_DISABLE_XET: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: edd794b81912ed1a7dbfa98b94192ca6d27f13ea
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Pinned CPU dependencies and API smoke test
+        run: |
+          set -euo pipefail
+          nproc
+          free -m
+          df -h "$RUNNER_TEMP"
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0 soundfile==0.13.1
+          case "$TRACK" in
+            encoder|vad-fusion|turn-projection|duplex-q8|teacher-lora)
+              python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu ;;
+          esac
+          case "$TRACK" in
+            q4km|q5km|q6k|qwen17q4|qwen17q8)
+              python -m pip install transformers==4.51.3 jinja2==3.1.6
+              CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install llama-cpp-python==0.3.16
+              python -c 'from llama_cpp import Llama; from transformers import AutoTokenizer; assert callable(Llama.reset)' ;;
+            encoder)
+              python -m pip install transformers==4.51.3 safetensors==0.5.3
+              python -c 'from transformers import AutoTokenizer,AutoModel; import torch' ;;
+            edit)
+              python -m pip install spacy==3.8.7 click==8.1.8
+              python -m pip install https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+              python -c "import spacy; m=spacy.load('en_core_web_sm',disable=['ner']); assert m.meta['license']=='MIT'" ;;
+            vad-fusion)
+              python -m pip install fireredvad==0.0.2 onnxruntime==1.20.1
+              python -c 'import torch,onnxruntime; from fireredvad.core.detect_model import DetectModel; assert callable(torch.serialization.safe_globals)' ;;
+            duplex-q8)
+              python -m pip install sherpa-onnx==1.12.39 onnxruntime==1.20.1 transformers==4.48.3 pocket-tts==3.2.0
+              CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install llama-cpp-python==0.3.16
+              python -c 'import sherpa_onnx,onnxruntime; from pocket_tts import TTSModel; from llama_cpp import Llama' ;;
+            teacher-lora)
+              python -m pip install transformers==4.51.3 safetensors==0.5.3 accelerate==1.6.0 peft==0.15.2
+              python -c 'from peft import LoraConfig,get_peft_model; from transformers import AutoModelForCausalLM,AutoTokenizer' ;;
+            turn-projection) python -c 'import torch' ;;
+          esac
+          python -m pip check
+      - name: Execute bounded independent experiment
+        run: |
+          set -euo pipefail
+          export HF_HOME="$RUNNER_TEMP/team2-v6/hf"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/team2-v6/cache"
+          WORK="$RUNNER_TEMP/team2-v6"
+          mkdir -p "$WORK"
+          case "$TRACK" in
+            q4km) python -u team2_research/lena_v6_quant.py --size 0.6B --quant Q4_K_M --work "$WORK" ;;
+            q5km) python -u team2_research/lena_v6_quant.py --size 0.6B --quant Q5_K_M --work "$WORK" ;;
+            q6k) python -u team2_research/lena_v6_quant.py --size 0.6B --quant Q6_K --work "$WORK" ;;
+            qwen17q4) python -u team2_research/lena_v6_quant.py --size 1.7B --quant Q4_K_M --work "$WORK" ;;
+            qwen17q8) python -u team2_research/lena_v6_quant.py --size 1.7B --quant Q8_0 --work "$WORK" ;;
+            encoder) python -u team2_research/intent_v6_encoder.py --work "$WORK" ;;
+            edit) python -u team2_research/grammar_v6_edit.py ;;
+            vad-fusion) python -u team2_research/vad_v6_fusion.py --work "$WORK" ;;
+            turn-projection) python -u team2_research/turn_v6_projection.py --work "$WORK" ;;
+            duplex-q8) python -u team2_research/duplex_v6_q8.py --work "$WORK" ;;
+            teacher-lora) python -u team2_research/teacher_v6_lora.py --work "$WORK" ;;
+            *) exit 2 ;;
+          esac | tee "$WORK/aggregate.log"
+          python - "$WORK/aggregate.log" <<'PY'
+          import json,sys,os
+          rows=[]
+          for line in open(sys.argv[1]):
+              try:r=json.loads(line)
+              except ValueError:continue
+              if isinstance(r,dict) and ('experiment' in r or 'status' in r):rows.append(r)
+          assert rows,'no research metrics'
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('## Research metrics, not release acceptance\n\n')
+              f.write('Aggregate rows: '+str(len(rows))+'\n\n')
+              f.write('Explicit point passes: '+str(sum(r.get('quality_gate_pass') is True for r in rows))+'\n\n')
+              f.write('Explicit point failures: '+str(sum(r.get('quality_gate_pass') is False for r in rows))+'\n\n')
+              f.write('Human gold and device acceptance remain required. No automatic correction or release approval.\n')
+          PY
+      - name: Remove temporary model and data cache
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/team2-v6"
+  report:
+    needs: [preflight,research]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PREFLIGHT: ${{ needs.preflight.result }}
+      MATRIX_RESULT: ${{ needs.research.result }}
+    steps:
+      - name: Report technical completion separately
+        run: |
+          printf '## Team2 V6 stage 3\n\nPreflight: %s\n\nMatrix: %s\n\n' "$PREFLIGHT" "$MATRIX_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          printf 'All model and data work is research only. No deployment, APK build, automatic correction or redistribution.\n' >> "$GITHUB_STEP_SUMMARY"
+          test "$PREFLIGHT" = success && test "$MATRIX_RESULT" = success
