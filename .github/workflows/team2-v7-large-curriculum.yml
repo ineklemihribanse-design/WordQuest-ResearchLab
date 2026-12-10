@@ -1,0 +1,133 @@
+name: Team2 V7 large data curriculum
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-v7-large-curriculum.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: team2-real-voice-pilot
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+  HF_HUB_DISABLE_XET: '1'
+  HF_HUB_DISABLE_PROGRESS_BARS: '1'
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: b3fe596bb0026974d30ef231ff5bb19644389641
+          persist-credentials: false
+      - name: Verify previous runs and code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -m py_compile team2_research/v7_large_training.py team2_research/v7_large_mirror.py team2_research/v7_smart_turn_large_eval.py
+          python - <<'PY'
+          import json,os,urllib.request
+          for i in (48481521837,48481727167):
+              req=urllib.request.Request('https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/runs/'+str(i),headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
+              with urllib.request.urlopen(req,timeout=30) as r: j=json.load(r)
+              assert j['status']=='completed' and j['conclusion']=='success'
+          PY
+  independent:
+    needs: preflight
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        track: [turn-12, intent, frozen-eval]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: b3fe596bb0026974d30ef231ff5bb19644389641
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned research dependencies
+        env:
+          TRACK: ${{ matrix.track }}
+        run: |
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 soundfile==0.13.1 huggingface-hub==0.36.0
+          case "$TRACK" in
+            turn-12) python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu ;;
+            frozen-eval) python -m pip install transformers==4.51.3 onnxruntime==1.22.1 ;;
+          esac
+      - name: Execute independent large experiment
+        env:
+          TRACK: ${{ matrix.track }}
+        run: |
+          set -euo pipefail
+          case "$TRACK" in
+            turn-12) python -u team2_research/v7_large_training.py turn --shards 12 ;;
+            intent) python -u team2_research/v7_large_training.py intent ;;
+            frozen-eval) python -u team2_research/v7_smart_turn_large_eval.py ;;
+          esac | tee "$RUNNER_TEMP/metrics.jsonl"
+          cat "$RUNNER_TEMP/metrics.jsonl" >> "$GITHUB_STEP_SUMMARY"
+  mirror:
+    needs: preflight
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: b3fe596bb0026974d30ef231ff5bb19644389641
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==1.26.4 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0
+      - name: Append verified train shards to private HF
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          python -u team2_research/v7_large_mirror.py | tee "$RUNNER_TEMP/mirror.json"
+          cat "$RUNNER_TEMP/mirror.json" >> "$GITHUB_STEP_SUMMARY"
+  expanded-turn:
+    needs: independent
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: b3fe596bb0026974d30ef231ff5bb19644389641
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 soundfile==0.13.1 huggingface-hub==0.36.0
+          python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+      - name: Train expanded 24-shard GRU after first-stage technical completion
+        run: |
+          set -euo pipefail
+          python -u team2_research/v7_large_training.py turn --shards 24 | tee "$RUNNER_TEMP/metrics.jsonl"
+          cat "$RUNNER_TEMP/metrics.jsonl" >> "$GITHUB_STEP_SUMMARY"
+  report:
+    needs: [preflight, independent, mirror, expanded-turn]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PRE: ${{ needs.preflight.result }}
+      BASE: ${{ needs.independent.result }}
+      MIRROR: ${{ needs.mirror.result }}
+      EXPANDED: ${{ needs.expanded-turn.result }}
+    steps:
+      - run: |
+          printf '## V7 large curriculum\n\nPreflight: %s\nIndependent: %s\nMirror: %s\nExpanded: %s\n\nResearch only; technical completion does not equal quality acceptance.\n' "$PRE" "$BASE" "$MIRROR" "$EXPANDED" >> "$GITHUB_STEP_SUMMARY"
+          test "$PRE" = success && test "$BASE" = success && test "$MIRROR" = success && test "$EXPANDED" = success
