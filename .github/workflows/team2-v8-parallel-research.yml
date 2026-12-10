@@ -1,0 +1,64 @@
+name: Team2 V8 parallel intent and grammar research
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-v8-parallel-research.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team2-v8-parallel-research
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  HF_HUB_DISABLE_XET: '1'
+  HF_HUB_DISABLE_PROGRESS_BARS: '1'
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+jobs:
+  research:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - name: intent-depth4
+            script: v8_intent_depth.py
+            depth: '4'
+          - name: intent-depth6
+            script: v8_intent_depth.py
+            depth: '6'
+          - name: grammar-anchors
+            script: v8_grammar_anchor.py
+            depth: '4'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      WQ_INTENT_DEPTH: ${{ matrix.depth }}
+      RESEARCH_SCRIPT: ${{ matrix.script }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Syntax and dependencies
+        run: |
+          set -euo pipefail
+          python -m py_compile team2_research/v8_intent_depth.py team2_research/v8_grammar_anchor.py
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0 transformers==4.51.3 safetensors==0.5.3 sentencepiece==0.2.0
+          python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+      - name: Train and evaluate research candidate
+        run: |
+          set -euo pipefail
+          python -u "team2_research/$RESEARCH_SCRIPT" | tee "$RUNNER_TEMP/research.jsonl"
+      - name: Record research metrics without exporting weights
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/research.jsonl" ]; then
+            cat "$RUNNER_TEMP/research.jsonl" >> "$GITHUB_STEP_SUMMARY"
+          fi
