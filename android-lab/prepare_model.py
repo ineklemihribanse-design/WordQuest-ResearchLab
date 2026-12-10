@@ -9,7 +9,16 @@ rev="132c3327b3150dc081f14035e1d31adb6db5074a"
 vocab=json.loads(pathlib.Path(hf_hub_download(src,"vocab.json",revision=rev,token=False)).read_text())
 assert vocab["[PAD]"]==40 and sorted(vocab.values())==list(range(len(vocab))), "invalid tokenizer IDs"
 cfg=json.loads(pathlib.Path(hf_hub_download(src,"config.json",revision=rev,token=False)).read_text())
-assert cfg["vocab_size"]==len(vocab) and cfg["pad_token_id"]==vocab["[PAD]"],"source checkpoint tokenizer mismatch"
+# Tokenizers may expose BOS/EOS entries outside the acoustic head. Only
+# documented special tokens may be excluded, never actual phonemes.
+head=int(cfg["vocab_size"])
+extra={k:i for k,i in vocab.items() if i>=head}
+assert set(extra)<= {"<s>","</s>","[BOS]","[EOS]"}, f"unexpected out-of-head tokens: {extra}"
+vocab={k:i for k,i in vocab.items() if i<head}
+assert sorted(vocab.values())==list(range(head)) and cfg["pad_token_id"]==vocab["[PAD]"],"source checkpoint tokenizer mismatch"
+phones="AA AE AH AO AW AY B CH D DH EH ER EY F G HH IH IY JH K L M N NG OW OY P R S SH T TH UH UW V W Y Z ZH".split()
+assert set(phones)<=set(vocab), "missing real phoneme IDs"
+print("TOKENIZER_HEAD",head,"specials_outside_head",extra,flush=True)
 outdir=pathlib.Path("android-lab/app/src/main/assets/baseline")
 outdir.mkdir(parents=True,exist_ok=True)
 dest=outdir/"model.onnx"
