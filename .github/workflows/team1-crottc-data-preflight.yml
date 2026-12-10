@@ -1,0 +1,53 @@
+name: SpeechLab CROTTC and independent data preflight
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-crottc-data-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Fetch metadata only; never execute unreviewed external code or deserialize checkpoints
+        run: |
+          python -m pip install huggingface_hub==0.36.0
+          python -u - <<'PY'
+          import ast,hashlib,json,pathlib,urllib.request
+          from huggingface_hub import HfApi,hf_hub_download
+          api=HfApi(token=False)
+          model="Haopeng/CROTTC-IF-l2-arctic"
+          rev="04092bbd6dc028f80ccab8c7939edece6b32183b"
+          def emit(tag,data):print(tag,json.dumps(data,allow_nan=False),flush=True)
+          try:
+              info=api.model_info(model,revision=rev,files_metadata=True)
+              card=info.card_data.to_dict() if info.card_data else {}
+              files={s.rfilename:s.size for s in info.siblings}
+              emit("CROTTC_METADATA",{"model":model,"revision":info.sha,"weight_license":card.get("license"),"gated":info.gated,"bytes":sum(v or 0 for v in files.values()),"checkpoints":{k:v for k,v in files.items() if k.endswith(".ckpt")},"dataset":card.get("datasets"),"status":"metadata_only"})
+              for filename in ("manifest.json","requirements.txt","custom_interface.py","hyperparams.yaml"):
+                  if filename not in files or (files[filename] or 0)>500000:continue
+                  p=pathlib.Path(hf_hub_download(model,filename,revision=rev,token=False));raw=p.read_bytes()
+                  item={"file":filename,"sha256":hashlib.sha256(raw).hexdigest(),"bytes":len(raw)}
+                  if filename.endswith(".py"):
+                      tree=ast.parse(raw.decode())
+                      item["imports"]=sorted({x.module or "" for x in ast.walk(tree) if isinstance(x,ast.ImportFrom)}|{v.name for x in ast.walk(tree) if isinstance(x,ast.Import) for v in x.names})
+                      item["review_required"]=True
+                  if filename=="manifest.json":
+                      m=json.loads(raw);item["manifest_keys"]=sorted(m)
+                  emit("CROTTC_SOURCE_AUDIT",item)
+              emit("CROTTC_STATUS",{"checkpoint_executed":False,"reason":"checkpoint terms, deserialization and original training speaker overlap require review","release_approved":False})
+          except Exception as e:emit("CROTTC_PREFLIGHT_FAILED",{"type":type(e).__name__})
+          try:
+              data=api.dataset_info("KoelLabs/EpaDB")
+              emit("EXTERNAL_EPADB",{"gated":data.gated,"revision":data.sha,"license":data.card_data.to_dict().get("license") if data.card_data else None,"audio_downloaded":False})
+          except Exception as e:emit("EXTERNAL_EPADB",{"error_type":type(e).__name__})
+          try:
+              with urllib.request.urlopen("https://zenodo.org/api/records/22690685",timeout=45) as f:r=json.load(f)
+              emit("EXTERNAL_MRPL2",{"access_right":r.get("metadata",{}).get("access_right"),"license":r.get("metadata",{}).get("license"),"version":r.get("metadata",{}).get("version"),"files":[{"key":x.get("key"),"size":x.get("size")} for x in r.get("files",[])],"audio_downloaded":False})
+          except Exception as e:emit("EXTERNAL_MRPL2",{"error_type":type(e).__name__})
+          PY
