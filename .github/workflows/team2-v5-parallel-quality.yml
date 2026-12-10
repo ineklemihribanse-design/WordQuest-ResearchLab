@@ -1,0 +1,172 @@
+name: Team2 V5 parallel quality and reliability stage 1
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-v5-parallel-quality.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team2-real-voice-pilot
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Verify source and mathematical contracts
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          nproc
+          free -m
+          df -h "$RUNNER_TEMP"
+          python -m pip install numpy==1.26.4 scipy==1.15.3
+          python -m py_compile team2_research/reliability_v5.py team2_research/blimp_v5.py team2_research/intent_v5_contrastive.py team2_research/lena_v5_diagnose.py team2_research/predictive_turn_v5.py team2_research/firered_v5.py team2_research/asr_confidence_v5.py team2_research/grammar_v5_structure.py
+          python team2_research/reliability_v5.py
+          python team2_research/live_policy_regression.py
+  independent:
+    name: Research - ${{ matrix.track }}
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        track: [mirror, grammar-structure, intent, blimp, qwen-f16, qwen-q4, qwen-q8, turn, firered, asr-confidence]
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TRACK: ${{ matrix.track }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Resource and dependency preflight
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          nproc
+          free -m
+          df -h "$RUNNER_TEMP"
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0 soundfile==0.13.1
+          case "$TRACK" in
+            blimp|intent|firered)
+              python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu ;;
+          esac
+          case "$TRACK" in
+            blimp|intent) python -m pip install transformers==4.51.3 safetensors==0.5.3 ;;
+            qwen-*)
+              python -m pip install transformers==4.51.3 jinja2==3.1.6
+              CMAKE_BUILD_PARALLEL_LEVEL=2 python -m pip install llama-cpp-python==0.3.16 ;;
+            grammar-structure)
+              python -m pip install spacy==3.8.7
+              python -m pip install https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl ;;
+            firered) python -m pip install fireredvad==0.0.2 onnxruntime==1.20.1 ;;
+            asr-confidence) python -m pip install sherpa-onnx==1.12.39 ;;
+          esac
+          python -m pip check
+      - name: Verify critical API before research
+        run: |
+          set -euo pipefail
+          python - "$TRACK" <<'PY'
+          import sys
+          t=sys.argv[1]
+          if t in ('blimp','intent'):
+              from transformers import AutoTokenizer,AutoModel,AutoModelForMaskedLM
+              import torch
+          elif t.startswith('qwen-'):
+              from llama_cpp import Llama
+              from transformers import AutoTokenizer
+              assert callable(Llama.reset)
+          elif t=='grammar-structure':
+              import spacy
+              m=spacy.load('en_core_web_sm',disable=['ner'])
+              assert m.meta['license']=='MIT' and m.meta['version']=='3.8.0'
+          elif t=='firered':
+              import torch,onnxruntime
+              from fireredvad.core.detect_model import DetectModel
+              from fireredvad.core.audio_feat import AudioFeat
+              assert callable(torch.serialization.safe_globals)
+          elif t=='asr-confidence':
+              import sherpa_onnx as so
+              assert callable(so.OnlineRecognizer.from_transducer)
+              assert callable(so.OfflineRecognizer.from_moonshine)
+          print('QUALITY_V5_PREFLIGHT_OK',t)
+          PY
+      - name: Mirror licensed BLiMP evaluation-only dataset
+        if: matrix.track == 'mirror'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          export HF_HOME="$RUNNER_TEMP/team2-quality-v5/hf"
+          python -u team2_research/blimp_v5.py --track mirror --work "$RUNNER_TEMP/team2-quality-v5" 2>/dev/null
+      - name: Execute independent quality research
+        if: matrix.track != 'mirror'
+        run: |
+          set -euo pipefail
+          export HF_HOME="$RUNNER_TEMP/team2-quality-v5/hf"
+          WORK="$RUNNER_TEMP/team2-quality-v5"
+          mkdir -p "$WORK"
+          case "$TRACK" in
+            blimp) python -u team2_research/blimp_v5.py --track bench --work "$WORK" --cap 12 ;;
+            grammar-structure) python -u team2_research/grammar_v5_structure.py ;;
+            intent) python -u team2_research/intent_v5_contrastive.py --work "$WORK" ;;
+            qwen-f16) python -u team2_research/lena_v5_diagnose.py --quant f16 --work "$WORK" ;;
+            qwen-q4) python -u team2_research/lena_v5_diagnose.py --quant Q4_0 --work "$WORK" ;;
+            qwen-q8) python -u team2_research/lena_v5_diagnose.py --quant Q8_0 --work "$WORK" ;;
+            turn) python -u team2_research/predictive_turn_v5.py --work "$WORK" ;;
+            firered) python -u team2_research/firered_v5.py --work "$WORK" ;;
+            asr-confidence) python -u team2_research/asr_confidence_v5.py --work "$WORK" ;;
+            *) exit 2 ;;
+          esac | tee "$WORK/aggregate.log"
+          python - "$WORK/aggregate.log" <<'PY'
+          import json,sys,os
+          rows=[]
+          for line in open(sys.argv[1]):
+              try:r=json.loads(line)
+              except ValueError:continue
+              if isinstance(r,dict) and ('experiment' in r or 'status' in r):rows.append(r)
+          assert rows,'missing aggregate result'
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('## Research-only quality outcomes\n\n')
+              f.write('Aggregate rows: '+str(len(rows))+'\n\n')
+              f.write('Explicit point quality passes: '+str(sum(r.get('quality_gate_pass') is True for r in rows))+'\n\n')
+              f.write('Explicit point quality fails: '+str(sum(r.get('quality_gate_pass') is False for r in rows))+'\n\n')
+              f.write('No release approval. Missing human, independent learner, device and sealed-gold evidence remain blocked.\n')
+          PY
+      - name: Clean temporary research data and weights
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/team2-quality-v5"
+  report:
+    name: Separate execution status from product acceptance
+    needs: [preflight, independent]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PREFLIGHT: ${{ needs.preflight.result }}
+      MATRIX_RESULT: ${{ needs.independent.result }}
+    steps:
+      - name: Record stage outcome
+        run: |
+          printf '## Team2 V5 stage 1\n\nPreflight: %s\n\nMatrix: %s\n\n' "$PREFLIGHT" "$MATRIX_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Parallel independent work; max 2 CPU jobs. Technical success is not a quality pass. No model deployment, APK build, version change or automatic correction activation. Read each job quality metrics.\n' >> "$GITHUB_STEP_SUMMARY"
+          test "$PREFLIGHT" = success && test "$MATRIX_RESULT" = success
