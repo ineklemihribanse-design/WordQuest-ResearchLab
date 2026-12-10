@@ -1,0 +1,510 @@
+{
+  "schema": 1,
+  "date": "2026-12-10",
+  "purpose": "Pre-register all 70 original diagnosis research experiments without treating partial proxies, successful execution, or blocked tests as passed.",
+  "policy": {
+    "resource": "No fixed percentages; independent jobs parallel up to provider capacity; do not purchase GPU or paid quota without separate consent.",
+    "split": "speaker-separated fit/cal/dev; existing development not independent final; all thresholds selected without dev; independent cohort required for acceptance",
+    "release_approved": false,
+    "acceptance": "Joint precision, recall, clean FAR, per-phone support, uncertainty and independent risk audit; no-alert policy is not success",
+    "data": "Research-only aggregate outputs; no public voice rows or model weights; licensing before deployment"
+  },
+  "runs": {
+    "stage1": 48472451876,
+    "encoder_corrected_retry": 48472680791,
+    "alignment": 48472899854,
+    "previous_decision_queue": 48410272125
+  },
+  "experiments": [
+    {
+      "id": "A01",
+      "experiment": "Frozen HuBERT OBS probe",
+      "status": "running_proxy",
+      "evidence_or_dependency": "stage1 corrected encoder",
+      "limitation": "Uses automatic spans, not sequence CTC."
+    },
+    {
+      "id": "A02",
+      "experiment": "HuBERT last 2 layers",
+      "status": "pending_gpu",
+      "evidence_or_dependency": "GPU preflight",
+      "limitation": ""
+    },
+    {
+      "id": "A03",
+      "experiment": "HuBERT last 4 layers",
+      "status": "pending_gpu",
+      "evidence_or_dependency": "GPU preflight",
+      "limitation": ""
+    },
+    {
+      "id": "A04",
+      "experiment": "HuBERT last 6 layers",
+      "status": "pending_gpu",
+      "evidence_or_dependency": "GPU preflight",
+      "limitation": ""
+    },
+    {
+      "id": "A05",
+      "experiment": "WavLM Base+ phoneme training",
+      "status": "running_proxy",
+      "evidence_or_dependency": "stage1 corrected encoder",
+      "limitation": "Frozen probe first; fine tuning pending."
+    },
+    {
+      "id": "A06",
+      "experiment": "Reference-independent CTC",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48402470260",
+      "limitation": "Whole-sequence objective ablation completed; inspect exact outcomes."
+    },
+    {
+      "id": "A07",
+      "experiment": "CTC plus focal loss",
+      "status": "pending",
+      "evidence_or_dependency": "A baseline",
+      "limitation": ""
+    },
+    {
+      "id": "A08",
+      "experiment": "CTC plus contrastive loss",
+      "status": "pending",
+      "evidence_or_dependency": "A baseline",
+      "limitation": ""
+    },
+    {
+      "id": "A09",
+      "experiment": "CTC plus phonetic attributes",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48402470260",
+      "limitation": "Attributes arm; evaluate differences from planned method."
+    },
+    {
+      "id": "A10",
+      "experiment": "Multitask and objective ablation",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48402470260",
+      "limitation": "Completed execution not acceptance."
+    },
+    {
+      "id": "B01",
+      "experiment": "39 independent logistic regression specialists",
+      "status": "running",
+      "evidence_or_dependency": "48472451876",
+      "limitation": ""
+    },
+    {
+      "id": "B02",
+      "experiment": "39 independent MLP specialists",
+      "status": "running",
+      "evidence_or_dependency": "48472451876",
+      "limitation": ""
+    },
+    {
+      "id": "B03",
+      "experiment": "39 independent LightGBM specialists",
+      "status": "pending",
+      "evidence_or_dependency": "B01/B02 baseline",
+      "limitation": "HGB comparison running; not LightGBM."
+    },
+    {
+      "id": "B04",
+      "experiment": "Shared trunk with 39 expected-phone heads",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48410272125",
+      "limitation": "Pooled shared all39 approach, not necessarily 39 separate heads."
+    },
+    {
+      "id": "B05",
+      "experiment": "Phonetic-group specialist networks",
+      "status": "pending",
+      "evidence_or_dependency": "B support inventory",
+      "limitation": ""
+    },
+    {
+      "id": "B06",
+      "experiment": "Supervised contrastive learning",
+      "status": "pending",
+      "evidence_or_dependency": "B support inventory",
+      "limitation": ""
+    },
+    {
+      "id": "B07",
+      "experiment": "Triplet loss minimal pairs",
+      "status": "pending",
+      "evidence_or_dependency": "verified pair labels",
+      "limitation": ""
+    },
+    {
+      "id": "B08",
+      "experiment": "Hard-negative mining",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "prior event/score research",
+      "limitation": "Audit exact results and cohort before reuse."
+    },
+    {
+      "id": "B09",
+      "experiment": "Speaker-independent acoustic normalization",
+      "status": "running",
+      "evidence_or_dependency": "48472451876",
+      "limitation": "Context repair; disjoint enrollment variant, development only."
+    },
+    {
+      "id": "B10",
+      "experiment": "Physical plus deep representations",
+      "status": "running_proxy",
+      "evidence_or_dependency": "48472451876",
+      "limitation": "A/B context fusion; broader all39 fusion pending."
+    },
+    {
+      "id": "C01",
+      "experiment": "Reproduce PER-MDD",
+      "status": "pending",
+      "evidence_or_dependency": "upstream implementation and license review",
+      "limitation": "Current retrieval is not PER-MDD reproduction."
+    },
+    {
+      "id": "C02",
+      "experiment": "HuBERT plus FAISS",
+      "status": "running",
+      "evidence_or_dependency": "48472680791",
+      "limitation": ""
+    },
+    {
+      "id": "C03",
+      "experiment": "WavLM plus FAISS",
+      "status": "running",
+      "evidence_or_dependency": "48472680791",
+      "limitation": ""
+    },
+    {
+      "id": "C04",
+      "experiment": "Wav2Vec2 plus FAISS",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48410272125",
+      "limitation": "Directional comparison; not complete all39."
+    },
+    {
+      "id": "C05",
+      "experiment": "Cosine versus Mahalanobis distance",
+      "status": "pending",
+      "evidence_or_dependency": "frozen representation bank",
+      "limitation": "Cosine running; Mahalanobis not yet implemented."
+    },
+    {
+      "id": "C06",
+      "experiment": "Multimodal per-phone prototypes",
+      "status": "running_proxy",
+      "evidence_or_dependency": "48472680791",
+      "limitation": "Single class centroid; multiple prototypes pending."
+    },
+    {
+      "id": "C07",
+      "experiment": "Context-sensitive retrieval",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48410272125",
+      "limitation": "Mean/center/three-part representation; full context metric pending."
+    },
+    {
+      "id": "C08",
+      "experiment": "Independent CROTTC-IF inference",
+      "status": "pending",
+      "evidence_or_dependency": "upstream code and license review",
+      "limitation": ""
+    },
+    {
+      "id": "AL01",
+      "experiment": "CTC forward-backward alignment",
+      "status": "running_proxy",
+      "evidence_or_dependency": "48472899854",
+      "limitation": "Exact forward sums, not posterior boundary forward-backward."
+    },
+    {
+      "id": "AL02",
+      "experiment": "N-best phone paths",
+      "status": "pending",
+      "evidence_or_dependency": "lattice results",
+      "limitation": ""
+    },
+    {
+      "id": "AL03",
+      "experiment": "Segmentation-Free GOP",
+      "status": "pending",
+      "evidence_or_dependency": "paper reproduction",
+      "limitation": "Local CTC sums are not full segmentation-free GOP."
+    },
+    {
+      "id": "AL04",
+      "experiment": "Phonologically constrained alignment-free GOP",
+      "status": "running_proxy",
+      "evidence_or_dependency": "48472899854",
+      "limitation": "All39 rivals and top3 acoustic baseline; explicit phonological constraints pending."
+    },
+    {
+      "id": "AL05",
+      "experiment": "Reference-independent beam search",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48402470260",
+      "limitation": "Inspect sequence decoding and constraints before claiming equivalent."
+    },
+    {
+      "id": "AL06",
+      "experiment": "Deletion alternatives",
+      "status": "running",
+      "evidence_or_dependency": "48472899854",
+      "limitation": ""
+    },
+    {
+      "id": "AL07",
+      "experiment": "Insertion alternatives",
+      "status": "running",
+      "evidence_or_dependency": "48472899854",
+      "limitation": "Internal single-insertion gaps only."
+    },
+    {
+      "id": "AL08",
+      "experiment": "Boundary uncertainty for DecisionLab",
+      "status": "running_proxy",
+      "evidence_or_dependency": "48472899854",
+      "limitation": "Multi-window likelihood comparison; explicit posterior uncertainty pending."
+    },
+    {
+      "id": "D01",
+      "experiment": "Logistic stacking",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48410272125",
+      "limitation": "Grouped A/B/C fusion."
+    },
+    {
+      "id": "D02",
+      "experiment": "LightGBM stacking",
+      "status": "pending",
+      "evidence_or_dependency": "matched out-of-fold evidence",
+      "limitation": ""
+    },
+    {
+      "id": "D03",
+      "experiment": "CatBoost stacking",
+      "status": "pending",
+      "evidence_or_dependency": "matched out-of-fold evidence",
+      "limitation": ""
+    },
+    {
+      "id": "D04",
+      "experiment": "Phone-conditioned mixture of experts",
+      "status": "pending",
+      "evidence_or_dependency": "independent expert scores",
+      "limitation": ""
+    },
+    {
+      "id": "D05",
+      "experiment": "Separate detection and diagnosis heads",
+      "status": "running",
+      "evidence_or_dependency": "48472451876;48472899854",
+      "limitation": "Separate fitted detection/exact probability for specialist and lattice arms."
+    },
+    {
+      "id": "D06",
+      "experiment": "Isotonic calibration",
+      "status": "running",
+      "evidence_or_dependency": "48472451876",
+      "limitation": "Fit-speaker OOF predictions; cal threshold."
+    },
+    {
+      "id": "D07",
+      "experiment": "Beta calibration",
+      "status": "running",
+      "evidence_or_dependency": "48472451876",
+      "limitation": "Logistic beta features, unconstrained coefficients."
+    },
+    {
+      "id": "D08",
+      "experiment": "Temperature scaling",
+      "status": "pending",
+      "evidence_or_dependency": "matched logits",
+      "limitation": "Platt comparison running, not temperature scaling."
+    },
+    {
+      "id": "D09",
+      "experiment": "Learn-then-Test risk control",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48410272125",
+      "limitation": "Simultaneous speaker-level fixed grid; infeasible with 6 cal speakers, not full paper reproduction."
+    },
+    {
+      "id": "D10",
+      "experiment": "Selective classification",
+      "status": "running_proxy",
+      "evidence_or_dependency": "48472451876;48472680791",
+      "limitation": "Abstention and fixed cal thresholds; complete risk coverage curve pending."
+    },
+    {
+      "id": "D11",
+      "experiment": "Conformal prediction",
+      "status": "pending",
+      "evidence_or_dependency": "independent calibration units",
+      "limitation": "No validity claim with reused development speakers."
+    },
+    {
+      "id": "D12",
+      "experiment": "Noise and OOD detection",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48409637840",
+      "limitation": "Robustness completed; explicit OOD detector pending."
+    },
+    {
+      "id": "AC01",
+      "experiment": "AE vs EH",
+      "status": "running",
+      "evidence_or_dependency": "48472451876",
+      "limitation": "Context repair; rare-direction support guard."
+    },
+    {
+      "id": "AC02",
+      "experiment": "IH vs IY",
+      "status": "running",
+      "evidence_or_dependency": "48472451876",
+      "limitation": ""
+    },
+    {
+      "id": "AC03",
+      "experiment": "TH vs T",
+      "status": "running",
+      "evidence_or_dependency": "48472451876",
+      "limitation": ""
+    },
+    {
+      "id": "AC04",
+      "experiment": "DH vs D",
+      "status": "running_proxy",
+      "evidence_or_dependency": "48472451876",
+      "limitation": "All39 specialist coverage; pair-specific supported evidence not yet verified."
+    },
+    {
+      "id": "AC05",
+      "experiment": "D vs T",
+      "status": "running",
+      "evidence_or_dependency": "48472451876",
+      "limitation": "Context-dependent VOT proxy only."
+    },
+    {
+      "id": "AC06",
+      "experiment": "V vs W",
+      "status": "running_proxy",
+      "evidence_or_dependency": "48472451876",
+      "limitation": "All39 support; explicit pair-specific model pending."
+    },
+    {
+      "id": "AC07",
+      "experiment": "S vs Z and SH vs CH",
+      "status": "running_proxy",
+      "evidence_or_dependency": "48472451876",
+      "limitation": "All39 support; explicit pair-specific model pending."
+    },
+    {
+      "id": "AC08",
+      "experiment": "All-phone physical context features",
+      "status": "running",
+      "evidence_or_dependency": "48472451876",
+      "limitation": "Automatic spans; human labels supervise observed identities."
+    },
+    {
+      "id": "ST01",
+      "experiment": "Syllable boundaries",
+      "status": "pending",
+      "evidence_or_dependency": "verified syllable labels",
+      "limitation": ""
+    },
+    {
+      "id": "ST02",
+      "experiment": "Primary stress classification",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48396821400",
+      "limitation": "Posterior rubric task; inspect actual label semantics."
+    },
+    {
+      "id": "ST03",
+      "experiment": "F0 duration energy model",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48376743031",
+      "limitation": ""
+    },
+    {
+      "id": "ST04",
+      "experiment": "Context-sensitive stress model",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48376743031",
+      "limitation": "Word-local stress experiment; inspect before claiming exact."
+    },
+    {
+      "id": "ST05",
+      "experiment": "WavLM stress model",
+      "status": "pending",
+      "evidence_or_dependency": "WavLM preflight and gold stress data",
+      "limitation": ""
+    },
+    {
+      "id": "ST06",
+      "experiment": "US/UK stress variants",
+      "status": "pending",
+      "evidence_or_dependency": "verified dialect/word stress labels",
+      "limitation": ""
+    },
+    {
+      "id": "V01",
+      "experiment": "Human-reviewed hard errors",
+      "status": "pending_annotation",
+      "evidence_or_dependency": "consenting human annotators / authorized labels",
+      "limitation": "No machine labels counted as verified human annotations."
+    },
+    {
+      "id": "V02",
+      "experiment": "Motor disagreement mining",
+      "status": "pending",
+      "evidence_or_dependency": "paired A/B/C predictions and authorized storage",
+      "limitation": ""
+    },
+    {
+      "id": "V03",
+      "experiment": "False alarms on correct phones",
+      "status": "pending",
+      "evidence_or_dependency": "matched predictions and authorized storage",
+      "limitation": ""
+    },
+    {
+      "id": "V04",
+      "experiment": "Real minimal pairs",
+      "status": "pending_annotation",
+      "evidence_or_dependency": "independent authorized paired recordings",
+      "limitation": ""
+    },
+    {
+      "id": "V05",
+      "experiment": "Controlled synthetic errors",
+      "status": "pending",
+      "evidence_or_dependency": "real-label baseline and provenance",
+      "limitation": "Synthetic data never independent gold test."
+    },
+    {
+      "id": "V06",
+      "experiment": "Microphone and noise augmentation",
+      "status": "existing_comparison",
+      "evidence_or_dependency": "48409637840",
+      "limitation": "Noise robustness existing; expanded device training pending."
+    },
+    {
+      "id": "V07",
+      "experiment": "Independent external speaker validation",
+      "status": "blocked",
+      "evidence_or_dependency": "new independent authorized learner cohort",
+      "limitation": "Reused L2 dev is not a final test."
+    },
+    {
+      "id": "V08",
+      "experiment": "Accent vs genuine pronunciation error",
+      "status": "blocked",
+      "evidence_or_dependency": "expert labels and accepted variants",
+      "limitation": ""
+    }
+  ]
+}
