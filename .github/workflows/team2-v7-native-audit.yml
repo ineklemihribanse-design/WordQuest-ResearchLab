@@ -1,0 +1,26 @@
+name: Team2 V7 Android native audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-v7-native-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team2-v7-native-audit
+  cancel-in-progress: false
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 6b6a69341887a59df3063788e9a85c1feaf71e3b
+          persist-credentials: false
+      - name: Check Python syntax and inspect release AARs without executing them
+        run: |
+          set -euo pipefail
+          python -m py_compile team2_research/v7_android_native_audit.py
+          python -u team2_research/v7_android_native_audit.py | tee "$RUNNER_TEMP/audit.jsonl"
+          cat "$RUNNER_TEMP/audit.jsonl" >> "$GITHUB_STEP_SUMMARY"
