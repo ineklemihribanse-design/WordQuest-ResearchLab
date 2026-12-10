@@ -2,7 +2,7 @@ name: Team2 Lena four-engine overlapped first buffer
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/team2-lena-kokoro-overlap.yml']
+    paths: ['.github/workflows/team2-lena-kokoro-overlap.yml','team2_research/lena_kokoro_overlap.py']
   workflow_dispatch:
 permissions:
   contents: read
