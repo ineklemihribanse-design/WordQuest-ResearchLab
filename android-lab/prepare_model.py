@@ -9,21 +9,32 @@ rev="132c3327b3150dc081f14035e1d31adb6db5074a"
 vocab=json.loads(pathlib.Path(hf_hub_download(src,"vocab.json",revision=rev,token=False)).read_text())
 assert vocab["[PAD]"]==40 and sorted(vocab.values())==list(range(len(vocab))), "invalid tokenizer IDs"
 cfg=json.loads(pathlib.Path(hf_hub_download(src,"config.json",revision=rev,token=False)).read_text())
-# Tokenizers may expose BOS/EOS entries outside the acoustic head. Only
-# documented special tokens may be excluded, never actual phonemes.
-full_vocab=dict(vocab)
+# vocab.json is the base dictionary, not necessarily the complete tokenizer.
+# The converter documents BOS/EOS in addition to the 39 phones, UNK and PAD.
+# Reconstruct the full pinned tokenizer with Transformers, never assign IDs
+# from guessed output positions or resize/truncate the acoustic head.
+import subprocess,sys
+subprocess.check_call([sys.executable,"-m","pip","install","transformers==4.56.2"])
+from transformers import Wav2Vec2CTCTokenizer
+base_vocab=dict(vocab)
+tokenizer_folder=snapshot_download(src,revision=rev,allow_patterns=["vocab.json","tokenizer*","added_tokens.json","special_tokens_map.json","config.json"],token=False)
+tokenizer=Wav2Vec2CTCTokenizer.from_pretrained(tokenizer_folder,local_files_only=True,unk_token="[UNK]",pad_token="[PAD]")
+full_vocab=tokenizer.get_vocab()
 phones="AA AE AH AO AW AY B CH D DH EH ER EY F G HH IH IY JH K L M N NG OW OY P R S SH T TH UH UW V W Y Z ZH".split()
+assert all(full_vocab.get(k)==i for k,i in base_vocab.items()), "base tokenizer IDs changed"
+assert set(base_vocab)==set(phones)|{"[UNK]","[PAD]"}, "unexpected base dictionary"
+assert set(full_vocab)-set(base_vocab)=={"<s>","</s>"}, "unexpected added tokenizer entries"
+assert tokenizer.pad_token_id==40 and tokenizer.unk_token_id==39
+assert tokenizer.bos_token_id==full_vocab["<s>"] and tokenizer.eos_token_id==full_vocab["</s>"]
 def vocabulary_for_head(head):
+    assert head in (len(base_vocab),len(full_vocab)), f"unsupported acoustic head: {head}"
     extra={k:i for k,i in full_vocab.items() if i>=head}
-    assert set(extra)<= {"<s>","</s>","[BOS]","[EOS]"}, f"unexpected out-of-head tokens: {extra}"
+    assert set(extra)<={"<s>","</s>"}, f"unexpected out-of-head tokens: {extra}"
     v={k:i for k,i in full_vocab.items() if i<head}
     assert sorted(v.values())==list(range(head)) and v.get("[PAD]")==40 and set(phones)<=set(v), "invalid acoustic head vocabulary"
     return v
-# The converter explicitly documents 41 output tokens and CTC blank 40.
-# Source config padding may refer to a different tokenizer convention; do
-# not infer the CTC blank from that field or use it to resize weight tensors.
-vocab=vocabulary_for_head(41)
-print("TOKENIZER_METADATA",json.dumps({"config_head":cfg.get("vocab_size"),"config_pad":cfg.get("pad_token_id"),"tokenizer_pad":full_vocab.get("[PAD]"),"tokenizer":full_vocab}),flush=True)
+vocab=vocabulary_for_head(cfg["vocab_size"])
+print("TOKENIZER_METADATA",json.dumps({"config_head":cfg.get("vocab_size"),"config_pad":cfg.get("pad_token_id"),"tokenizer_pad":tokenizer.pad_token_id,"base_vocab":base_vocab,"full_vocab":full_vocab,"bos":tokenizer.bos_token_id,"eos":tokenizer.eos_token_id}),flush=True)
 outdir=pathlib.Path("android-lab/app/src/main/assets/baseline")
 outdir.mkdir(parents=True,exist_ok=True)
 dest=outdir/"model.onnx"
