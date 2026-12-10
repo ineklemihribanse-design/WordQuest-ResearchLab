@@ -1,0 +1,2 @@
+# Identity13
+12 comparisons: two exact Identity12 mixed controls, two prototype verifiers, eight weighted variants. Clean and observed identity prototypes use only training speakers in each fold; no held labels enter features. Calibration-only thresholds. Same 12/6/6 L2-ARCTIC cohort, 97,286 matched positions in previous run, no new independent learner validation. No raw data or weight export. No APK changes.
