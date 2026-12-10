@@ -188,7 +188,7 @@ def collect(root):
     assert rows
     data=dict(E=np.array([r[0] for r in rows]),Y=np.array([r[1] for r in rows]),S=np.array([r[2] for r in rows]),P=np.array([r[3] for r in rows]))
     for k,j in (("B",4),("C",5),("N",6),("A",7)):data[k]=np.stack([r[j] for r in rows]).astype("f")
-    print("CONTEXT_BANK",json.dumps(dict(audit=audit,rows=len(rows),speakers=len(set(data["S"])),scope="disjoint enrollment; automatic reference context; reused dev; no verified VOT")),flush=True)
+    print("CONTEXT_BANK",json.dumps(dict(audit={k:int(v) for k,v in audit.items()},rows=len(rows),speakers=len(set(data["S"])),scope="disjoint enrollment; automatic reference context; reused dev; no verified VOT")),flush=True)
     return data
 def make(kind):
     if kind=="hgb":return HistGradientBoostingClassifier(max_iter=120,max_leaf_nodes=12,l2_regularization=5,random_state=762)
@@ -249,6 +249,7 @@ def selftest():
     assert profile([(IDX["AE"],np.ones(3))]*40) is None
     raw,norm=vowel_features(np.ones((5,3)),None)
     assert raw.shape==(37,) and norm.shape==(15,) and np.isnan(norm).all()
+    assert json.loads(json.dumps({k:int(v) for k,v in {"count":np.int64(2)}.items()}))=={"count":2}
     print("CONTEXT_SELFTEST_OK",flush=True)
 def main():
     p=argparse.ArgumentParser();p.add_argument("--work",type=Path,required=True);a=p.parse_args();a.work.mkdir(parents=True,exist_ok=True)
