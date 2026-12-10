@@ -1,0 +1,79 @@
+name: Team1 parallel diagnosis research stage 1
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-parallel-diagnosis-stage1.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-parallel-diagnosis-stage1
+  cancel-in-progress: false
+jobs:
+  independent:
+    name: Research - ${{ matrix.track }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [context-repair, specialist-calibration, hubert, wavlm]
+    env:
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+      TRACK: ${{ matrix.track }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Runtime and resource preflight
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          nproc
+          free -m
+          df -h "$RUNNER_TEMP"
+          python --version
+      - name: Install pinned research dependencies
+        run: |
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 praat-parselmouth==0.4.6 transformers==4.56.2 huggingface_hub==0.36.0 safetensors==0.6.2 faiss-cpu==1.10.0
+      - name: Validate code and mathematical contracts
+        run: |
+          set -euo pipefail
+          python -m py_compile team1_research/decisionlab_context_experts.py team1_research/parallel_specialist_benchmark.py team1_research/parallel_encoder_retrieval.py
+          cd team1_research
+          python -c 'import decisionlab_context_experts as c; import parallel_specialist_benchmark as b; import parallel_encoder_retrieval as e; c.selftest(); b.selftest(); e.selftest()'
+      - name: Execute assigned independent research track
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/team1-stage1"
+          case "$TRACK" in
+            context-repair) python -u team1_research/decisionlab_context_experts.py --work "$WORK" ;;
+            specialist-calibration) python -u team1_research/parallel_specialist_benchmark.py --work "$WORK" ;;
+            hubert|wavlm) python -u team1_research/parallel_encoder_retrieval.py --work "$WORK" --model "$TRACK" --cap 36 ;;
+            *) exit 2 ;;
+          esac
+      - name: Clean research-only data and weights
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/team1-stage1"
+  report:
+    name: Record stage outcome without approving deployment
+    needs: independent
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      MATRIX_RESULT: ${{ needs.independent.result }}
+    steps:
+      - name: Summarize
+        run: |
+          printf '## Parallel diagnosis stage 1\n\nMatrix terminal result: %s\n\n' "$MATRIX_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Research only. Model execution is not acceptance. Consult aggregate metrics in each job. No APK, release, checkpoint redistribution, or final test claim. Full CTC, insertion/deletion, external learner validation and independent risk certification remain separate gates.\n' >> "$GITHUB_STEP_SUMMARY"
+          test "$MATRIX_RESULT" = success
