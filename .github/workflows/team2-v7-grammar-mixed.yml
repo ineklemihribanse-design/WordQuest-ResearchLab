@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 24d00e347ff95c2b75fb8ac3bacc19be20f778f3
+          ref: 876559003a41f704d87221eda9361a4d7d748e8c
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
@@ -34,6 +34,16 @@ jobs:
         run: |
           set -euo pipefail
           python -m py_compile team2_research/v7_grammar_mixed_export.py team2_research/v7_grammar_mixed_private.py
+          python - <<'PY'
+          import ast,pathlib
+          s=ast.parse(pathlib.Path('team2_research/v7_grammar_mixed_export.py').read_text())
+          run=next(n for n in s.body if isinstance(n,ast.FunctionDef) and n.name=='run')
+          stores=[n for n in ast.walk(run) if isinstance(n,ast.Name) and isinstance(n.ctx,ast.Store)]
+          for name in ('dataset_revision','dataset_meta'):
+              assert sum(n.id==name for n in stores)==1, name+' is reassigned'
+          assert not any(isinstance(n,ast.Attribute) and n.attr=='sha' and isinstance(n.value,ast.Name) and n.value.id=='m' for n in ast.walk(run))
+          print('Dataset provenance variable checks passed')
+          PY
           python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0 transformers==4.51.3 safetensors==0.5.3 onnx==1.17.0 onnxruntime==1.22.1
           python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
           echo "WQ_EXPORT_DIR=$RUNNER_TEMP/grammar-private" >> "$GITHUB_ENV"
