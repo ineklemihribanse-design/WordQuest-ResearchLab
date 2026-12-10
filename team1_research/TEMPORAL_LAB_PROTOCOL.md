@@ -1,0 +1,2 @@
+# TemporalLab
+Seven controlled arms: one CTC control and six research variants for temporal transport, consistency, and indirect fusion. Uses frozen HuBERT frame embeddings and dense auxiliary optimal-transport targets with soft temporal cost. This is a CROTTC-inspired prototype, not exact strict-monotonic OTTC nor published IF reproduction. No external CROTTC checkpoint execution. Same reused speaker cohorts; raw greedy sequence metrics only, no release. Source: https://arxiv.org/abs/2604.22133.
