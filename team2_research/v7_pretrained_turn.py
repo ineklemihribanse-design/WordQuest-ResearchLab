@@ -23,7 +23,7 @@ def encoder(api,track,work):
     import torch
     from transformers import AutoModel,AutoFeatureExtractor,WhisperModel,WhisperFeatureExtractor
     repo={'whisper':'openai/whisper-tiny','wavlm':'microsoft/wavlm-base-plus'}[track]
-    m=api.model_info(repo,files_metadata=True)
+    m=api.model_info(repo,revision='98fd61b9c652129c839c0a25a05987d8f59256a4' if track=='wavlm' else None,files_metadata=True)
     assert not m.private and not m.gated
     if track=='whisper':assert license_of(m)=='apache-2.0'
     else:
