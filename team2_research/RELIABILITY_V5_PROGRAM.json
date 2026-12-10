@@ -1,0 +1,653 @@
+{
+  "schema": "wordquest-reliability-v5-program",
+  "scope": "100 deduplicated objectives, not 100 independent trainings. A mapped job may only be a development proxy, not a release gate.",
+  "stage1_run": 48473867042,
+  "stage1_commit": "e4ccf1828d77c8cf4ec810ee7bf0d420c90ef681",
+  "resources": {
+    "max_parallel_cpu": 2,
+    "timeout_minutes": 40,
+    "paid_compute": false
+  },
+  "datasets": {
+    "blimp": {
+      "source": "nyu-mll/blimp",
+      "revision": "877fba0801ffb7cbd8c39c1ff314a46f053f6036",
+      "license": "CC BY 4.0",
+      "mirror_verified_files": 67,
+      "mirror_bytes": 3895588,
+      "scope": "evaluation only"
+    },
+    "speech_ocean": {
+      "scope": "only SHA verified adult public train copy in private HF, not actual transcript gold"
+    },
+    "restricted": [
+      "L2-Bench: no training",
+      "otoSpeech: research restrictions",
+      "LearnerVoice: permission unverified",
+      "Speak & Improve: restrictions",
+      "Anki revlogs: special memory research permission",
+      "fsrs-dataset: gated terms not reviewed",
+      "Duolingo learning traces: conflicting/NC license evidence; do not download"
+    ]
+  },
+  "acceptance": {
+    "grammar_precision": 0.98,
+    "grammar_recall": 0.8,
+    "intent_precision": 0.98,
+    "intent_recall": 0.85,
+    "intent_oos_far": 0.02,
+    "learner_wer": 0.1,
+    "student_error_retention": 0.95,
+    "vad_f1": 0.95,
+    "vad_far": 0.02,
+    "early_cut": 0.02,
+    "barge_in_recall": 0.98,
+    "teacher_rating": 0.95,
+    "mos": 4.5,
+    "first_audible_p95_ms": 1500,
+    "physical_stop_p95_ms": 120,
+    "session_minutes": 60
+  },
+  "objectives": [
+    {
+      "id": "REL-01",
+      "name": "Exact one-sided binomial bound",
+      "track": "preflight",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "REL-02",
+      "name": "Bonferroni threshold selection",
+      "track": "preflight",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "REL-03",
+      "name": "Coverage guard",
+      "track": "preflight",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "REL-04",
+      "name": "Speaker-group any-error risk",
+      "track": "preflight",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "REL-05",
+      "name": "ECE calibration metric",
+      "track": "intent",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "REL-06",
+      "name": "Independent development audit",
+      "track": "blimp",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "REL-07",
+      "name": "Evidence-based correction gate",
+      "track": "evidence-policy",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "REL-08",
+      "name": "Stale generation guard",
+      "track": "evidence-policy",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "REL-09",
+      "name": "Scope match guard",
+      "track": "evidence-policy",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "REL-10",
+      "name": "Observed span integrity",
+      "track": "evidence-policy",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "REL-11",
+      "name": "License and source hashes",
+      "track": "mirror",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "REL-12",
+      "name": "Sealed independent certification",
+      "track": "human-gold",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "GRAM-01",
+      "name": "Agreement structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-02",
+      "name": "Tense structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-03",
+      "name": "Article structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-04",
+      "name": "Preposition structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-05",
+      "name": "Plural structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-06",
+      "name": "Pronoun structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-07",
+      "name": "Auxiliary structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-08",
+      "name": "Modal structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-09",
+      "name": "Word order structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-10",
+      "name": "Conditional structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-11",
+      "name": "Conjunction structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-12",
+      "name": "Verb form structural detection",
+      "track": "grammar-repair",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "GRAM-13",
+      "name": "BLiMP relative ranking",
+      "track": "blimp",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "GRAM-14",
+      "name": "GECToR edit localization and verification",
+      "track": "pending-code",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "INT-01",
+      "name": "30 teacher classes",
+      "track": "intent",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "INT-02",
+      "name": "English phrase holdout",
+      "track": "intent",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "INT-03",
+      "name": "Turkish phrase holdout",
+      "track": "intent",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "INT-04",
+      "name": "Banking OOS",
+      "track": "intent",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "INT-05",
+      "name": "Near-domain OOS",
+      "track": "intent",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "INT-06",
+      "name": "Frozen E5 baseline",
+      "track": "intent",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "INT-07",
+      "name": "Supervised contrastive projection",
+      "track": "intent",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "INT-08",
+      "name": "Combined representation",
+      "track": "intent",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "INT-09",
+      "name": "ECE and per-language coverage",
+      "track": "intent",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "INT-10",
+      "name": "Full SetFit encoder fine tuning",
+      "track": "pending-code",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "INT-11",
+      "name": "Context-dependent request routing",
+      "track": "pending-code",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "INT-12",
+      "name": "Real ASR-corrupted learner intents",
+      "track": "human-gold",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LENA-01",
+      "name": "F16 same-conversion reference",
+      "track": "qwen-f16",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "LENA-02",
+      "name": "Q4_0 diagnosis",
+      "track": "qwen-q4",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "LENA-03",
+      "name": "Q8_0 diagnosis",
+      "track": "qwen-q8",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "LENA-04",
+      "name": "Canonical chat template",
+      "track": "qwen-q4",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "LENA-05",
+      "name": "Tokenizer parity",
+      "track": "qwen-q4",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "LENA-06",
+      "name": "Length and empty-response diagnosis",
+      "track": "qwen-q4",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "LENA-07",
+      "name": "Curated reference-note ablation",
+      "track": "qwen-q8",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "LENA-08",
+      "name": "12 authored teaching task proxies",
+      "track": "qwen-q8",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "LENA-09",
+      "name": "Q4_K_M",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LENA-10",
+      "name": "Q5_K_M",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LENA-11",
+      "name": "Q6_K",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LENA-12",
+      "name": "1.7B quantized teaching benchmark",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LENA-13",
+      "name": "Human-rated CEFR gold",
+      "track": "human-gold",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LENA-14",
+      "name": "Teacher SFT/LoRA",
+      "track": "human-gold-compute",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LENA-15",
+      "name": "DPO preference training",
+      "track": "human-gold-compute",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LENA-16",
+      "name": "Teacher response verifier",
+      "track": "pending-code",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "ASR-01",
+      "name": "Primary sentence-exact confidence",
+      "track": "asr-confidence",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "ASR-02",
+      "name": "Paired model agreement",
+      "track": "asr-confidence",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "ASR-03",
+      "name": "Partial revision features",
+      "track": "asr-confidence",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "ASR-04",
+      "name": "Logistic confidence expert",
+      "track": "asr-confidence",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "ASR-05",
+      "name": "Gradient confidence expert",
+      "track": "asr-confidence",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "ASR-06",
+      "name": "ECE and coverage",
+      "track": "asr-confidence",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "ASR-07",
+      "name": "Digital silence hallucinations",
+      "track": "asr-confidence",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "ASR-08",
+      "name": "White noise hallucinations",
+      "track": "asr-confidence",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "ASR-09",
+      "name": "Adult L2 prompt-deviation comparison",
+      "track": "learner-asr",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "ASR-10",
+      "name": "Verbatim learner-error retention",
+      "track": "human-gold",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "VAD-01",
+      "name": "FireRed causal DFSMN",
+      "track": "firered",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "VAD-02",
+      "name": "Silero reference",
+      "track": "firered",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "VAD-03",
+      "name": "Mean fusion",
+      "track": "firered",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "VAD-04",
+      "name": "Consensus fusion",
+      "track": "firered",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "VAD-05",
+      "name": "Chunk/full parity",
+      "track": "firered",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "VAD-06",
+      "name": "FAR-constrained calibration",
+      "track": "firered",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "VAD-07",
+      "name": "Real streaming device latency",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "VAD-08",
+      "name": "Human speech-boundary gold",
+      "track": "human-gold",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "TURN-01",
+      "name": "1.5 second future landmark",
+      "track": "turn",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "TURN-02",
+      "name": "3 second future landmark",
+      "track": "turn",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "TURN-03",
+      "name": "Explicit no-event outcome",
+      "track": "turn",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "TURN-04",
+      "name": "Speaker-connected split",
+      "track": "turn",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "TURN-05",
+      "name": "Logistic predictor",
+      "track": "turn",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "TURN-06",
+      "name": "Gradient predictor",
+      "track": "turn",
+      "status": "stage1_submitted"
+    },
+    {
+      "id": "TURN-07",
+      "name": "VAP two-channel model",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "TURN-08",
+      "name": "Actual student interruption intent",
+      "track": "human-gold",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "AUDIO-01",
+      "name": "Raw reference",
+      "track": "filter-selector",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "AUDIO-02",
+      "name": "DeepFilterNet reference",
+      "track": "filter-selector",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "AUDIO-03",
+      "name": "Logistic filter selection",
+      "track": "filter-selector",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "AUDIO-04",
+      "name": "Gradient filter selection",
+      "track": "filter-selector",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "AUDIO-05",
+      "name": "Synthetic noise types and SNR",
+      "track": "filter-selector",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "AUDIO-06",
+      "name": "Physical echo and phone evidence preservation",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "VOICE-01",
+      "name": "Pocket/Kokoro 200 prompts",
+      "track": "prior-v3",
+      "status": "prior_development_result"
+    },
+    {
+      "id": "VOICE-02",
+      "name": "Human blinded MOS",
+      "track": "human-gold",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "VOICE-03",
+      "name": "Pronunciation/prosody listening",
+      "track": "human-gold",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "VOICE-04",
+      "name": "Piper permitted voice comparison",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "VOICE-05",
+      "name": "Phonon device comparison",
+      "track": "pending-model",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LEARN-01",
+      "name": "Verified learning event and dedup",
+      "track": "evidence-policy",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "LEARN-02",
+      "name": "Delayed mastery evidence fixture",
+      "track": "evidence-policy",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "LEARN-03",
+      "name": "Real FSRS retention calibration",
+      "track": "licensed-data",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "LEARN-04",
+      "name": "Real HLR retention validation",
+      "track": "licensed-data",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "DUPLEX-01",
+      "name": "Randomized evidence safety fixtures",
+      "track": "evidence-policy",
+      "status": "stage2_prepared"
+    },
+    {
+      "id": "DUPLEX-02",
+      "name": "Physical audible response and stop latency",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "DUPLEX-03",
+      "name": "60 minute RAM thermal session",
+      "track": "device",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "DUPLEX-04",
+      "name": "Q8 four-model pipeline and content quality",
+      "track": "pending-code",
+      "status": "blocked_or_not_implemented"
+    },
+    {
+      "id": "DUPLEX-05",
+      "name": "Shadow mode and sealed acceptance",
+      "track": "device-human-gold",
+      "status": "blocked_or_not_implemented"
+    }
+  ]
+}
