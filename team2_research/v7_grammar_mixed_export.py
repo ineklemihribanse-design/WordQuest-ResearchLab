@@ -19,18 +19,20 @@ def run(work,out):
     from sklearn.feature_extraction.text import TfidfVectorizer
     from sklearn.linear_model import LogisticRegression
     from sklearn.metrics import confusion_matrix,classification_report
-    api=HfApi(token=False);repo='morenolq/lapsus';m=api.dataset_info(repo,revision='bd5067e0378baa131417cdfd5608bdd2be41d079',files_metadata=True)
-    assert license_of(m)=='cc-by-2.0' and not m.private and not m.gated
-    files={s.rfilename:s for s in m.siblings};card=checked(repo,m.sha,files['README.md'],work).read_text()
+    api=HfApi(token=False);repo='morenolq/lapsus';dataset_meta=api.dataset_info(repo,revision='bd5067e0378baa131417cdfd5608bdd2be41d079',files_metadata=True)
+    assert license_of(dataset_meta)=='cc-by-2.0' and not dataset_meta.private and not dataset_meta.gated
+    dataset_revision=dataset_meta.sha
+    assert dataset_revision=='bd5067e0378baa131417cdfd5608bdd2be41d079'
+    files={s.rfilename:s for s in dataset_meta.siblings};card=checked(repo,dataset_meta.sha,files['README.md'],work).read_text()
     assert 'CC0' in card and 'Apache-2.0' in card
-    attribution=checked(repo,m.sha,files['ATTRIBUTION.md'],work)
-    dataset_card=checked(repo,m.sha,files['README.md'],work)
+    attribution=checked(repo,dataset_meta.sha,files['ATTRIBUTION.md'],work)
+    dataset_card=checked(repo,dataset_meta.sha,files['README.md'],work)
     rows={'train':[],'validation':[]};seen_ids=set();seen_text=set();seen_clean=set()
     for split in rows:
-        fs=[s for s in m.siblings if s.rfilename.startswith('en/') and pathlib.PurePosixPath(s.rfilename).name.startswith(split) and s.rfilename.endswith('.parquet') and isinstance(s.size,int) and 0<s.size<=32*1024**2]
+        fs=[s for s in dataset_meta.siblings if s.rfilename.startswith('en/') and pathlib.PurePosixPath(s.rfilename).name.startswith(split) and s.rfilename.endswith('.parquet') and isinstance(s.size,int) and 0<s.size<=32*1024**2]
         assert fs,split
         for s in fs:
-            p=checked(repo,m.sha,s,work)
+            p=checked(repo,dataset_meta.sha,s,work)
             for b in pq.ParquetFile(p).iter_batches(batch_size=512,columns=['lang','text','clean_text','binary','multilabel','source_id','license']):
                 for r in b.to_pylist():
                     if r['lang']!='en' or r['license']!='CC0-1.0':continue
@@ -77,7 +79,7 @@ def run(work,out):
         return (b['input_ids'],target,int(binary))
     aa,cc,dd=([v for r in z if (v:=labeled(r)) is not None] for z in (a,cal,dev))
     assert len(aa)>=8000 and min(len(cc),len(dd))>=300
-    emit(event='token_training_cohort',train=len(aa),cal_records=len(cc),dev_records=len(dd),model_revision=meta.sha,data_revision=m.sha)
+    emit(event='token_training_cohort',train=len(aa),cal_records=len(cc),dev_records=len(dd),model_revision=meta.sha,data_revision=dataset_revision)
     from torch import nn
     rng=np.random.default_rng(762)
     # Freeze lower encoder layers; train top two, token head and sentence head.
@@ -171,7 +173,7 @@ def run(work,out):
     assert float_metrics['max_probability_error']<.002
     emit(experiment='v7_grammar_preserved_fp32',threshold=t,**float_metrics,release_eligible=False)
     del session
-    common=dict(schema=2,scope='private research only; sentence detection, no learner acceptance or correction',release_eligible=False,base_model=repo,base_revision=meta.sha,base_license='MIT',dataset='morenolq/lapsus',dataset_revision=m.sha,dataset_license='CC BY 2.0; selected CC0 source text; attribution attached',normalization='NFKC then casefold then strip; max 96 tokens',training=dict(seed=762,epochs=2,train=len(aa),cal=len(cc),dev=len(dd)),sentence=sentence_result)
+    common=dict(schema=2,scope='private research only; sentence detection, no learner acceptance or correction',release_eligible=False,base_model=repo,base_revision=meta.sha,base_license='MIT',dataset='morenolq/lapsus',dataset_revision=dataset_revision,dataset_license='CC BY 2.0; selected CC0 source text; attribution attached',normalization='NFKC then casefold then strip; max 96 tokens',training=dict(seed=762,epochs=2,train=len(aa),cal=len(cc),dev=len(dd)),sentence=sentence_result)
     def manifest(folder,**extra):
         obj=dict(common,**extra,files={p.name:dict(bytes=p.stat().st_size,sha256=digest(p)) for p in sorted(folder.iterdir()) if p.name!='manifest.json'})
         tmp=folder/'manifest.tmp';tmp.write_text(json.dumps(obj,sort_keys=True,indent=2),encoding='utf-8');tmp.replace(folder/'manifest.json')
@@ -187,9 +189,12 @@ def run(work,out):
         match=re.search(r'/layer[./](\d+)(?:/|$)',n.name)
         return int(match.group(1)) if match else None
     layers={layer(n) for n in weighted if layer(n) is not None}
-    assert layers==set(range(12)),f'unexpected encoder node layout: {sorted(layers)}'
     del model
-    configs=[('all_channel',None,True),('keep_top2',[n.name for n in weighted if layer(n) is not None and layer(n)<10],True),('keep_edges',[n.name for n in weighted if layer(n) is not None and 1<=layer(n)<10],True)]
+    configs=[('all_channel',None,True)]
+    if layers==set(range(12)):
+        configs.extend([('keep_top2',[n.name for n in weighted if layer(n) is not None and layer(n)<10],True),('keep_edges',[n.name for n in weighted if layer(n) is not None and 1<=layer(n)<10],True)])
+    else:
+        emit(event='layerwise_quantization_skipped',reason='unexpected encoder node layout',layers=sorted(layers),weighted_nodes=len(weighted))
     quantdir=pathlib.Path(work)/'quant';quantdir.mkdir()
     candidates=[]
     base=sentence_result['cal']
