@@ -1,0 +1,21 @@
+name: Team2 maturity acceptance registry
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-maturity-registry.yml','team2_research/maturity_acceptance_registry.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  registry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate forty criteria and strict acceptance policy
+        run: |
+          set -euo pipefail
+          python -u team2_research/maturity_acceptance_registry.py | tee "$RUNNER_TEMP/maturity.json"
+          cat "$RUNNER_TEMP/maturity.json" >> "$GITHUB_STEP_SUMMARY"
