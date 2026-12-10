@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 6b6a69341887a59df3063788e9a85c1feaf71e3b
+          ref: 4fd98ed583512c18ddf1a210390f94875a6d5bd9
           persist-credentials: false
       - name: Check Python syntax and inspect release AARs without executing them
         run: |
