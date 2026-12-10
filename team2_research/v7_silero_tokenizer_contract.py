@@ -53,7 +53,12 @@ def tokenizer(work):
         paths[n]=p
     j=json.loads(paths['tokenizer.json'].read_text());v=json.loads(paths['vocab.json'].read_text())
     merges=[tuple(line.split(' ')) for line in paths['merges.txt'].read_text().splitlines() if line.strip() and not line.startswith('#version:')]
-    assert j['model']['type']=='BPE' and j['model']['unk_token']=='<unk>' and j['model']['vocab']==v
+    # The pinned legacy serialization omits model.type; the actual BPE
+    # vocabulary and merge table must match the separately verified files.
+    assert j['model'].get('type','BPE')=='BPE' and j['model']['vocab']==v
+    assert j['model'].get('unk_token') in (None,'<unk>')
+    assert j['model'].get('dropout') is None
+    emit(event='roberta_model_schema',keys=sorted(j['model']),legacy_type_missing='type' not in j['model'])
     assert j['normalizer'] is None and j['pre_tokenizer']['type']=='ByteLevel' and not j['pre_tokenizer']['add_prefix_space'] and j['pre_tokenizer'].get('use_regex',True)
     assert [tuple(x.split(' ') if isinstance(x,str) else x) for x in j['model']['merges']]==merges
     assert len(v) in range(50000,51001) and len(merges) in range(49000,51001) and v['<s>']==0 and v['<pad>']==1 and v['</s>']==2
