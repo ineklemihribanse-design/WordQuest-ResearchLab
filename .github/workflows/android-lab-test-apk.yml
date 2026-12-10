@@ -56,6 +56,8 @@ jobs:
           python -u android-lab/prepare_quality.py
           python -m pip install sherpa-onnx==2.0.3
           python -u android-lab/prepare_lena.py
+          python -m pip install pyarrow==18.1.0 soundfile==0.13.1 scipy==1.15.3 scikit-learn==1.7.2
+          python -u android-lab/prepare_stress_mobile.py
           javac -d /tmp/speechlab-tests android-lab/app/src/main/java/com/wordquest/speechlab/research/TurnFeatures.java android-lab/tests/TurnFeaturesTest.java
           java -cp /tmp/speechlab-tests com.wordquest.speechlab.research.TurnFeaturesTest android-lab/build/turn-fixture android-lab/app/src/main/assets/smartturn/mel.f32
       - name: Install Android SDK and build independent debug APK
@@ -81,6 +83,8 @@ jobs:
           cp android-lab/app/src/main/assets/dnsmos/NOTICE.txt dist/dnsmos-NOTICE.txt
           cp android-lab/app/src/main/assets/lena/manifest.json dist/lena-manifest.json
           cp android-lab/app/src/main/assets/lena/NOTICE.txt dist/lena-NOTICE.txt
+          cp android-lab/app/src/main/assets/stress-mobile/model.json dist/stress-mobile-model.json
+          cp android-lab/app/src/main/assets/stress-mobile/NOTICE.txt dist/stress-mobile-NOTICE.txt
           printf '%s\n' "$GITHUB_SHA" > dist/SOURCE_COMMIT.txt
           (cd dist; sha256sum SpeechLab-Lena-Lab-TEST.apk > SHA256SUMS.txt)
           ls -lh dist
