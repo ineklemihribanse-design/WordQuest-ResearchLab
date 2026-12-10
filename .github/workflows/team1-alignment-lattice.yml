@@ -1,0 +1,46 @@
+name: Team1 independent alignment lattice research
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-alignment-lattice.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-alignment-lattice
+  cancel-in-progress: false
+jobs:
+  lattice:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Resource and dependency preflight
+        run: |
+          nproc
+          free -m
+          df -h "$RUNNER_TEMP"
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 praat-parselmouth==0.4.6 transformers==4.56.2 huggingface_hub==0.36.0 safetensors==0.6.2
+          python -m py_compile team1_research/parallel_alignment_lattice.py
+          cd team1_research
+          python -c 'import parallel_alignment_lattice as a; a.selftest()'
+      - name: Compare all rival paths and boundary windows
+        run: python -u team1_research/parallel_alignment_lattice.py --work "$RUNNER_TEMP/team1-lattice" --cap 24
+      - name: Remove research-only material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/team1-lattice"
+      - name: Record scope
+        if: always()
+        run: |
+          echo 'Local CTC path sums only. No independent final test or deployment approval.' >> "$GITHUB_STEP_SUMMARY"
