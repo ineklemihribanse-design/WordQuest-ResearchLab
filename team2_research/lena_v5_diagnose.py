@@ -17,7 +17,9 @@ def run(work,quant):
     m=api.model_info(repo,revision='afe8ad3577aa22500b3cd1c880f153b3b0e1cae8',files_metadata=True)
     assert license_is(m.card_data.license,'apache-2.0')
     src=verify_file(api,repo,m,'.src_sha',work,'model').read_text().strip()
-    assert re.fullmatch('[0-9a-f]{40}',src),'missing upstream checkpoint provenance'
+    match=re.fullmatch(r'(?:PRIMARY=)?([0-9a-f]{40})',src)
+    assert match,'missing upstream checkpoint provenance'
+    src=match.group(1)
     origin=api.model_info('Qwen/Qwen3-0.6B',revision=src,files_metadata=True);assert license_is(origin.card_data.license,'apache-2.0')
     avail={s.rfilename for s in origin.siblings}
     names=[n for n in ('tokenizer.json','tokenizer_config.json','vocab.json','merges.txt','chat_template.jinja','config.json','special_tokens_map.json') if n in avail]
