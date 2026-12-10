@@ -58,7 +58,7 @@ def feature(lp,centers,auto,i,kind,tid,blank):
     else:seqs=[seq[:k]+[tid[j]]+seq[k:] for j in candidates]
     f=np.flatnonzero((centers>=max(0,fl-.02))&(centers<=fh+.02))
     if not len(f):return None
-    rank=np.argsort(-lp[f][:,tid].max(0));top=set(int(v) for v in rank if kind!="sub" or v!=expected)
+    rank=np.argsort(-lp[f][:,tid].max(0))
     top3=set([int(v) for v in rank if kind!="sub" or v!=expected][:3])
     scores=[]
     for pad in (.015,.035,.060):
@@ -74,6 +74,7 @@ def feature(lp,centers,auto,i,kind,tid,blank):
     # Mean normalized log likelihood ratio across fixed boundary windows;
     # this is a robustness heuristic, not a full sequence probability.
     multi=np.mean(np.where(np.isfinite(v),v,-60),axis=0)
+    multi[~np.isfinite(v).any(0)]=-np.inf
     out={}
     for arm,score,mask in (("top3",base,np.array([kind=="del" or j in top3 for j in candidates])),
                            ("all39",base,np.ones(len(candidates),bool)),
