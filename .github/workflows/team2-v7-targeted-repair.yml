@@ -1,0 +1,80 @@
+name: Team2 V7 targeted repair
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-v7-targeted-repair.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: team2-real-voice-pilot
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  HF_HUB_DISABLE_XET: '1'
+  HF_HUB_DISABLE_PROGRESS_BARS: '1'
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4ca0af70eff03c1830317c16749c063da064bb84
+          persist-credentials: false
+      - name: Verify previous failed jobs and syntax
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m py_compile team2_research/v7_pretrained_turn.py team2_research/v7_grammar_edit_ranker.py
+          python - <<'PY'
+          import os,json,urllib.request
+          for i,name in [(48505790504,'encoder (wavlm)'),(48506466832,'research (grammar-edit)')]:
+              u='https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/runs/'+str(i)+'/jobs?per_page=100'
+              req=urllib.request.Request(u,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
+              with urllib.request.urlopen(req,timeout=30) as r:jobs=json.load(r)['jobs']
+              assert any(j['name']==name and j['conclusion']=='failure' for j in jobs)
+          PY
+  retry:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        track: [wavlm, grammar-edit]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4ca0af70eff03c1830317c16749c063da064bb84
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        env:
+          TRACK: ${{ matrix.track }}
+        run: |
+          set -euo pipefail
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0
+          if [ "$TRACK" = wavlm ]; then
+            python -m pip install soundfile==0.13.1 transformers==4.51.3 safetensors==0.5.3
+            python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          fi
+      - name: One targeted retry only
+        env:
+          TRACK: ${{ matrix.track }}
+        run: |
+          set -euo pipefail
+          case "$TRACK" in
+            wavlm) python -u team2_research/v7_pretrained_turn.py wavlm --shards 8 --per-shard 500 ;;
+            grammar-edit) python -u team2_research/v7_grammar_edit_ranker.py ;;
+          esac | tee "$RUNNER_TEMP/metrics.jsonl"
+          cat "$RUNNER_TEMP/metrics.jsonl" >> "$GITHUB_STEP_SUMMARY"
