@@ -18,3 +18,5 @@ Optional explicit offline Kokoro FP32 synthesis, pinned exact benchmark checkpoi
 
 ## Sherpa ABI compatibility gate
 The initial Lena build stopped because the vendor static-runtime AAR contains a shared ONNX Runtime for x86, which is not a target ABI in this app. Do not use arbitrary pickFirst or remove the check globally. Verify arm64-v8a and x86_64 independently with ELF NEEDED inspection, and inspect the assembled APK to ensure both native runtime paths are present and non-target libraries are excluded. This verifies native packaging contracts, not on-device inference.
+
+The ninth build proved both target Sherpa ELF dependency contracts and generated real Nicole/Emma CPU audio, but Android Gradle Plugin mergeDebugNativeLibs processes non-target ABI inputs before final ABI filtering. Explicitly exclude only lib/x86/** and lib/armeabi-v7a/** at native merge time. Keep ARM64 and x86_64 libraries, existing SHA checks and post-assembly dependency validation unchanged. No pickFirst.

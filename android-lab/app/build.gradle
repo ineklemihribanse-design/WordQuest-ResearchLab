@@ -12,6 +12,13 @@ android {
  }
  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
  androidResources { noCompress += ['onnx','bin'] }
+ // MergeNativeLibs runs before final ABI filtering. Exclude unused ABIs
+ // explicitly, without pickFirst or dropping any target-ABI runtime.
+ packaging {
+  jniLibs {
+   excludes += ['lib/x86/**', 'lib/armeabi-v7a/**']
+  }
+ }
 }
 dependencies {
  implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'
