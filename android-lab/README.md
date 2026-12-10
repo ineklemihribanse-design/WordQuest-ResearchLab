@@ -1,0 +1,8 @@
+# SpeechLab & Lena Lab
+Independent experimental Android APK, package com.wordquest.speechlab.research. No main WordQuest app files or signing keys changed. APK is a research debug build, not a release.
+- Team 1: real on-device ONNX phoneme CTC baseline (third-party mobile model), PCM WAV and microphone, raw phoneme frames, signal measures, editable reference phone sequence, tentative sequence alignment (not diagnosis). Our newer GPU weights, B/C specialists, DecisionLab, StressLab are not packaged; report them as unavailable.
+- Team 2: Android on-device SpeechRecognizer where supported (not our Parakeet/Moonshine or Smart Turn V7), Android TextToSpeech US/UK (not Lena custom voice), explicit deterministic prompt/response demo, no pretend grammar correction. No network permission; system recognition/TTS services are separate providers.
+- Combined mode: collect audio and evaluate acoustic baseline and record a separate ASR session; no claim of continuous duplex or same-record ASR where platform input cannot be shared.
+- JSON/CSV/TXT export with model origin/hash, raw evidence, timings and availability; local audio only, WAV save via system picker.
+- Model import: trusted local ZIP, root manifest.json and model.onnx, optional NOTICE.txt/LICENSE.txt; SHA256 verifies integrity, not publisher authenticity. Input one float [1,samples], 16kHz normalized; output float logits [1,frames,channels], explicit vocabulary and blank. Imported model is tested before activation. Model packs are not automatically downloaded on device.
+- Phone and tablet layout responsive scrolling; no device acceptance implied by compile.
