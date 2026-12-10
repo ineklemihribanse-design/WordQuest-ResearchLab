@@ -30,14 +30,30 @@ jobs:
           import json, os, pathlib, re, subprocess, tempfile, time
           root=pathlib.Path(os.environ["RUNNER_TEMP"])/"speechlab-kaggle"
           root.mkdir()
-          def cli(*args):
+          config=pathlib.Path(os.environ["KAGGLE_CONFIG_DIR"])
+          config.mkdir(mode=0o700,parents=True,exist_ok=True)
+          token=os.environ["KAGGLE_API_TOKEN"].strip()
+          # Accept only the raw token. Never print credential or response body.
+          if not token or any(ch.isspace() for ch in token) or token.startswith("export") or "=" in token:
+              raise RuntimeError("KAGGLE_SECRET_FORMAT: supply raw token value only")
+          os.environ["KAGGLE_API_TOKEN"]=token
+          def cli(*args,optional=False):
               p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=120)
               if p.returncode:
-                  # Do not emit arbitrary authenticated response bodies or tokens.
-                  raise RuntimeError("Kaggle command failed: "+" ".join(args[:2])+" (exit "+str(p.returncode)+")")
+                  err=(p.stderr+" "+p.stdout).lower()
+                  categories=[]
+                  for pattern,label in ((r"\\b401\\b|unauthenticated|unauthorized|invalid.{0,20}token|authentication failed","AUTH"),(r"\\b403\\b|permission denied|forbidden","FORBIDDEN"),(r"\\b429\\b|rate limit","RATE_LIMIT"),(r"filenotfounderror|no such file or directory","CONFIG_OR_FILE"),(r"modulenotfounderror|importerror","DEPENDENCY"),(r"certificate|sslerror","TLS"),(r"timeout|connectionerror|connection refused|temporary failure","NETWORK"),(r"unrecognized arguments|invalid choice","CLI_ARGUMENT"),(r"quota exceeded|insufficient quota","QUOTA_EXHAUSTED")):
+                      if re.search(pattern,err):categories.append(label)
+                  print("KAGGLE_COMMAND_FAILED", " ".join(args[:2]), "exit",p.returncode,"category",",".join(categories) or "UNCLASSIFIED",flush=True)
+                  if optional:return None
+                  raise RuntimeError("Kaggle command failed; see safe diagnostic category above")
               return p.stdout
-          cli("quota")
-          print("KAGGLE_AUTH_AND_QUOTA_OK",flush=True)
+          cli("kernels","list","--mine","--page-size","5")
+          print("KAGGLE_AUTHENTICATED_LIST_OK",flush=True)
+          quota=cli("quota",optional=True)
+          quota_ok=quota is not None
+          print("KAGGLE_QUOTA_QUERY", "OK" if quota_ok else "UNAVAILABLE",flush=True)
+
           template=root/"template";template.mkdir()
           cli("kernels","init","-p",str(template))
           meta=json.loads((template/"kernel-metadata.json").read_text())
@@ -90,6 +106,9 @@ jobs:
           r=json.loads(f[0].read_text())
           assert r["gpu_count"]==2 and r["status"]=="passed" and all("T4" in n for n in r["devices"])
           print("KAGGLE_DUAL_T4_VERIFIED",flush=True)
+          if not quota_ok:
+              print("KAGGLE_SMOKE_ONLY: quota query unavailable; pilot not submitted",flush=True)
+              raise SystemExit(0)
           # Controlled first training only, no unbounded queue or automatic retries.
           pilot='''import sys, subprocess, tempfile
           def run(*args):
