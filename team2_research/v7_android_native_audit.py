@@ -1,5 +1,5 @@
 """Audit official mobile AAR archives without executing native libraries or building an APK."""
-import hashlib,json,pathlib,re,struct,tempfile,urllib.request,zipfile
+import hashlib,json,pathlib,re,struct,tempfile,urllib.request,urllib.error,zipfile
 PAGE=16384
 CAP=256*1024**2
 SHERPA='https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/'
@@ -10,20 +10,27 @@ ASSETS=[
  ('ort',ORT,None,None)]
 def emit(**r):print(json.dumps(r,allow_nan=False),flush=True)
 def checksum(url):
-    with urllib.request.urlopen(url+'.sha256',timeout=30) as r:
-        text=r.read(1024).decode('ascii').split()[0].lower()
-    assert re.fullmatch('[0-9a-f]{64}',text),'missing SHA256'
-    return text
+    # Maven Central does not always expose SHA-256 sidecars for older artifacts.
+    # SHA-1 is transport-integrity evidence only; never approve deployment from it.
+    for algo,length in [('sha256',64),('sha512',128),('sha1',40)]:
+        try:
+            with urllib.request.urlopen(url+'.'+algo,timeout=30) as r:
+                value=r.read(1024).decode('ascii').split()[0].lower()
+            assert re.fullmatch('[0-9a-f]{'+str(length)+'}',value)
+            return algo,value
+        except urllib.error.HTTPError as e:
+            if e.code!=404:raise
+    raise ValueError('no official checksum sidecar; no audit')
 def acquire(work,name,url,size,expected):
-    expected=expected or checksum(url)
-    p=pathlib.Path(work)/(name+'.aar');h=hashlib.sha256();n=0
+    algo,expected=('sha256',expected) if expected else checksum(url)
+    p=pathlib.Path(work)/(name+'.aar');h=hashlib.sha256();v=hashlib.new(algo);n=0
     with urllib.request.urlopen(url,timeout=90) as r,p.open('wb') as f:
         while True:
             b=r.read(1024**2)
             if not b:break
-            n+=len(b);assert n<=CAP;h.update(b);f.write(b)
-    assert (size is None or n==size) and h.hexdigest()==expected
-    emit(event='native_package_verified',package=name,source=url,bytes=n,sha256=expected)
+            n+=len(b);assert n<=CAP;h.update(b);v.update(b);f.write(b)
+    assert (size is None or n==size) and v.hexdigest()==expected
+    emit(event='native_package_verified',package=name,source=url,bytes=n,sha256=h.hexdigest(),official_checksum_algorithm=algo,official_checksum=expected,authenticity_gate=False,scope='static audit only; computed SHA256 is not a trusted release signature')
     return p
 def elf_check(blob,abi):
     if abi not in ('arm64-v8a','x86_64'):return None
