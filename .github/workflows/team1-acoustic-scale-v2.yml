@@ -1,0 +1,197 @@
+name: Team1 Acoustic Scale V2 dual GPU multi corpus training
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-acoustic-scale-v2.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-kaggle-gpu-bridge
+  cancel-in-progress: false
+jobs:
+  bridge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install official CLI without exposing credentials
+        run: |
+          python -m pip install kaggle==2.2.5 kagglesdk==0.1.39 python-dateutil==2.9.0.post0 six==1.17.0
+          python -m pip check
+          python -c 'import six; import dateutil; import kagglesdk; print("KAGGLE_DEPENDENCIES_OK")'
+      - name: Compile the exact experiment source before GPU allocation
+        run: python -m py_compile team1_research/acoustic_scale_v2.py
+      - name: Check quota and submit private bounded dual-GPU experiment queue
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_CONFIG_DIR: ${{ runner.temp }}/kaggle-config
+        run: |
+          set -euo pipefail
+          test -n "$KAGGLE_API_TOKEN" || { echo 'KAGGLE_API_TOKEN secret missing'; exit 1; }
+          python -u - <<'PY'
+          import csv, io, json, os, pathlib, re, subprocess, tempfile, time
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"speechlab-kaggle"
+          root.mkdir()
+          config=pathlib.Path(os.environ["KAGGLE_CONFIG_DIR"])
+          config.mkdir(mode=0o700,parents=True,exist_ok=True)
+          token=os.environ["KAGGLE_API_TOKEN"].strip()
+          # Accept only the raw token. Never print credential or response body.
+          if not token or any(ch.isspace() for ch in token) or token.startswith("export") or "=" in token:
+              raise RuntimeError("KAGGLE_SECRET_FORMAT: supply raw token value only")
+          os.environ["KAGGLE_API_TOKEN"]=token
+          def cli(*args,optional=False):
+              p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=120)
+              if p.returncode:
+                  err=(p.stderr+" "+p.stdout).lower()
+                  categories=[]
+                  for pattern,label in ((r"\\b401\\b|unauthenticated|unauthorized|invalid.{0,20}token|authentication failed","AUTH"),(r"\\b403\\b|permission denied|forbidden","FORBIDDEN"),(r"\\b429\\b|rate limit","RATE_LIMIT"),(r"filenotfounderror|no such file or directory","CONFIG_OR_FILE"),(r"modulenotfounderror|importerror","DEPENDENCY"),(r"certificate|sslerror","TLS"),(r"timeout|connectionerror|connection refused|temporary failure","NETWORK"),(r"unrecognized arguments|invalid choice","CLI_ARGUMENT"),(r"quota exceeded|insufficient quota","QUOTA_EXHAUSTED")):
+                      if re.search(pattern,err):categories.append(label)
+                  missing=re.search(r"no module named [\x27\x22]([a-z0-9_.]{1,100})[\x27\x22]",err)
+                  if missing:print("KAGGLE_MISSING_MODULE",missing.group(1),flush=True)
+                  print("KAGGLE_COMMAND_FAILED", " ".join(args[:2]), "exit",p.returncode,"category",",".join(categories) or "UNCLASSIFIED",flush=True)
+                  if optional:return None
+                  raise RuntimeError("Kaggle command failed; see safe diagnostic category above")
+              return p.stdout
+          cli("--version")
+          print("KAGGLE_CLI_STARTUP_OK",flush=True)
+          cli("kernels","list","--mine","--page-size","5")
+          print("KAGGLE_AUTHENTICATED_LIST_OK",flush=True)
+          def check_budget(required):
+              quota=cli("quota","-v")
+              remaining=None
+              for row in csv.DictReader(io.StringIO(quota.strip())):
+                  row={str(k).strip().lower():str(v).strip() for k,v in row.items()}
+                  if row.get("resource","").upper()=="GPU":
+                      match=re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)h?",row.get("remaining",""))
+                      if match:remaining=float(match.group(1))
+              if remaining is None:raise RuntimeError("GPU quota unparseable; no GPU allocation")
+              print("KAGGLE_GPU_REMAINING_HOURS",remaining,flush=True)
+              if remaining<required:
+                  print("QUEUE_BUDGET_BLOCKED",required,flush=True)
+                  return False
+              return True
+          template=root/"template";template.mkdir()
+          cli("kernels","init","-p",str(template))
+          meta=json.loads((template/"kernel-metadata.json").read_text())
+          owner=str(meta.get("id","")).split("/")[0]
+          if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}",owner):
+              raise RuntimeError("Kaggle CLI did not provide account slug; configure username before retry")
+          suffix=os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]
+          def submit(label,code,timeout):
+              slug="speechlab-"+label+"-"+suffix
+              folder=root/label;folder.mkdir()
+              ref=owner+"/"+slug
+              m={"id":ref,"title":slug,"code_file":"run.py","language":"python","kernel_type":"script","is_private":True,"enable_gpu":True,"enable_internet":True,"machine_shape":"NvidiaTeslaT4","dataset_sources":[],"competition_sources":[],"kernel_sources":[],"model_sources":[]}
+              (folder/"kernel-metadata.json").write_text(json.dumps(m))
+              (folder/"run.py").write_text(code)
+              # The token stays in this GitHub runner, never in uploaded code.
+              cli("kernels","push","-p",str(folder),"--accelerator","NvidiaTeslaT4","--timeout",str(timeout))
+              print("KAGGLE_SUBMITTED",label,flush=True)
+              return ref
+          def wait(ref,label,seconds):
+              deadline=time.monotonic()+seconds
+              while time.monotonic()<deadline:
+                  s=cli("kernels","status",ref).lower()
+                  m=re.search(r"(?:status|kernelworkerstatus)[.\s:'\"]+(complete|error|cancelled|canceled|running|queued|pending|failed|cancelacknowledged)\b",s)
+                  state=m.group(1) if m else None
+                  if state is None:
+                      for candidate in ("complete","error","cancelled","canceled","running","queued","pending","failed"):
+                          if re.search(r"\b"+candidate+r"\b",s):state=candidate;break
+                  print("KAGGLE_STATUS",label,state or "unknown",flush=True)
+                  if state=="complete":return
+                  if state in ("error","cancelled","canceled","failed","cancelacknowledged"):raise RuntimeError(label+" ended unsuccessfully")
+                  time.sleep(30)
+              raise TimeoutError(label+" polling budget exhausted; do not automatically resubmit")
+          # Sequential packages; each package uses both GPUs, one remote job at a time.
+          # Never resubmit when a remote job's state is unknown.
+          packages=[
+              ("acoustic-scale-v2","acoustic_scale_v2.py",["--cap","120"],14400,8.5,"bridge_summary.json"),
+          ]
+          results=[]
+          for label,script,args,limit,reserve,filename in packages:
+              if not check_budget(reserve):
+                  results.append({"package":label,"status":"budget_blocked"})
+                  break
+              command=[script,"--out","/kaggle/working/speechlab_results",*args]
+              source=os.environ["GITHUB_SHA"]
+              assert re.fullmatch(r"[0-9a-f]{40}",source)
+              code='''import sys,subprocess,tempfile,pathlib,json,re,traceback
+          out=pathlib.Path("/kaggle/working/speechlab_results")
+          out.mkdir(parents=True,exist_ok=True)
+          summary=out/"bridge_summary.json"
+          stage="dependencies"
+          last="none"
+          detail={}
+          def run(*args):subprocess.check_call(list(args))
+          try:
+              run(sys.executable,"-m","pip","install","-q","transformers==4.56.2","huggingface_hub==0.36.0","praat-parselmouth","safetensors")
+              stage="checkout"
+              with tempfile.TemporaryDirectory(prefix="speechlab-source-") as repo:
+                  run("git","clone","--no-checkout","--filter=blob:none","https://github.com/ineklemihribanse-design/WordQuest-ResearchLab.git",repo)
+          '''
+              code+="        run('git','-C',repo,'checkout',"+repr(source)+")\n"
+              code+='''        stage="selftest"
+                  script=repo+"/team1_research/acoustic_scale_v2.py"
+                  run(sys.executable,"-u",script,"--out",str(out),"--selftest")
+                  stage="experiment"
+                  proc=subprocess.Popen([sys.executable,"-u",script,"--out",str(out),"--cap","120"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
+                  for line in proc.stdout:
+                      if line.startswith("DIRECT_STAGE "):
+                          v=json.loads(line.split(" ",1)[1]);last=v["stage"]
+                          print("SAFE_STAGE",last,flush=True)
+                      elif line.startswith("DIRECT_SAFE_ERROR "):
+                          detail=json.loads(line.split(" ",1)[1]);print("SAFE_ERROR",json.dumps(detail),flush=True)
+                      elif line.startswith(("DIRECT_DATA_PROGRESS ","DIRECT_FEATURES ","DIRECT_SUPPORT ","DIRECT_SOURCE ","DIRECT_EPOCH ")):
+                          print(line.strip(),flush=True)
+                  rc=proc.wait()
+                  if rc:raise RuntimeError("experiment process failed")
+                  r=json.loads((out/"direct_summary.json").read_text())
+                  assert r["status"]=="completed" and r["release_approved"] is False
+                  result={"status":"completed","reports":r["reports"],"release_approved":False}
+          except Exception as e:
+              result={"status":"failed","stage":stage,"last_stage":last,"error_type":type(e).__name__,"detail":detail,"release_approved":False}
+              if stage=="experiment" and (out/"direct_summary.json").is_file():
+                  r=json.loads((out/"direct_summary.json").read_text())
+                  result["partial_reports"]=r.get("reports",[])
+          summary.write_text(json.dumps(result,allow_nan=False))
+          print("SAFE_TERMINAL",result["status"],stage,last,flush=True)
+          '''
+              ref=submit(label,code,limit)
+              try:
+                  wait(ref,label,limit+600)
+              except RuntimeError:
+                  # A terminal failure is safe to proceed from, but a generic CLI error is not.
+                  s=cli("kernels","status",ref).lower()
+                  if not re.search(r"\b(error|failed|cancelled|canceled|cancelacknowledged)\b",s):raise
+                  results.append({"package":label,"status":"remote_failed"})
+                  continue
+              dest=root/("result-"+label);dest.mkdir()
+              cli("kernels","output",ref,"-p",str(dest),"--file-pattern",filename)
+              fs=list(dest.rglob(filename));assert len(fs)==1
+              r=json.loads(fs[0].read_text());assert not r["release_approved"]
+              if r["status"]!="completed":
+                  print("DIRECT_RETRY_FAILED",json.dumps({k:r.get(k) for k in ("status","stage","last_stage","error_type","detail")}),flush=True)
+                  for arm in r.get("partial_reports",[]):
+                      print("DIRECT_PARTIAL_RESULT",json.dumps(arm,allow_nan=False),flush=True)
+                  results.append({"package":label,"status":"failed","stage":r.get("last_stage")})
+                  continue
+              for arm in r["reports"]:
+                  assert not arm["release_approved"]
+                  print("DIRECT_QUEUE_RESULT",json.dumps(arm,allow_nan=False),flush=True)
+              completed=len(r["reports"])
+              results.append({"package":label,"status":"completed" if completed else "no_completed_arm","completed":completed})
+              print("DIAGNOSTIC_QUEUE_PACKAGE_END",json.dumps(results[-1]),flush=True)
+          print("DIAGNOSTIC_QUEUE_TERMINAL",json.dumps(results),flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## Diagnostic breakthrough queue\\n\\n"+json.dumps(results)+"\\nResearch only; no release approval.\\n")
+          if len(results)!=len(packages) or any(r["status"]!="completed" for r in results):raise RuntimeError("Queue partially completed; inspect summary")
+          PY
+      - name: Remove local authentication material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/kaggle-config" "$RUNNER_TEMP/speechlab-kaggle"
