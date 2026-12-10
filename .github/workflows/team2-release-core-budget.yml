@@ -1,0 +1,21 @@
+name: Team2 core size budget and capability policy
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-release-core-budget.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  budget:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test exact size accounting and report estimated profiles
+        run: |
+          set -euo pipefail
+          python -u team2_research/release_core_budget.py | tee "$RUNNER_TEMP/core-budget.json"
+          cat "$RUNNER_TEMP/core-budget.json" >> "$GITHUB_STEP_SUMMARY"
