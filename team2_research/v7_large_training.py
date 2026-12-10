@@ -101,7 +101,7 @@ def train(work,n):
     ok=[(t,r) for t,r in candidates if r['precision']>=.95 and r['false_complete']<=.05 and r['recall']>=.5]
     t,cr=max(ok,key=lambda z:z[1]['recall']) if ok else (1.01,score(Y[ca],cp,1.01))
     dr=score(Y[de],dp,t)
-    emit(experiment='v7_large_acoustic_gru',train=len(tr),cal=len(ca),dev=len(de),group_counts=[len(set(G[j])) for j in (tr,ca,de)],threshold=t,cal_gate=bool(ok),cal=cr,dev=dr,dev_at_half=score(Y[de],dp,.5),quality_gate_pass=bool(ok and dr['precision']>=.95 and dr['false_complete']<=.05 and dr['recall']>=.5),release_eligible=False,scope='train pool source-group holdout, no speaker IDs, no official test, binary only')
+    emit(experiment='v7_large_acoustic_gru',train_records=len(tr),cal_records=len(ca),dev_records=len(de),group_counts=[len(set(G[j])) for j in (tr,ca,de)],threshold=t,cal_gate=bool(ok),cal=cr,dev=dr,dev_at_half=score(Y[de],dp,.5),quality_gate_pass=bool(ok and dr['precision']>=.95 and dr['false_complete']<=.05 and dr['recall']>=.5),release_eligible=False,scope='train pool source-group holdout, no speaker IDs, no official test, binary only')
     # Retain no weights in public artifacts. Candidate promotion needs review.
 def intent(work):
     from sklearn.feature_extraction.text import TfidfVectorizer
