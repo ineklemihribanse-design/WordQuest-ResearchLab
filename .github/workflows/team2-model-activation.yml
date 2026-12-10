@@ -1,0 +1,30 @@
+name: Team2 transactional model activation tests
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-model-activation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team2-model-activation
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Verify and activate synthetic signed packs only
+        run: |
+          set -euo pipefail
+          python -m pip install cryptography==45.0.7
+          python -m py_compile team2_research/model_pack_activation.py
+          python -u team2_research/test_model_pack_contract.py
+          python -u team2_research/test_model_pack_activation.py 2>&1 | tee "$RUNNER_TEMP/activation.txt"
+          cat "$RUNNER_TEMP/activation.txt" >> "$GITHUB_STEP_SUMMARY"
