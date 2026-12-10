@@ -22,16 +22,16 @@ def mirror(work):
     prefix='team2_public_sources/v5/blimp_evaluation_only/'+m.sha+'/'
     for x in names:
         p=verify_file(api,SOURCE,m,x.rfilename,work,'dataset');assert p.stat().st_size==x.size
-        sha=digest(p);total+=x.size;name=prefix+x.rfilename;expected[name]=sha
+        sha=digest(p);total+=x.size;name=prefix+x.rfilename;expected[name]=dict(sha256=sha,git_blob=hashlib.sha1(('blob '+str(p.stat().st_size)+'\0').encode()+p.read_bytes()).hexdigest())
         if name not in prior:ops.append(CommitOperationAdd(path_in_repo=name,path_or_fileobj=str(p)))
-        else:assert prior[name].lfs and prior[name].lfs.sha256==sha
+        else:assert (prior[name].lfs.sha256==sha if prior[name].lfs else prior[name].blob_id==expected[name]['git_blob'])
     provenance=dict(source=SOURCE,revision=m.sha,license='CC BY 4.0',license_url='https://creativecommons.org/licenses/by/4.0/',attribution='Warstadt et al., BLiMP (2020), https://github.com/alexwarstadt/blimp',scope='EVALUATION ONLY, not fit or final sealed student gold',files=expected)
     manifest=prefix+'PROVENANCE.json'
     if manifest not in prior:ops.append(CommitOperationAdd(path_in_repo=manifest,path_or_fileobj=json.dumps(provenance,indent=2).encode()))
     if ops:dst.create_commit(repo_id=TARGET,repo_type='dataset',operations=ops,parent_commit=info.sha,commit_message='Append BLiMP evaluation-only benchmark with source attribution')
     after=dst.dataset_info(TARGET,files_metadata=True);actual={s.rfilename:s for s in after.siblings}
     assert manifest in actual
-    assert all(n in actual and actual[n].lfs and actual[n].lfs.sha256==sha for n,sha in expected.items())
+    assert all(n in actual and (actual[n].lfs.sha256==hashes['sha256'] if actual[n].lfs else actual[n].blob_id==hashes['git_blob']) for n,hashes in expected.items())
     return dict(status='VERIFIED',source=SOURCE,revision=m.sha,files=len(expected),bytes=total,scope='benchmark only')
 def bench(work,cap):
     import torch,pyarrow.parquet as pq
