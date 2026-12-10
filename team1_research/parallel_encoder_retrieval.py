@@ -24,9 +24,22 @@ def acquire_model(name):
     repo=MODELS[name];info=HfApi(token=False).model_info(repo)
     assert info.sha and info.card_data
     lic=info.card_data.to_dict().get("license")
-    if lic not in ("apache-2.0","mit","cc-by-4.0"):raise ValueError("Review model license before continuing: "+str(lic))
+    license_source="model card metadata"
+    if name=="wavlm" and lic is None:
+        # Official model card explicitly links UniSpeech CC-BY-SA 3.0.
+        # Research-only comparisons; do not redistribute models or derivatives.
+        lic="cc-by-sa-3.0"
+        license_source="https://huggingface.co/microsoft/wavlm-base-plus#license -> https://github.com/microsoft/UniSpeech/blob/main/LICENSE"
+    if lic not in ("apache-2.0","mit","cc-by-4.0","cc-by-sa-3.0"):raise ValueError("Review model license before continuing: "+str(lic))
+    files={v.rfilename for v in info.siblings}
+    safe="model.safetensors" in files or "model.safetensors.index.json" in files
+    if not safe:
+        # Official allowlisted repository only; torch 2.7.1 with restricted
+        # weights-only deserialization, never custom remote code.
+        assert "pytorch_model.bin" in files and torch.__version__.startswith("2.7.1")
     ex=AutoFeatureExtractor.from_pretrained(repo,revision=info.sha,trust_remote_code=False)
-    m=AutoModel.from_pretrained(repo,revision=info.sha,trust_remote_code=False,use_safetensors=True).eval()
+    m=AutoModel.from_pretrained(repo,revision=info.sha,trust_remote_code=False,use_safetensors=safe,weights_only=True).eval()
+    emit("ENCODER_LOAD",license_source=license_source,format="safetensors" if safe else "official weights_only bin",research_only=True)
     stride,rf=1,1
     for k,s in zip(m.config.conv_kernel,m.config.conv_stride):
         rf+=(k-1)*stride;stride*=s
