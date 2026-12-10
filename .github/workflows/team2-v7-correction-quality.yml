@@ -1,0 +1,80 @@
+name: Team2 V7 correction and audio quality
+on:
+  workflow_run:
+    workflows: ['Team2 V7 pretrained acoustic curriculum']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: team2-real-voice-pilot
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+  HF_HUB_DISABLE_XET: '1'
+  HF_HUB_DISABLE_PROGRESS_BARS: '1'
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+jobs:
+  preflight:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.path == '.github/workflows/team2-v7-pretrained-acoustic.yml')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f4dde9a7f5a6baa5fd6b3d0f924d2bffc3b15a01
+          persist-credentials: false
+      - name: Compile new bounded research
+        run: python -m py_compile team2_research/v7_dnsmos_quality.py team2_research/v7_grammar_edit_ranker.py team2_research/v7_next_source_audit.py
+  research:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        track: [grammar-edit, audio-quality, source-audit]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f4dde9a7f5a6baa5fd6b3d0f924d2bffc3b15a01
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned dependencies
+        env:
+          TRACK: ${{ matrix.track }}
+        run: |
+          set -euo pipefail
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0
+          if [ "$TRACK" = audio-quality ]; then python -m pip install soundfile==0.13.1 onnxruntime==1.22.1 sherpa-onnx==1.12.39; fi
+      - name: Execute research
+        env:
+          TRACK: ${{ matrix.track }}
+        run: |
+          set -euo pipefail
+          case "$TRACK" in
+            grammar-edit) python -u team2_research/v7_grammar_edit_ranker.py ;;
+            audio-quality) python -u team2_research/v7_dnsmos_quality.py ;;
+            source-audit) python -u team2_research/v7_next_source_audit.py ;;
+          esac | tee "$RUNNER_TEMP/metrics.jsonl"
+          cat "$RUNNER_TEMP/metrics.jsonl" >> "$GITHUB_STEP_SUMMARY"
+  report:
+    needs: [preflight,research]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PRE: ${{ needs.preflight.result }}
+      RES: ${{ needs.research.result }}
+    steps:
+      - run: |
+          printf '## V7 correction and audio quality\n\nPreflight: %s\nResearch: %s\n\nTechnical completion only; no release or checkpoint export.\n' "$PRE" "$RES" >> "$GITHUB_STEP_SUMMARY"
+          test "$PRE" = success && test "$RES" = success
