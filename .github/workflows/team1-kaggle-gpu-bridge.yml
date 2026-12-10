@@ -18,7 +18,10 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install official CLI without exposing credentials
-        run: python -m pip install kaggle==2.2.5
+        run: |
+          python -m pip install kaggle==2.2.5 kagglesdk==0.1.39 python-dateutil==2.9.0.post0 six==1.17.0
+          python -m pip check
+          python -c 'import six; import dateutil; import kagglesdk; print("KAGGLE_DEPENDENCIES_OK")'
       - name: Verify Kaggle account and run private GPU smoke test
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
@@ -44,10 +47,14 @@ jobs:
                   categories=[]
                   for pattern,label in ((r"\\b401\\b|unauthenticated|unauthorized|invalid.{0,20}token|authentication failed","AUTH"),(r"\\b403\\b|permission denied|forbidden","FORBIDDEN"),(r"\\b429\\b|rate limit","RATE_LIMIT"),(r"filenotfounderror|no such file or directory","CONFIG_OR_FILE"),(r"modulenotfounderror|importerror","DEPENDENCY"),(r"certificate|sslerror","TLS"),(r"timeout|connectionerror|connection refused|temporary failure","NETWORK"),(r"unrecognized arguments|invalid choice","CLI_ARGUMENT"),(r"quota exceeded|insufficient quota","QUOTA_EXHAUSTED")):
                       if re.search(pattern,err):categories.append(label)
+                  missing=re.search(r"no module named [\x27\x22]([a-z0-9_.]{1,100})[\x27\x22]",err)
+                  if missing:print("KAGGLE_MISSING_MODULE",missing.group(1),flush=True)
                   print("KAGGLE_COMMAND_FAILED", " ".join(args[:2]), "exit",p.returncode,"category",",".join(categories) or "UNCLASSIFIED",flush=True)
                   if optional:return None
                   raise RuntimeError("Kaggle command failed; see safe diagnostic category above")
               return p.stdout
+          cli("--version")
+          print("KAGGLE_CLI_STARTUP_OK",flush=True)
           cli("kernels","list","--mine","--page-size","5")
           print("KAGGLE_AUTHENTICATED_LIST_OK",flush=True)
           quota=cli("quota",optional=True)
