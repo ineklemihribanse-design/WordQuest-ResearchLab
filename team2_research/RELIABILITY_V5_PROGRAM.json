@@ -203,7 +203,11 @@
       "id": "GRAM-14",
       "name": "GECToR edit localization and verification",
       "track": "pending-code",
-      "status": "blocked_or_not_implemented"
+      "status": "stage3_development_proxy_configured",
+      "stage3": {
+        "track": "edit",
+        "limitation": "single contiguous edit candidates, GECToR-inspired not pretrained GECToR"
+      }
     },
     {
       "id": "INT-01",
@@ -263,7 +267,11 @@
       "id": "INT-10",
       "name": "Full SetFit encoder fine tuning",
       "track": "pending-code",
-      "status": "blocked_or_not_implemented"
+      "status": "stage3_development_proxy_configured",
+      "stage3": {
+        "track": "encoder",
+        "limitation": "actual full E5 encoder updates, SetFit-style objective not exact package"
+      }
     },
     {
       "id": "INT-11",
@@ -329,25 +337,37 @@
       "id": "LENA-09",
       "name": "Q4_K_M",
       "track": "pending-model",
-      "status": "blocked_or_not_implemented"
+      "status": "stage3_configured",
+      "stage3": {
+        "track": "q4km"
+      }
     },
     {
       "id": "LENA-10",
       "name": "Q5_K_M",
       "track": "pending-model",
-      "status": "blocked_or_not_implemented"
+      "status": "stage3_configured",
+      "stage3": {
+        "track": "q5km"
+      }
     },
     {
       "id": "LENA-11",
       "name": "Q6_K",
       "track": "pending-model",
-      "status": "blocked_or_not_implemented"
+      "status": "stage3_configured",
+      "stage3": {
+        "track": "q6k"
+      }
     },
     {
       "id": "LENA-12",
       "name": "1.7B quantized teaching benchmark",
       "track": "pending-model",
-      "status": "blocked_or_not_implemented"
+      "status": "stage3_configured",
+      "stage3": {
+        "track": "qwen17q4/qwen17q8"
+      }
     },
     {
       "id": "LENA-13",
@@ -359,13 +379,21 @@
       "id": "LENA-14",
       "name": "Teacher SFT/LoRA",
       "track": "human-gold-compute",
-      "status": "blocked_or_not_implemented"
+      "status": "stage3_development_proxy_configured",
+      "stage3": {
+        "track": "teacher-lora",
+        "limitation": "48-step authored SFT pilot only; human gold remains blocked"
+      }
     },
     {
       "id": "LENA-15",
       "name": "DPO preference training",
       "track": "human-gold-compute",
-      "status": "blocked_or_not_implemented"
+      "status": "stage3_development_proxy_configured",
+      "stage3": {
+        "track": "teacher-lora",
+        "limitation": "16-step authored direct preference pilot; human labels remain blocked"
+      }
     },
     {
       "id": "LENA-16",
@@ -449,13 +477,21 @@
       "id": "VAD-03",
       "name": "Mean fusion",
       "track": "firered",
-      "status": "stage1_submitted"
+      "status": "stage1_submitted",
+      "stage3": {
+        "track": "vad-fusion",
+        "limitation": "temporal supervised fusion, dual channel weak labels; no hardware claim"
+      }
     },
     {
       "id": "VAD-04",
       "name": "Consensus fusion",
       "track": "firered",
-      "status": "stage1_submitted"
+      "status": "stage1_submitted",
+      "stage3": {
+        "track": "vad-fusion",
+        "limitation": "temporal supervised fusion, dual channel weak labels; no hardware claim"
+      }
     },
     {
       "id": "VAD-05",
@@ -521,7 +557,11 @@
       "id": "TURN-07",
       "name": "VAP two-channel model",
       "track": "pending-model",
-      "status": "blocked_or_not_implemented"
+      "status": "stage3_development_proxy_configured",
+      "stage3": {
+        "track": "turn-projection",
+        "limitation": "original two-channel GRU activity projection on weak transcript labels; not pretrained VAP or live audio"
+      }
     },
     {
       "id": "TURN-08",
@@ -641,7 +681,11 @@
       "id": "DUPLEX-04",
       "name": "Q8 four-model pipeline and content quality",
       "track": "pending-code",
-      "status": "blocked_or_not_implemented"
+      "status": "stage3_development_proxy_configured",
+      "stage3": {
+        "track": "duplex-q8",
+        "limitation": "synthetic requests and known clip end; no actual Android latency"
+      }
     },
     {
       "id": "DUPLEX-05",
@@ -649,5 +693,53 @@
       "track": "device-human-gold",
       "status": "blocked_or_not_implemented"
     }
-  ]
+  ],
+  "stage2_run": 48476373256,
+  "stage3": {
+    "workflow_commit": "333b6839638dbd9b41e1d93b669c8737facab15d",
+    "source_commit": "edd794b81912ed1a7dbfa98b94192ca6d27f13ea",
+    "predecessor_run": 48476373256,
+    "tracks": [
+      "q4km",
+      "q5km",
+      "q6k",
+      "qwen17q4",
+      "qwen17q8",
+      "encoder",
+      "edit",
+      "vad-fusion",
+      "turn-projection",
+      "duplex-q8",
+      "teacher-lora"
+    ],
+    "status": "configured_completion_trigger",
+    "scope": "CPU development; no acceptance; full SetFit-style encoder, GECToR-inspired and VAP-inspired original research pilots not claimed as exact upstream models"
+  },
+  "verified_development_results": {
+    "stage1": {
+      "technical": "9/10 tracks successful, grammar import failure repaired in stage2",
+      "blimp_scored": 804,
+      "blimp_dev_accuracy": 0.8060897435897436,
+      "turn": "no feasible risk gate",
+      "q4_0": "0/24; template correction did not resolve",
+      "q8_f16": "18/24 diagnostic checks",
+      "asr_confidence": "no feasible threshold; 0/100 outputs on digital silence and 0/100 on white noise for both models"
+    },
+    "stage2": {
+      "grammar": "36 model comparisons, six distinct error categories with at least one passing point metric on authored small development set",
+      "evidence_policy": "10000 pure policy cases, 9979 blocked, 21 eligible fixtures; automatic correction remains disabled",
+      "learner_asr": {
+        "records": 260,
+        "speakers": 13,
+        "clean_prompt_deviation": {
+          "zipformer": 0.38457207207207206,
+          "moonshine": 0.32882882882882886,
+          "parakeet": 0.24436936936936937
+        },
+        "scope": "read prompt deviation, not verbatim WER"
+      },
+      "filter_selector": "running at last verification"
+    }
+  },
+  "release_eligible": false
 }
