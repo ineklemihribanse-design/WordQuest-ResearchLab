@@ -1,0 +1,30 @@
+name: Team2 Lena live voice coordinator JVM tests
+on:
+  push:
+    branches: [main]
+    paths: ['team2_research/lena_voice/**', '.github/workflows/team2-lena-live-coordinator.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team2-lena-live-coordinator
+  cancel-in-progress: false
+jobs:
+  coordinator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Compile standalone coordinator and run synthetic lifecycle tests
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lena-classes"
+          javac -d "$RUNNER_TEMP/lena-classes" team2_research/lena_voice/VoiceCoordinator.java team2_research/lena_voice/VoiceCoordinatorTest.java
+          java -cp "$RUNNER_TEMP/lena-classes" research.lena.VoiceCoordinatorTest | tee "$RUNNER_TEMP/lena-coordinator.txt"
+          cat "$RUNNER_TEMP/lena-coordinator.txt" >> "$GITHUB_STEP_SUMMARY"
