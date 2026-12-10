@@ -1,0 +1,35 @@
+name: Team2 fixed APK byte and size audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-release-size-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: team2-release-size-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify fixed candidate metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u team2_research/release_preflight.py
+      - name: Inspect existing artifact without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/team2-fixed-artifact.zip"
+          trap 'rm -f "$archive"' EXIT
+          gh api /repos/ineklemihribanse-design/WordQuest-ResearchLab/actions/artifacts/16442597979/zip > "$archive"
+          python -u team2_research/release_apk_size_audit.py "$archive" | tee "$RUNNER_TEMP/team2-size.json"
+          cat "$RUNNER_TEMP/team2-size.json" >> "$GITHUB_STEP_SUMMARY"
