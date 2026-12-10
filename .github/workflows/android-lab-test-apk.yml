@@ -40,7 +40,7 @@ jobs:
           mkdir -p /tmp/speechlab-tests
           javac -d /tmp/speechlab-tests app/src/main/java/com/wordquest/speechlab/research/AudioData.java tests/AudioDataTest.java
           java -cp /tmp/speechlab-tests com.wordquest.speechlab.research.AudioDataTest
-      - name: Verify public ONNX control model and create reproducible manifest
+      - name: Verify actual ONNX head and tokenizer, or export exact checkpoint
         run: |
           python -m pip install huggingface_hub==0.36.0 onnxruntime==1.20.0 numpy==1.26.4
           python -u android-lab/prepare_model.py

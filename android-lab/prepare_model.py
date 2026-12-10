@@ -11,14 +11,19 @@ assert vocab["[PAD]"]==40 and sorted(vocab.values())==list(range(len(vocab))), "
 cfg=json.loads(pathlib.Path(hf_hub_download(src,"config.json",revision=rev,token=False)).read_text())
 # Tokenizers may expose BOS/EOS entries outside the acoustic head. Only
 # documented special tokens may be excluded, never actual phonemes.
-head=int(cfg["vocab_size"])
-extra={k:i for k,i in vocab.items() if i>=head}
-assert set(extra)<= {"<s>","</s>","[BOS]","[EOS]"}, f"unexpected out-of-head tokens: {extra}"
-vocab={k:i for k,i in vocab.items() if i<head}
-assert sorted(vocab.values())==list(range(head)) and cfg["pad_token_id"]==vocab["[PAD]"],"source checkpoint tokenizer mismatch"
+full_vocab=dict(vocab)
 phones="AA AE AH AO AW AY B CH D DH EH ER EY F G HH IH IY JH K L M N NG OW OY P R S SH T TH UH UW V W Y Z ZH".split()
-assert set(phones)<=set(vocab), "missing real phoneme IDs"
-print("TOKENIZER_HEAD",head,"specials_outside_head",extra,flush=True)
+def vocabulary_for_head(head):
+    extra={k:i for k,i in full_vocab.items() if i>=head}
+    assert set(extra)<= {"<s>","</s>","[BOS]","[EOS]"}, f"unexpected out-of-head tokens: {extra}"
+    v={k:i for k,i in full_vocab.items() if i<head}
+    assert sorted(v.values())==list(range(head)) and v.get("[PAD]")==40 and set(phones)<=set(v), "invalid acoustic head vocabulary"
+    return v
+# The converter explicitly documents 41 output tokens and CTC blank 40.
+# Source config padding may refer to a different tokenizer convention; do
+# not infer the CTC blank from that field or use it to resize weight tensors.
+vocab=vocabulary_for_head(41)
+print("TOKENIZER_METADATA",json.dumps({"config_head":cfg.get("vocab_size"),"config_pad":cfg.get("pad_token_id"),"tokenizer_pad":full_vocab.get("[PAD]"),"tokenizer":full_vocab}),flush=True)
 outdir=pathlib.Path("android-lab/app/src/main/assets/baseline")
 outdir.mkdir(parents=True,exist_ok=True)
 dest=outdir/"model.onnx"
@@ -56,7 +61,7 @@ try:
     with p.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==expected
     inp,out,layout,_=smoke(p)
     shutil.copyfile(p,dest);modelrev=info.sha
-except (AssertionError,ValueError,StopIteration,RuntimeError,ort.capi.onnxruntime_pybind11_state.InvalidArgument) as e:
+except Exception as e:
     print("CONTROL_REJECTED",type(e).__name__,str(e)[:500],flush=True)
     # Do not invent channels or reinterpret mismatched vocabulary.
     # Export the pinned original checkpoint directly using its own tokenizer.
@@ -68,8 +73,17 @@ except (AssertionError,ValueError,StopIteration,RuntimeError,ort.capi.onnxruntim
     from onnxruntime.quantization import quantize_dynamic,QuantType
     torch.set_num_threads(2)
     folder=snapshot_download(src,revision=rev,allow_patterns=["config.json","model.safetensors","vocab.json"],token=False)
-    net=AutoModelForCTC.from_pretrained(folder,local_files_only=True,use_safetensors=True,trust_remote_code=False).eval()
-    assert net.config.vocab_size==len(vocab) and net.config.pad_token_id==vocab["[PAD]"]
+    from safetensors import safe_open
+    with safe_open(str(pathlib.Path(folder)/"model.safetensors"),framework="pt",device="cpu") as sf:
+        w=sf.get_slice("lm_head.weight").get_shape()
+        b=sf.get_slice("lm_head.bias").get_shape()
+    assert len(w)==2 and b==[w[0]], "invalid checkpoint head tensors"
+    vocab=vocabulary_for_head(w[0])
+    print("CHECKPOINT_HEAD",w,"blank",vocab["[PAD]"],flush=True)
+    net,loading=AutoModelForCTC.from_pretrained(folder,local_files_only=True,use_safetensors=True,trust_remote_code=False,vocab_size=w[0],pad_token_id=vocab["[PAD]"],output_loading_info=True)
+    assert not loading["mismatched_keys"] and not any(k.startswith(("lm_head.","hubert.")) for k in loading["missing_keys"]), loading
+    net=net.eval()
+    assert net.lm_head.out_features==len(vocab)
     class Wrapper(torch.nn.Module):
         def __init__(self,m):super().__init__();self.m=m
         def forward(self,x):return self.m(x).logits
