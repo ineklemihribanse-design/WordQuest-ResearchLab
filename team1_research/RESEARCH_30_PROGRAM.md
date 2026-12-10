@@ -1,0 +1,9 @@
+# 30-item research program (2026-12-10)
+1-7 TailLab: 4 global clean-tail pAUC surrogate objectives, CVaR, speaker DRO, two-way pAUC; 8-10 NP thresholds at three FAR targets (iid location proxy, not speaker certification).
+11-16 TemporalLab: dense entropic temporal transport, consistency and privileged teacher distillation; one CTC baseline plus six prototype ablations. Not exact OTTC/CROTTC reproduction.
+17-19 EvidenceLab: accessible HuBERT, WavLM and XLSR-espeak baseline comparison. KoelLabs/xlsr-english-01 is gated and AGPL; exact requested new model requires owner approval, training-overlap review; never bypass.
+20-22 EvidenceLab: real human-annotated phone contrasts IH/IY, TH/T, AE/EH in both directions. Existing L2 labels, not independently collected controlled minimal word-pair recordings. New human verified recordings remain required.
+23-25 Source dialect audit: US-only, UK-only, US+UK lexical variant policies. Dictionary coverage only; actual US/UK audio evaluation remains blocked until licensed audio and verified reference variants.
+26-28 Independent data: EpaDB, MRPL2, CORPTES + MRP, PEDBench, SpeechOcean access and provenance audit. No external independent evaluation is claimed; gated sources require access, CORPTES author permission, PEDBench released data verification. Keep external data isolated from fit and calibration.
+29-30 EvidenceLab: three-encoder averaged product and two-of-three agreement. Same reused L2 cohort; no new independent validation.
+All experiments research only. No APK changes, restricted weights, audio, or record-level scores exported. Source references: https://arxiv.org/abs/2604.22133 https://arxiv.org/abs/2610.20830 https://huggingface.co/KoelLabs/xlsr-english-01 https://huggingface.co/facebook/wav2vec2-xlsr-53-espeak-cv-ft https://github.com/open-dict-data/ipa-dict.
