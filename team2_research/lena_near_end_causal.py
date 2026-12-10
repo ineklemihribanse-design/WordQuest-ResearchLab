@@ -1,0 +1,79 @@
+"""Causal 20ms near-end detection on real clean speech mixed with simulated echo.
+Independent speaker partitions, threshold selection on calibration, no physical-room claim.
+"""
+import collections,json,pathlib,tempfile
+import numpy as np
+from scipy.signal import lfilter
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import HistGradientBoostingClassifier
+from stream_scale import stream,decode,partition
+def emit(**v):print(json.dumps(v,allow_nan=False),flush=True)
+def energy(x):return float(np.mean(x*x))+1e-10
+def corr(a,b):return abs(float(np.dot(a,b)/(np.linalg.norm(a)*np.linalg.norm(b)+1e-8)))
+def run(work):
+    caps={'fit':72,'cal':36,'dev':36};groups={s:collections.defaultdict(list) for s in caps};seen=set()
+    for name,pq in stream(work,5):
+        for batch in pq.iter_batches(batch_size=8,columns=['audio','speaker_id','id']):
+            for row in batch.to_pylist():
+                sid=str(row['speaker_id']);split=partition(sid)
+                if sum(map(len,groups[split].values()))>=caps[split] or len(groups[split].get(sid,[]))>=9:continue
+                d=decode(row)
+                if d is None:continue
+                x,h=d
+                if h in seen or len(x)<48000:continue
+                seen.add(h);groups[split][sid].append(x[:64000])
+        if all(sum(map(len,groups[s].values()))>=caps[s] for s in caps):break
+    assert all(len(v)>=4 for v in groups.values())
+    def construct(split):
+        pool=[(s,x) for s,v in sorted(groups[split].items()) for x in v];rng=np.random.default_rng(982+list(caps).index(split));out=[]
+        for i,(sid,near) in enumerate(pool):
+            far=next(pool[j%len(pool)][1] for j in range(i+1,i+len(pool)) if pool[j%len(pool)][0]!=sid)
+            n=min(len(near),len(far))//320*320
+            for delay in (30,70,110):
+                for ser in (-8,0,8):
+                    near2=near[:n].copy();far2=far[:n].copy()
+                    h=np.zeros(delay*16+481);h[delay*16]=.65;h[delay*16+160]=.20;h[-1]=.12
+                    echo=lfilter(h,[1],far2).astype('float32')
+                    # Different delay and gain after two seconds.
+                    e2=lfilter(np.roll(h,80)*.75,[1],far2).astype('float32');echo[n//2:]=e2[n//2:]
+                    truth=np.zeros(n,dtype='float32')
+                    onset=16000+(i%5)*320;end=n if i%2 else n//2
+                    truth[onset:end]=near2[onset:end]*np.sqrt(energy(echo)/energy(near2))*10**(ser/20)
+                    mic=truth+echo+rng.normal(0,.001,n).astype('float32')
+                    scale=max(1.,float(np.max(np.abs(mic)))/.95);mic/=scale;truth/=scale;far2/=scale
+                    feats=[];labels=[]
+                    for j in range(0,n,320):
+                        a=mic[j:j+320];b=far2[j:j+320];t=truth[j:j+320]
+                        # All reference windows are past or current; no oracle path delay.
+                        cs=[corr(a,far2[j-d:j-d+320]) for d in range(0,2241,160) if j>=d]
+                        feats.append([np.log10(energy(a)),np.log10(energy(b)),np.log10(energy(a)/energy(b)),max(cs,default=0.),float(np.mean(cs)) if cs else 0.,float(np.std(cs)) if cs else 0.])
+                        labels.append(energy(t)>max(1e-7,energy(truth)*.04))
+                    out.append((np.asarray(feats),np.asarray(labels,dtype=bool),onset//320))
+        return out
+    data={s:construct(s) for s in caps}
+    emit(event='near_end_cohort',speakers={s:len(groups[s]) for s in caps},scenarios={s:len(data[s]) for s in caps})
+    x=np.concatenate([v[0] for v in data['fit']]);y=np.concatenate([v[1] for v in data['fit']]);assert len(set(y))==2
+    def evaluate(rows,probs,t,hold):
+        false_events=missed=events=0;delays=[];tp=fp=positive=negative=0
+        for (x,y,onset),p in zip(rows,probs):
+            run=0;trigger=None
+            for j,score in enumerate(p):
+                run=run+1 if score>=t else 0
+                if run>=hold and trigger is None:trigger=j
+            # First sustained truth frame; no trigger before it is accepted.
+            idx=np.flatnonzero(y);true=int(idx[0]) if len(idx) else len(y)
+            events+=bool(len(idx));false_events+=int(trigger is not None and trigger<true)
+            if len(idx):
+                if trigger is None or trigger<true:missed+=1
+                else:delays.append((trigger-true+1)*20)
+            z=p>=t;tp+=int((z&y).sum());fp+=int((z&~y).sum());positive+=int(y.sum());negative+=int((~y).sum())
+        return dict(scenarios=len(rows),false_interrupt_rate=false_events/len(rows),event_recall=(events-missed)/max(1,events),p95_detect_ms=float(np.percentile(delays,95)) if delays else None,frame_recall=tp/max(1,positive),frame_far=fp/max(1,negative))
+    for name,m in [('logistic',LogisticRegression(max_iter=300,class_weight='balanced',random_state=762)),('hist_gradient',HistGradientBoostingClassifier(max_iter=80,max_leaf_nodes=15,random_state=762))]:
+        m.fit(x,y);cal=[m.predict_proba(v[0])[:,1] for v in data['cal']];dev=[m.predict_proba(v[0])[:,1] for v in data['dev']]
+        grid=[(t,h,evaluate(data['cal'],cal,t,h)) for t in (.4,.5,.6,.7,.8,.9,.95,.98) for h in (2,3,4,5)]
+        feasible=[z for z in grid if z[2]['false_interrupt_rate']<=.02 and z[2]['event_recall']>=.8 and z[2]['p95_detect_ms'] is not None and z[2]['p95_detect_ms']<=150]
+        t,h,c=max(feasible or grid,key=lambda z:(z[2]['false_interrupt_rate']<=.02,z[2]['event_recall'],-z[2]['false_interrupt_rate'],-(z[2]['p95_detect_ms'] or 1e9)))
+        d=evaluate(data['dev'],dev,t,h)
+        emit(experiment='lena_near_end_causal',model=name,threshold=t,hold_frames=h,cal=c,dev=d,quality_gate=bool(feasible and d['false_interrupt_rate']<=.02 and d['event_recall']>=.8 and d['p95_detect_ms'] is not None and d['p95_detect_ms']<=150),release_eligible=False,scope='simulated echo paths and native read speech; first event timing only, not hardware AEC or real double-talk')
+if __name__=='__main__':
+    with tempfile.TemporaryDirectory() as w:run(pathlib.Path(w))
