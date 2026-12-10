@@ -27,7 +27,7 @@ def model_data():
 def lexicon():
     # Research only: repo overall MIT, US dictionary MIT, UK source GPL-3.
     # Keep only aggregate metrics; no dictionary copies or product integration.
-    repo="open-dict-data/ipa-dict";head=get("https://api.github.com/repos/"+repo+"/commits/master")["sha"]
+    repo="open-dict-data/ipa-dict";head="972cd67dd5f96bc5660e28070cde26e3928abcd7"
     assert re.fullmatch(r"[0-9a-f]{40}",head)
     def read(locale):
         u="https://raw.githubusercontent.com/"+repo+"/"+head+"/data/"+locale+".txt"
@@ -61,5 +61,6 @@ def lexicon():
 if __name__=="__main__":
     model_data()
     try:lexicon()
-    except Exception as e:emit("LEXICON_BLOCKED",error_type=type(e).__name__)
+    except Exception as e:
+        emit("LEXICON_BLOCKED",error_type=type(e).__name__,http_status=getattr(e,"code",None));raise
     emit("SOURCE_TERMINAL",release_approved=False)
