@@ -77,9 +77,10 @@ def policies(b,s,pred,typ):
     if typ=="del":allowed&=np.array([a==(39,) for a in pred])
     if typ=="sub":allowed&=np.array([a!=(39,) for a in pred])
     score=np.where(allowed,s,-np.inf);exact=true&target
+    lengths=np.array([len(g) for g in gold],dtype=np.int32)
     def metric(ix,t):
         a=np.isfinite(score[ix])&(score[ix]>=t);hit=a&exact[ix];n=int(a.sum());tp=int(hit.sum());den=int(target[ix].sum())
-        cf=int((a&clean[ix]).sum());totalphones=sum(len(gold[i]) for i in ix if target[i]);hitphones=sum(len(gold[i]) for i,h in zip(ix,hit) if h)
+        cf=int((a&clean[ix]).sum());totalphones=int(lengths[ix][target[ix]].sum());hitphones=int(lengths[ix][hit].sum())
         return dict(tp=tp,fp=n-tp,fn=den-tp,precision=tp/n if n else None,recall=tp/max(1,den),clean_far=cf/max(1,int(clean[ix].sum())),true_speakers=len(set(S[ix][hit])),exact_phone_recall=hitphones/max(1,totalphones))
     cs=score[c][np.isfinite(score[c])];ts=np.unique(np.r_[np.linspace(0,1,101),np.quantile(cs,np.linspace(0,1,201))]) if len(cs) else []
     trials=[(float(t),metric(c,t)) for t in ts];out={}

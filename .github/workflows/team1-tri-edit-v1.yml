@@ -1,9 +1,10 @@
 name: Team1 Tri-Edit Engine V1 four module research
 on:
   workflow_dispatch:
-  push:
+  workflow_run:
+    workflows: ["Team1 Recall70 adapted acoustic cascade"]
+    types: [completed]
     branches: [main]
-    paths: ['.github/workflows/team1-tri-edit-v1.yml']
 permissions:
   contents: read
 concurrency:
@@ -11,6 +12,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   bridge:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.path == '.github/workflows/team1-recall70-adapted-cascade-retry.yml'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
