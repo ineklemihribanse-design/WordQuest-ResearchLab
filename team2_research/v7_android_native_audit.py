@@ -3,7 +3,7 @@ import hashlib,json,pathlib,re,struct,tempfile,urllib.request,zipfile
 PAGE=16384
 CAP=256*1024**2
 SHERPA='https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/'
-ORT='https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.32.0/onnxruntime-android-1.32.0.aar'
+ORT='https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.23.2/onnxruntime-android-1.23.2.aar'
 ASSETS=[
  ('sherpa-shared',SHERPA+'sherpa-onnx-2.0.4.aar',58117176,'1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc'),
  ('sherpa-static',SHERPA+'sherpa-onnx-static-link-onnxruntime-2.0.4.aar',42076452,'0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087'),
