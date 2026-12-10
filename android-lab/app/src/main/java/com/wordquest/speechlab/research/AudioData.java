@@ -13,7 +13,7 @@ final class AudioData {
   while(b.remaining()>=8){int id=b.getInt(),len=b.getInt();if(len<0||len>b.remaining())throw new IOException("Bozuk WAV");int end=b.position()+len;
    if(id==0x20746d66&&len>=16){format=b.getShort()&65535;ch=b.getShort()&65535;rate=b.getInt();b.getInt();b.getShort();bits=b.getShort()&65535;}
    if(id==0x61746164){pcm=new byte[len];b.get(pcm);}
-   b.position(end);if((len&1)!=0&&b.hasRemaining())b.get();
+   b.position(end);if((len&1)!=0){if(!b.hasRemaining())throw new IOException("WAV padding eksik");b.get();}
   }
   if(format!=1||bits!=16||(ch!=1&&ch!=2)||rate<8000||rate>96000||pcm==null||pcm.length%(ch*2)!=0)throw new IOException("16-bit PCM WAV, mono/stereo gerekli");
   int count=pcm.length/(ch*2);if(count<rate/10||count>(long)rate*30)throw new IOException("0,1–30 saniye aralığı gerekli");
