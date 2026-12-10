@@ -1,0 +1,42 @@
+name: Team1 Recall70 cascade matched candidate retention
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-recall70-cascade.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  train:
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [two-stage]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      ENGINE_ARM: ${{ matrix.arm }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'numpy>=1.26,<3' 'onnxruntime>=1.20,<2' 'huggingface_hub>=0.30,<2' pyarrow soundfile scipy scikit-learn cmudict requests 'transformers==4.51.3'
+      - run: python -m pip install 'torch==2.7.1' --index-url https://download.pytorch.org/whl/cpu
+      - name: Run isolated recall-first experiment and fixed speaker-separated evaluation
+        run: |
+          set -euo pipefail
+          python -m py_compile team1_research/recall70_cascade.py team1_research/recall70_cascade_verifier.py
+          PYTHONPATH=team1_research python -u team1_research/recall70_cascade.py | tee "$RUNNER_TEMP/cascade.log"
+          grep -E '^CASCADE_(SOURCE|REFERENCE|CEILING|RESULT|TERMINAL|FOLD) ' "$RUNNER_TEMP/cascade.log" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recall70-cascade-reference
+          path: recall70-report.json
+          retention-days: 14
