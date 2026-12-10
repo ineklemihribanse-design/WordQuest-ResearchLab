@@ -36,7 +36,8 @@ def encoder(api,track,work):
         body=WhisperModel.from_pretrained(base,local_files_only=True,use_safetensors=True,trust_remote_code=False).encoder
         # Match the upstream Smart Turn 8s encoder window (400 encoder frames).
         original=body.embed_positions.weight.detach()[:400].clone()
-        body.embed_positions=torch.nn.Embedding.from_pretrained(original,freeze=True)
+        body.embed_positions.weight=torch.nn.Parameter(original,requires_grad=False)
+        body.embed_positions.num_embeddings=400
         body.max_source_positions=400
         body.config.max_source_positions=400
         fe=WhisperFeatureExtractor(chunk_length=8)
