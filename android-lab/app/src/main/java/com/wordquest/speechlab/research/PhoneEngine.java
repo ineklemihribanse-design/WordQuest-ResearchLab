@@ -25,9 +25,11 @@ final class PhoneEngine {
  static void delete(File f){if(f.isDirectory()){File[] a=f.listFiles();if(a!=null)for(File c:a)delete(c);}f.delete();}
  boolean installed(){return new File(root(),"imported").isDirectory()||new File(root(),"backup").isDirectory();}
  void reset(){delete(new File(root(),"imported"));delete(new File(root(),"backup"));}
- JSONObject analyze(short[] pcm)throws Exception{File d=active();return infer(d,check(d),pcm);}
+ JSONObject analyze(short[] pcm)throws Exception{return analyze(pcm,"");}
+ JSONObject analyze(short[] pcm,String reference)throws Exception{File d=active();return infer(d,check(d),pcm,reference);}
  static float[] normalizeFrames(short[] pcm){float[] x=new float[pcm.length];double mean=0,var=0;for(short v:pcm)mean+=v/32768.0;mean/=pcm.length;for(short v:pcm){double d=v/32768.0-mean;var+=d*d;}double sd=Math.max(1e-5,Math.sqrt(var/pcm.length));for(int i=0;i<x.length;i++)x[i]=(float)((pcm[i]/32768.0-mean)/sd);return x;}
- JSONObject infer(File dir,JSONObject m,short[] pcm)throws Exception{
+ JSONObject infer(File dir,JSONObject m,short[] pcm)throws Exception{return infer(dir,m,pcm,"");}
+ JSONObject infer(File dir,JSONObject m,short[] pcm,String reference)throws Exception{
   long start=android.os.SystemClock.elapsedRealtime();int channels=m.getInt("channels"),blank=m.getInt("blank");String[] names=new String[channels];JSONObject v=m.getJSONObject("vocab");Iterator<String> keys=v.keys();while(keys.hasNext()){String s=keys.next();names[v.getInt(s)]=s;}
   OrtEnvironment env=OrtEnvironment.getEnvironment();try(OrtSession.SessionOptions opts=new OrtSession.SessionOptions()){
    opts.setIntraOpNumThreads(2);opts.setInterOpNumThreads(1);
@@ -37,7 +39,8 @@ final class PhoneEngine {
      JSONArray tokens=new JSONArray();StringBuilder seq=new StringBuilder();int prev=-1,runStart=0;double sum=0;int cnt=0;int blanks=0;
      for(int i=0;i<=arr[0].length;i++){int best=-1;double prob=0;if(i<arr[0].length){float[] q=arr[0][i];if(q.length!=channels)throw new IOException("Logits kanal sayısı hatalı");best=0;for(int j=0;j<q.length;j++){if(!Float.isFinite(q[j]))throw new IOException("Geçersiz logits");if(q[j]>q[best])best=j;}double den=0;for(float j:q)den+=Math.exp(j-q[best]);prob=1/den;if(best==blank)blanks++;}
       if(best!=prev){if(prev>=0&&prev!=blank&&names[prev]!=null&&!names[prev].startsWith("[")&&!names[prev].startsWith("<")){tokens.put(new JSONObject().put("phone",names[prev]).put("frame_start",runStart).put("frame_end_exclusive",i).put("mean_uncalibrated_posterior",sum/Math.max(1,cnt)));if(seq.length()>0)seq.append(' ');seq.append(names[prev]);}prev=best;runStart=i;sum=0;cnt=0;}sum+=prob;cnt++;}
-     return new JSONObject().put("slot",slot).put("model",m.optString("source","imported research model")).put("sha256",m.getString("sha256")).put("kind",m.optString("kind","ctc")).put("sequence",blank<0?JSONObject.NULL:seq.toString()).put("tokens",tokens).put("blank_fraction",blank<0?JSONObject.NULL:(double)blanks/arr[0].length).put("frames",arr[0].length).put("inference_ms",android.os.SystemClock.elapsedRealtime()-start).put("release_approved",false).put("scope",blank<0?"supervised frame classifier; no blank, no segmentation, no CTC transcript; contiguous frame winners only":"raw CTC; frame indices are not verified phone boundaries; no calibrated diagnosis");
+     JSONObject audit=DecisionAudit.audit(arr[0],names,blank,reference);
+     return new JSONObject().put("decisionlab_d0",audit).put("slot",slot).put("model",m.optString("source","imported research model")).put("sha256",m.getString("sha256")).put("kind",m.optString("kind","ctc")).put("sequence",blank<0?JSONObject.NULL:seq.toString()).put("tokens",tokens).put("blank_fraction",blank<0?JSONObject.NULL:(double)blanks/arr[0].length).put("frames",arr[0].length).put("inference_ms",android.os.SystemClock.elapsedRealtime()-start).put("release_approved",false).put("scope",blank<0?"supervised frame classifier; no blank, no segmentation, no CTC transcript; contiguous frame winners only":"raw CTC; frame indices are not verified phone boundaries; no calibrated diagnosis");
     }
    }
   }
