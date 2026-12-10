@@ -1,0 +1,66 @@
+name: Team2 V7 grammar mixed precision
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-v7-grammar-mixed.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: team2-real-voice-pilot
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  HF_HUB_DISABLE_XET: '1'
+  HF_HUB_DISABLE_PROGRESS_BARS: '1'
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 24d00e347ff95c2b75fb8ac3bacc19be20f778f3
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Verify syntax and pinned dependencies
+        run: |
+          set -euo pipefail
+          python -m py_compile team2_research/v7_grammar_mixed_export.py team2_research/v7_grammar_mixed_private.py
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0 transformers==4.51.3 safetensors==0.5.3 onnx==1.17.0 onnxruntime==1.22.1
+          python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          echo "WQ_EXPORT_DIR=$RUNNER_TEMP/grammar-private" >> "$GITHUB_ENV"
+          echo "WQ_MOBILE_DIR=$RUNNER_TEMP/grammar-mobile" >> "$GITHUB_ENV"
+      - name: Reproduce and validate float and quantized models
+        run: |
+          set -euo pipefail
+          python -u team2_research/v7_grammar_mixed_export.py | tee "$RUNNER_TEMP/grammar-metrics.jsonl"
+          cat "$RUNNER_TEMP/grammar-metrics.jsonl" >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve reproducible private checkpoint even if quantization fails
+        if: always() && !cancelled()
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$WQ_EXPORT_DIR/manifest.json" ]; then echo 'No validated checkpoint'; exit 1; fi
+          WQ_UPLOAD_DIR="$WQ_EXPORT_DIR" python -u team2_research/v7_grammar_mixed_private.py
+      - name: Save only a gate-passed mobile candidate
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -f "$WQ_MOBILE_DIR/manifest.json" ]; then
+            WQ_UPLOAD_DIR="$WQ_MOBILE_DIR" python -u team2_research/v7_grammar_mixed_private.py
+          else
+            echo 'Mobile quality gate not passed; checkpoint preserved only'
+          fi
+      - name: Clean research weights on runner
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/grammar-private" "$RUNNER_TEMP/grammar-mobile"
