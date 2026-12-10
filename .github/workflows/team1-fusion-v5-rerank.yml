@@ -1,0 +1,49 @@
+name: Team1 Fusion V5 top-k acoustic candidate reranking
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-fusion-v5-rerank.yml', 'team1_research/fusion_v5_rerank.py']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: team1-fusion-v5-rerank
+  cancel-in-progress: false
+env:
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '2'
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 48244088733
+          github-token: ${{ github.token }}
+          pattern: fusion-v2-bank-*
+          path: shards
+          merge-multiple: false
+      - name: Verify dependencies and run cross-fit candidate verifier
+        run: |
+          set -euo pipefail
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 joblib==1.5.1
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m py_compile team1_research/fusion_v5_rerank.py team1_research/verifier_thresholds.py
+          python -u team1_research/verifier_thresholds.py
+          python -u team1_research/fusion_v5_rerank.py | tee "$RUNNER_TEMP/verify.log"
+      - name: Report aggregate comparisons only
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/verify.log"; then
+            grep -E '^V5_(CEILING|RESULT|TERMINAL|OOF_FOLD) ' "$RUNNER_TEMP/verify.log" >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+          echo 'No new restricted weights, feature shards or row-level predictions exported.' >> "$GITHUB_STEP_SUMMARY"
