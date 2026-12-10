@@ -33,6 +33,13 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-35 build-tools;35.0.0'
+      - name: Fetch pinned Sherpa Android static-runtime AAR
+        run: |
+          mkdir -p android-lab/app/libs
+          curl --fail --location --retry 3 https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.2/sherpa-onnx-static-link-onnxruntime-1.13.2.aar -o android-lab/app/libs/sherpa-onnx-static.aar
+          echo "9b2a290b8c7f31bd0aba35abb4628e87fe8d0eb71796a98aa12f3acd089ceaed  android-lab/app/libs/sherpa-onnx-static.aar" | sha256sum -c -
+          unzip -Z1 android-lab/app/libs/sherpa-onnx-static.aar | grep "jni/arm64-v8a/libsherpa-onnx-jni.so"
+          if unzip -Z1 android-lab/app/libs/sherpa-onnx-static.aar | grep -E "/libonnxruntime.so$"; then echo "Duplicate shared runtime"; exit 1; fi
       - name: Compile Android sources and run JVM audio tests before model download
         working-directory: android-lab
         run: |
@@ -47,6 +54,8 @@ jobs:
           python -u android-lab/prepare_turn.py
           python -m py_compile android-lab/export_local_wavlm.py
           python -u android-lab/prepare_quality.py
+          python -m pip install sherpa-onnx==2.0.3
+          python -u android-lab/prepare_lena.py
           javac -d /tmp/speechlab-tests android-lab/app/src/main/java/com/wordquest/speechlab/research/TurnFeatures.java android-lab/tests/TurnFeaturesTest.java
           java -cp /tmp/speechlab-tests com.wordquest.speechlab.research.TurnFeaturesTest android-lab/build/turn-fixture android-lab/app/src/main/assets/smartturn/mel.f32
       - name: Install Android SDK and build independent debug APK
@@ -69,6 +78,8 @@ jobs:
           cp android-lab/app/src/main/assets/smartturn/NOTICE.txt dist/smart-turn-NOTICE.txt
           cp android-lab/app/src/main/assets/dnsmos/manifest.json dist/dnsmos-manifest.json
           cp android-lab/app/src/main/assets/dnsmos/NOTICE.txt dist/dnsmos-NOTICE.txt
+          cp android-lab/app/src/main/assets/lena/manifest.json dist/lena-manifest.json
+          cp android-lab/app/src/main/assets/lena/NOTICE.txt dist/lena-NOTICE.txt
           printf '%s\n' "$GITHUB_SHA" > dist/SOURCE_COMMIT.txt
           (cd dist; sha256sum SpeechLab-Lena-Lab-TEST.apk > SHA256SUMS.txt)
           ls -lh dist

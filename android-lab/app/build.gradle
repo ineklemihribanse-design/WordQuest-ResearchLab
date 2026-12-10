@@ -11,6 +11,10 @@ android {
   ndk { abiFilters 'arm64-v8a', 'x86_64' }
  }
  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
- androidResources { noCompress += ['onnx'] }
+ androidResources { noCompress += ['onnx','bin'] }
 }
-dependencies { implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0' }
+dependencies {
+ implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'
+ implementation files('libs/sherpa-onnx-static.aar')
+ implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.1.21'
+}
