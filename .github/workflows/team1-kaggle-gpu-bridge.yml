@@ -1,0 +1,117 @@
+name: SpeechLab Kaggle GPU connection and pilot
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-kaggle-gpu-bridge.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-kaggle-gpu-bridge
+  cancel-in-progress: false
+jobs:
+  bridge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 160
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install official CLI without exposing credentials
+        run: python -m pip install kaggle==2.2.5
+      - name: Verify Kaggle account and run private GPU smoke test
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_CONFIG_DIR: ${{ runner.temp }}/kaggle-config
+        run: |
+          set -euo pipefail
+          test -n "$KAGGLE_API_TOKEN" || { echo 'KAGGLE_API_TOKEN secret missing'; exit 1; }
+          python -u - <<'PY'
+          import json, os, pathlib, re, subprocess, tempfile, time
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"speechlab-kaggle"
+          root.mkdir()
+          def cli(*args):
+              p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=120)
+              if p.returncode:
+                  # Do not emit arbitrary authenticated response bodies or tokens.
+                  raise RuntimeError("Kaggle command failed: "+" ".join(args[:2])+" (exit "+str(p.returncode)+")")
+              return p.stdout
+          cli("quota")
+          print("KAGGLE_AUTH_AND_QUOTA_OK",flush=True)
+          template=root/"template";template.mkdir()
+          cli("kernels","init","-p",str(template))
+          meta=json.loads((template/"kernel-metadata.json").read_text())
+          owner=str(meta.get("id","")).split("/")[0]
+          if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}",owner):
+              raise RuntimeError("Kaggle CLI did not provide account slug; configure username before retry")
+          suffix=os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]
+          def submit(label,code,timeout):
+              slug="speechlab-"+label+"-"+suffix
+              folder=root/label;folder.mkdir()
+              ref=owner+"/"+slug
+              m={"id":ref,"title":slug,"code_file":"run.py","language":"python","kernel_type":"script","is_private":True,"enable_gpu":True,"enable_internet":True,"machine_shape":"NvidiaTeslaT4","dataset_sources":[],"competition_sources":[],"kernel_sources":[],"model_sources":[]}
+              (folder/"kernel-metadata.json").write_text(json.dumps(m))
+              (folder/"run.py").write_text(code)
+              # The token stays in this GitHub runner, never in uploaded code.
+              cli("kernels","push","-p",str(folder),"--accelerator","NvidiaTeslaT4","--timeout",str(timeout))
+              print("KAGGLE_SUBMITTED",label,flush=True)
+              return ref
+          def wait(ref,label,seconds):
+              deadline=time.monotonic()+seconds
+              while time.monotonic()<deadline:
+                  s=cli("kernels","status",ref).lower()
+                  m=re.search(r"(?:status|kernelworkerstatus)[.\s:'\"]+(complete|error|cancelled|canceled|running|queued|pending|failed|cancelacknowledged)\b",s)
+                  state=m.group(1) if m else None
+                  if state is None:
+                      for candidate in ("complete","error","cancelled","canceled","running","queued","pending","failed"):
+                          if re.search(r"\b"+candidate+r"\b",s):state=candidate;break
+                  print("KAGGLE_STATUS",label,state or "unknown",flush=True)
+                  if state=="complete":return
+                  if state in ("error","cancelled","canceled","failed","cancelacknowledged"):raise RuntimeError(label+" ended unsuccessfully")
+                  time.sleep(30)
+              raise TimeoutError(label+" polling budget exhausted; do not automatically resubmit")
+          smoke='''import json, pathlib, torch
+          assert torch.cuda.is_available() and torch.cuda.device_count()==2
+          devices=[]
+          for i in range(2):
+              x=torch.ones((128,128),device=f"cuda:{i}")
+              y=x@x
+              torch.cuda.synchronize(i)
+              assert y[0,0].item()==128
+              devices.append(torch.cuda.get_device_name(i))
+          pathlib.Path("/kaggle/working/speechlab_smoke.json").write_text(json.dumps({"gpu_count":2,"devices":devices,"status":"passed"}))
+          '''
+          ref=submit("smoke",smoke,600)
+          wait(ref,"smoke",1200)
+          dest=root/"smoke-output";dest.mkdir()
+          cli("kernels","output",ref,"-p",str(dest),"--file-pattern","speechlab_smoke.json")
+          f=list(dest.rglob("speechlab_smoke.json"))
+          assert len(f)==1
+          r=json.loads(f[0].read_text())
+          assert r["gpu_count"]==2 and r["status"]=="passed" and all("T4" in n for n in r["devices"])
+          print("KAGGLE_DUAL_T4_VERIFIED",flush=True)
+          # Controlled first training only, no unbounded queue or automatic retries.
+          pilot='''import sys, subprocess, tempfile
+          def run(*args):
+              subprocess.check_call(list(args))
+          run(sys.executable,"-m","pip","install","-q","transformers==4.56.2","huggingface_hub==0.36.0","praat-parselmouth","safetensors")
+          with tempfile.TemporaryDirectory(prefix="speechlab-source-") as repo:
+              run("git","clone","--no-checkout","--filter=blob:none","https://github.com/ineklemihribanse-design/WordQuest-ResearchLab.git",repo)
+              run("git","-C",repo,"checkout","a7cea232b41e8d2ac65b6333fb453556242cd669")
+              run(sys.executable,"-u",repo+"/team1_research/kaggle_dual_hubert.py","--out","/kaggle/working/speechlab_results","--cap","24","--epochs","2")
+          '''
+          ref=submit("pilot",pilot,7200)
+          wait(ref,"pilot",7500)
+          dest=root/"pilot-output";dest.mkdir()
+          cli("kernels","output",ref,"-p",str(dest),"--file-pattern","hubert_last[24]\\.json")
+          for layers in (2,4):
+              f=list(dest.rglob(f"hubert_last{layers}.json"));assert len(f)==1
+              r=json.loads(f[0].read_text())
+              assert r["status"]=="completed" and r["layers"]==layers and not r["release_approved"]
+              # Output only known aggregate fields, not arbitrary content.
+              print("KAGGLE_PILOT_METRICS",json.dumps({"layers":layers,"trainable":int(r["trainable"]),"development":r["development"]},allow_nan=False),flush=True)
+          print("KAGGLE_PILOT_COMPLETE_RESEARCH_ONLY",flush=True)
+          PY
+      - name: Remove local authentication material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/kaggle-config" "$RUNNER_TEMP/speechlab-kaggle"
