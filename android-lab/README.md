@@ -15,3 +15,6 @@ The exact Team2 V7 DNSMOS P.835 model runs on the same PCM; short clips are repe
 
 ## Lena FP32 voice integration
 Optional explicit offline Kokoro FP32 synthesis, pinned exact benchmark checkpoint and Nicole US (6), Emma UK (21), speed .85/1/1.15; Android system TTS remains separate. Static-linked Sherpa Android AAR pinned by SHA256 to avoid duplicate shared ORT. CPU build smoke generates both voices with previous benchmark backend; on-device native initialization, pronunciation naturalness, playback, memory and latency require real device test. Bundled model and frontend files include their source/license metadata; no production release or blanket rights approval. No claims of custom voice training, grammar, or conversational understanding. A/B/C weights, DecisionLab, StressLab and other V7 pieces remain unverified/missing.
+
+## Sherpa ABI compatibility gate
+The initial Lena build stopped because the vendor static-runtime AAR contains a shared ONNX Runtime for x86, which is not a target ABI in this app. Do not use arbitrary pickFirst or remove the check globally. Verify arm64-v8a and x86_64 independently with ELF NEEDED inspection, and inspect the assembled APK to ensure both native runtime paths are present and non-target libraries are excluded. This verifies native packaging contracts, not on-device inference.

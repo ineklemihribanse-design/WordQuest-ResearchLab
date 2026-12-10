@@ -39,7 +39,7 @@ jobs:
           curl --fail --location --retry 3 https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.2/sherpa-onnx-static-link-onnxruntime-1.13.2.aar -o android-lab/app/libs/sherpa-onnx-static.aar
           echo "9b2a290b8c7f31bd0aba35abb4628e87fe8d0eb71796a98aa12f3acd089ceaed  android-lab/app/libs/sherpa-onnx-static.aar" | sha256sum -c -
           unzip -Z1 android-lab/app/libs/sherpa-onnx-static.aar | grep "jni/arm64-v8a/libsherpa-onnx-jni.so"
-          if unzip -Z1 android-lab/app/libs/sherpa-onnx-static.aar | grep -E "/libonnxruntime.so$"; then echo "Duplicate shared runtime"; exit 1; fi
+          python -u android-lab/verify_sherpa_aar.py android-lab/app/libs/sherpa-onnx-static.aar
       - name: Compile Android sources and run JVM audio tests before model download
         working-directory: android-lab
         run: |
@@ -70,6 +70,7 @@ jobs:
           "$bt/apksigner" verify --print-certs dist/SpeechLab-Lena-Lab-TEST.apk | tee dist/signature.txt
           "$bt/aapt" dump badging dist/SpeechLab-Lena-Lab-TEST.apk > dist/apk-info.txt
           grep -q "package: name='com.wordquest.speechlab.research'" dist/apk-info.txt
+          python -u android-lab/verify_sherpa_aar.py android-lab/app/libs/sherpa-onnx-static.aar --apk dist/SpeechLab-Lena-Lab-TEST.apk
           cp android-lab/app/src/main/assets/baseline/manifest.json dist/model-manifest.json
           cp android-lab/app/src/main/assets/baseline/NOTICE.txt dist/NOTICE.txt
           cp android-lab/app/src/main/assets/baseline/LICENSE.txt dist/LICENSE.txt
