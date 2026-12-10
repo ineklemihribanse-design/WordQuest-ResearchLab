@@ -1,0 +1,39 @@
+name: Team2 V8 independent OOS benchmark
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-v8-clinc-oos.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team2-v8-clinc-oos
+  cancel-in-progress: false
+env:
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '2'
+  MKL_NUM_THREADS: '2'
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install and check
+        run: |
+          set -euo pipefail
+          python -m py_compile team2_research/v8_clinc_oos.py
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2
+      - name: Train and evaluate disjoint development cohorts
+        run: |
+          set -euo pipefail
+          python -u team2_research/v8_clinc_oos.py | tee "$RUNNER_TEMP/oos.jsonl"
+      - name: Record aggregate metrics
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/oos.jsonl" ]; then cat "$RUNNER_TEMP/oos.jsonl" >> "$GITHUB_STEP_SUMMARY"; fi
