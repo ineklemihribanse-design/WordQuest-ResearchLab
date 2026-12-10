@@ -59,7 +59,7 @@ def run(work):
         c={a:(0,0,0,0)}
         for i in range(len(a)+1):
             for j in range(i,min(len(a),i+3)+1):
-                for r,n in rules.get(a[i:j],{}).most_common(5):
+                for r,n in rules.get(a[i:j],collections.Counter()).most_common(5):
                     if i==j and r not in insert_top:continue
                     z=a[:i]+r+a[j:]
                     if z!=a and z:c[z]=(i,j-i,len(r),n)
