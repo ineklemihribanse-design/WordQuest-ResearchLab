@@ -21,7 +21,7 @@ final class TurnEngine {
      Object o=r.get(0).getValue();float p;
      if(o instanceof float[]&&((float[])o).length==1)p=((float[])o)[0];else if(o instanceof float[][]&&((float[][])o).length==1&&((float[][])o)[0].length==1)p=((float[][])o)[0][0];else if(o instanceof Float)p=(Float)o;else throw new IOException("Smart Turn output shape");
      if(!Float.isFinite(p)||p<0||p>1)throw new IOException("Smart Turn output range");
-     return new JSONObject().put("source",m.getString("source")).put("revision",m.getString("revision")).put("sha256",m.getString("sha256")).put("end_probability",p).put("threshold",.5).put("binary_end_candidate",p>.5).put("inference_and_preprocess_ms",android.os.SystemClock.elapsedRealtime()-start).put("scope","frozen recorded-window binary endpoint research; not continuous turn or product approval").put("release_approved",false);
+     return new JSONObject().put("source",m.getString("source")).put("revision",m.getString("revision")).put("sha256",m.getString("sha256")).put("end_probability",p).put("threshold",.5).put("binary_end_candidate",p>.5).put("calibrated_threshold",.67).put("calibrated_end_candidate",p>=.67).put("calibration_source_run",48549511831L).put("calibration_scope","training-pool source holdout; no independent test; not approved live timing").put("calibration_dev",new JSONObject().put("records",1948).put("balanced_accuracy",.9713070383040181).put("false_complete",.03458799593082401)).put("inference_and_preprocess_ms",android.os.SystemClock.elapsedRealtime()-start).put("scope","frozen recorded-window binary endpoint research; not continuous turn or product approval").put("release_approved",false);
     }
    }
   }

@@ -34,7 +34,7 @@ s=ort.InferenceSession(str(p),providers=["CPUExecutionProvider"])
 assert [i.name for i in s.get_inputs()]==["input_features"]
 v=np.asarray(s.run(None,{"input_features":z})[0])
 assert v.size==1 and np.isfinite(v).all() and 0<=v.item()<=1
-(out/"manifest.json").write_text(json.dumps(dict(source=repo,revision=rev,sha256=digest(p),bytes=f.size,license="BSD-2-Clause",scope="frozen binary endpoint model, research only",release_approved=False),indent=2))
+(out/"manifest.json").write_text(json.dumps(dict(source=repo,revision=rev,sha256=digest(p),bytes=f.size,license="BSD-2-Clause",scope="frozen binary endpoint model, research only",calibration=dict(threshold=.67,source_run=48549511831,dev_records=1948,dev_balanced_accuracy=.9713070383040181,dev_false_complete=.03458799593082401,scope="training-pool source holdout, no independent test"),release_approved=False),indent=2))
 names={i.rfilename for i in info.siblings}
 for name in ("README.md","LICENSE","LICENSE.txt","LICENSE.md"):
     if name in names:shutil.copyfile(hf_hub_download(repo,name,revision=rev,token=False),out/name)

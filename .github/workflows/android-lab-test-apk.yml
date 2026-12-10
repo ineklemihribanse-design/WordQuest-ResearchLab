@@ -51,11 +51,14 @@ jobs:
           java -cp /tmp/speechlab-tests com.wordquest.speechlab.research.DecisionCoreTest
           javac -d /tmp/speechlab-tests app/src/main/java/com/wordquest/speechlab/research/LanguageCore.java tests/LanguageCoreTest.java
           java -cp /tmp/speechlab-tests com.wordquest.speechlab.research.LanguageCoreTest
+          javac -d /tmp/speechlab-tests app/src/main/java/com/wordquest/speechlab/research/VadCore.java tests/VadCoreTest.java
+          java -cp /tmp/speechlab-tests com.wordquest.speechlab.research.VadCoreTest
       - name: Verify actual ONNX head and tokenizer, or export exact checkpoint
         run: |
           python -m pip install huggingface_hub==0.36.0 onnxruntime==1.20.0 numpy==1.26.4
           python -u android-lab/prepare_model.py
           python -u android-lab/prepare_turn.py
+          python -u android-lab/prepare_vad.py
           python -m py_compile android-lab/export_local_wavlm.py
           python -u android-lab/prepare_quality.py
           python -m pip install sherpa-onnx==2.0.3
@@ -85,6 +88,8 @@ jobs:
           cp android-lab/README.md dist/README.md
           cp android-lab/app/src/main/assets/smartturn/manifest.json dist/smart-turn-manifest.json
           cp android-lab/app/src/main/assets/smartturn/NOTICE.txt dist/smart-turn-NOTICE.txt
+          cp android-lab/app/src/main/assets/silero/manifest.json dist/silero-manifest.json
+          cp android-lab/app/src/main/assets/silero/NOTICE.txt dist/silero-NOTICE.txt
           cp android-lab/app/src/main/assets/dnsmos/manifest.json dist/dnsmos-manifest.json
           cp android-lab/app/src/main/assets/dnsmos/NOTICE.txt dist/dnsmos-NOTICE.txt
           cp android-lab/app/src/main/assets/lena/manifest.json dist/lena-manifest.json
