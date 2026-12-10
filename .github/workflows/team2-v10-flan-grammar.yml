@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/team2-v10-flan-grammar.yml']
+    paths: ['.github/workflows/team2-v10-flan-grammar.yml', 'team2_research/v10_flan_grammar.py']
 permissions:
   contents: read
 concurrency:

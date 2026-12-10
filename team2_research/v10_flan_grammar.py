@@ -48,7 +48,13 @@ def run(work):
     rng=np.random.default_rng(762)
     repo="google/flan-t5-small";rev="e66514951879c720e656fa5ffb5e52f5ba452c9e"
     meta=api.model_info(repo,revision=rev,files_metadata=True)
-    assert meta.sha==rev and license_of(meta)=="apache-2.0" and not meta.private and not meta.gated
+    emit(event="V10_SOURCE_METADATA",requested=rev,actual=meta.sha,license=license_of(meta),private=bool(meta.private),gated=bool(meta.gated))
+    # A historical model card may not expose license metadata. Only fall back
+    # to the current public upstream revision with an explicit Apache license.
+    if meta.sha!=rev or license_of(meta)!="apache-2.0":
+        meta=api.model_info(repo,files_metadata=True);rev=meta.sha
+        emit(event="V10_SOURCE_FALLBACK",revision=rev,license=license_of(meta))
+    assert re.fullmatch(r"[0-9a-f]{40}",rev) and meta.sha==rev and license_of(meta)=="apache-2.0" and not meta.private and not meta.gated
     files={s.rfilename:s for s in meta.siblings};paths={}
     def digest(p):
         with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
@@ -65,6 +71,12 @@ def run(work):
     folder=str(paths["config.json"].parent)
     tok=AutoTokenizer.from_pretrained(folder,local_files_only=True,trust_remote_code=False)
     net=AutoModelForSeq2SeqLM.from_pretrained(folder,local_files_only=True,trust_remote_code=False,use_safetensors=True)
+    net.eval()
+    with torch.inference_mode():
+        probe=tok("Correct the English grammar: He go to school.",return_tensors="pt")
+        q=net.generate(**probe,max_new_tokens=16,num_beams=2)
+        assert q.ndim==2 and q.shape[0]==1 and q.shape[1]>1
+    emit(event="V10_GENERATION_SMOKE_OK")
     # Fixed accept-fit split, untouched by generator training. No target or
     # gold candidate enters the decoding process.
     def key(c):return int(hashlib.sha256(("accept:"+" ".join(c)).encode()).hexdigest()[:8],16)
