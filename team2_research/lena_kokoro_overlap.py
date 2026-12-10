@@ -37,6 +37,10 @@ def run(work):
         return x
     fixtures=[('A1','What does the word book mean?'),('A2','Can you speak more slowly?'),('A1','Ask me about my day.'),('B1','Give me an example of past tense.'),('A2','Could you give me a hint?'),('B2','Explain a conditional sentence.'),('A1','How do you spell apple?'),('B1','What is a synonym for happy?'),('A2','Let us change the topic.'),('B2','Can you explain this more simply?'),('A2','I went to the park yesterday.'),('B1','Let us practise ordering food.')]
     rows={'serial':[],'overlap':[]};declined=0;words=errors=0
+    rejects=collections.Counter()
+    def speakable(text):
+        return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .,!?;:'\"()\-]*",text.strip())) and bool(re.search(r'[A-Za-z]',text)) and len(text)<=240 and 1<=len(tokens(text))<=25
+
     # Reuse identical recognized utterance and endpoint evidence across both arms.
     # Speculative audio is never played: commit after complete text passes checks.
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -64,11 +68,14 @@ def run(work):
                     if first_text is None and z.strip():first_text=time.perf_counter()-start
                     # Only complete bounded sentences; abbreviations can still be ambiguous.
                     match=re.match(r'^(.{4,240}?[.!?])\s+',buf.strip(),re.S)
-                    if mode=='overlap' and future is None and match and not any(k in match.group(1) for k in ('<','>')):
+                    if mode=='overlap' and future is None and match and speakable(match.group(1)):
                         first_sentence=match.group(1);future=pool.submit(prepare,first_sentence)
                 text_out=buf.strip();done=time.perf_counter()
-                if not text_out or any(k in text_out for k in ('<','>')) or len(tokens(text_out))>25 or len(text_out)>240:
-                    if future is not None:future.result()
+                if not speakable(text_out):
+                    rejects[mode+'_invalid_text']+=1
+                    if future is not None:
+                        try:future.result()
+                        except Exception:rejects[mode+'_discarded_synth_error']+=1
                     continue
                 # Both arms synthesize exactly the same first sentence when possible.
                 match=re.match(r'^(.{4,240}?[.!?])(?:\s+|$)',text_out,re.S)
@@ -76,7 +83,9 @@ def run(work):
                 if future is None:future=pool.submit(prepare,part)
                 elif part!=first_sentence:
                     future.result();future=pool.submit(prepare,part)
-                pcm,ready=future.result()
+                try:pcm,ready=future.result()
+                except Exception:
+                    rejects[mode+'_synth_error']+=1;continue
                 session=Session();assert session.open(i+1);key=session.speech(i+1,True,False)
                 assert session.pause(key) and session.complete(key,True) and session.accept_transcript(key,recognized,True,True)
                 assert session.reply(key,text_out) and session.chunk(key,0)
@@ -86,10 +95,13 @@ def run(work):
                 new=session.speech(i+1,True,False);assert new!=key and not session.chunk(key,1)
     assert words
     matched=sorted(set(v['fixture'] for v in rows['serial'])&set(v['fixture'] for v in rows['overlap']))
-    assert matched,'no accepted paired fixtures'
+    out(dict(event='lena_overlap_rejections',fixtures=len(fixtures),endpoint_declined=declined,rejections=dict(rejects),valid_serial=len(rows['serial']),valid_overlap=len(rows['overlap']),paired=len(matched),release_eligible=False))
+    if not matched:
+        out(dict(status='NO_VALID_PAIRS',release_eligible=False));return
     a={v['fixture']:v for v in rows['serial']};b={v['fixture']:v for v in rows['overlap']}
     same=[i for i in matched if a[i]['reply']==b[i]['reply']]
-    assert same,'no identical response pairs'
+    if not same:
+        out(dict(status='NO_IDENTICAL_PAIRS',release_eligible=False));return
     for mode,rs in [('serial',a),('overlap',b)]:
         chosen=[rs[i] for i in same]
         metrics={k+'_p95_ms':float(np.percentile([v[k]*1000 for v in chosen],95)) for k in ('first','full','buffer_ready','commit','combined')}
