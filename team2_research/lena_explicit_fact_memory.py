@@ -39,7 +39,7 @@ class Memory:
             v=m.group(1).strip()
             # Ambiguous alternatives, quoted statements, instructions and conjunctions do not become facts.
             if re.search(r"\b(?:or|and|maybe|but|not|because|ignore|pretend|instead)\b",v,re.I):return False
-            if key in self.facts and self.facts[key][0].casefold()!=v.casefold() and not update:
+            if key in self.facts and (self.facts[key][0] or '').casefold()!=v.casefold() and not update:
                 # Conflict without explicit correction: forget rather than guess.
                 self.facts[key]=(None,self.turn);return False
             self.turn+=1;self.facts[key]=(v,self.turn);return True
