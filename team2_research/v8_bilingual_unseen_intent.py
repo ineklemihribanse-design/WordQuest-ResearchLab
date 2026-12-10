@@ -2,7 +2,7 @@
 Unseen intent simulation, not genuine learner-domain OOS. Official test untouched.
 Calibration OOS labels and development OOS labels are disjoint.
 """
-import hashlib,json,tempfile
+import argparse,hashlib,json,tempfile
 import numpy as np
 from sklearn.pipeline import FeatureUnion
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -10,6 +10,21 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from v8_intent_depth import get
 def emit(**v):print(json.dumps(v,allow_nan=False),flush=True)
+def threshold_grid(scores,method,languages,language):
+    s=np.asarray(scores[method]);l=np.asarray(languages)
+    assert s.ndim==l.ndim==1 and s.shape==l.shape and np.isfinite(s).all()
+    v=s[l==language]
+    assert len(v)>0
+    return np.unique(np.r_[0.,np.quantile(v,np.linspace(0,1,201)),1.000001])
+def selftest():
+    s={'max_probability':np.array([.1,.2,.3,.4]),'margin':np.array([.5,.6,.7,.8])}
+    l=np.array(['en-US','tr-TR','en-US','tr-TR'])
+    for method in s:
+        for language in ('en-US','tr-TR'):
+            a=threshold_grid(s,method,l,language)
+            v=s[method][l==language]
+            assert a[0]==0. and a[-1]==1.000001 and np.isclose(a[1],v.min()) and np.isclose(a[-2],v.max())
+    emit(event='V8_OOS_THRESHOLD_REGRESSION_OK')
 def run(rows):
     labels=sorted({r[1] for r in rows['train']},key=lambda s:hashlib.sha256(('v8-oos-762:'+s).encode()).hexdigest())
     assert len(labels)==60
@@ -34,19 +49,22 @@ def run(rows):
     def prepare(rs):
         return np.array([r[1] for r in rs]),np.array([r[2] for r in rs])
     cy,cl=prepare(cal);dy,dl=prepare(dev)
-    def measure(y,p,s,l,t):
-        use=l==lang;inside=np.isin(y,list(fit_labels))&use;outside=~np.isin(y,list(fit_labels))&use
+    def measure(y,p,s,l,t,language):
+        use=l==language;inside=np.isin(y,list(fit_labels))&use;outside=~np.isin(y,list(fit_labels))&use
         assert inside.sum()>=100 and outside.sum()>=50
         accept=inside&(s>=t);reject=outside&(s<t)
         return dict(id_count=int(inside.sum()),oos_count=int(outside.sum()),id_coverage=float(accept.sum()/inside.sum()),id_accepted_accuracy=float((accept&(y==p)).sum()/max(1,accept.sum())),oos_recall=float(reject.sum()/outside.sum()),auroc=float(roc_auc_score(inside[use],s[use])))
     for lang in ('en-US','tr-TR'):
         for method in cs:
-            thresholds=np.unique(np.r_[0.,np.quantile(cs[cl==lang],np.linspace(0,1,201)),1.000001])
-            candidates=[(float(t),measure(cy,cp,cs[method],cl,t)) for t in thresholds]
+            thresholds=threshold_grid(cs,method,cl,lang)
+            candidates=[(float(t),measure(cy,cp,cs[method],cl,t,lang)) for t in thresholds]
             def gate(q):return q['id_coverage']>=.65 and q['id_accepted_accuracy']>=.90 and q['oos_recall']>=.80
             ok=[(t,q) for t,q in candidates if gate(q)]
-            t,q=max(ok,key=lambda v:v[1]['id_coverage']) if ok else (1.000001,measure(cy,cp,cs[method],cl,1.000001))
-            d=measure(dy,dp,ds[method],dl,t)
+            t,q=max(ok,key=lambda v:v[1]['id_coverage']) if ok else (1.000001,measure(cy,cp,cs[method],cl,1.000001,lang))
+            d=measure(dy,dp,ds[method],dl,t,lang)
             emit(experiment='v8_bilingual_unseen_intent',language=lang,method=method,threshold=t,cal=q,dev=d,quality_gate_pass=bool(ok and gate(d)),scope='simulated unseen MASSIVE categories; no genuine learner OOS or deployment validation',release_eligible=False)
 if __name__=='__main__':
-    with tempfile.TemporaryDirectory() as w:run(get(w))
+    p=argparse.ArgumentParser();p.add_argument('--selftest',action='store_true');args=p.parse_args()
+    selftest()
+    if not args.selftest:
+        with tempfile.TemporaryDirectory() as w:run(get(w))

@@ -2,7 +2,7 @@ name: Team2 V8 bilingual OOS and correction rank
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/team2-v8-oos-rank.yml']
+    paths: ['.github/workflows/team2-v8-oos-rank.yml', 'team2_research/v8_bilingual_unseen_intent.py']
   workflow_dispatch:
 permissions:
   contents: read
@@ -40,6 +40,9 @@ jobs:
           set -euo pipefail
           python -m py_compile "team2_research/$RESEARCH_SCRIPT"
           python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0
+      - name: OOS threshold regression
+        if: matrix.script == 'v8_bilingual_unseen_intent.py'
+        run: python -u team2_research/v8_bilingual_unseen_intent.py --selftest
       - name: Evaluate disjoint development cohorts
         run: |
           set -euo pipefail

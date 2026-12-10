@@ -233,22 +233,18 @@ def measure(s,y,e,g,sp,t):
     return dict(tp=tp,fp=fp,alerts=n,gold=int(g.sum()),precision=tp/n if n else None,recall=tp/max(1,int(g.sum())),
         detection_recall=int((alert&e).sum())/max(1,int(e.sum())),clean_far=int((alert&~e).sum())/max(1,int((~e).sum())),
         true_speakers=len(set(sp[alert&y])),wrong_alternative=int((alert&e&~y).sum()),false_clean=int((alert&~e).sum()))
-def threshold(s,precision,recall,far):
-    finite=np.flatnonzero(np.isfinite(s))
-    if not len(finite):return None
-    ix=finite[np.argsort(-s[finite],kind="stable")];ends=np.r_[np.flatnonzero(np.diff(s[ix])!=0),len(ix)-1]
-    tp=np.cumsum(Yc[ix])[ends];n=ends+1;prec=tp/n;f=np.cumsum(~Ec[ix])[ends]/max(1,(~Ec).sum());r=tp/max(1,Gc.sum())
-    eligible=np.flatnonzero((prec>=precision)&(r>=recall)&(f<=far)&(n>=20))
-    for j in sorted(eligible,key=lambda j:(-tp[j],-prec[j],n[j])):
-        t=float(s[ix[ends[j]]]);m=measure(s,Yc,Ec,Gc,Sc,t)
-        if m["true_speakers"]>=3:return t
-    return None
+from verifier_thresholds import select_threshold
+def threshold(s,precision,recall,far,objective="recall",wilson_min=0.):
+    return select_threshold(s,Yc,Ec,Gc,Sc,precision,recall,far,objective=objective,wilson_min=wilson_min)
 def report(name,cs,ds,**extra):
     assert len(cs)==len(cal) and len(ds)==len(dev)
     res={}
     for title,pr,rr,far in [("stage1",.60,.65,.05),("stage2",.80,.65,.02),("stage3",.90,.60,.005),("strict",.95,.60,.002),("far002_frontier",0.,0.,.002),("far005_frontier",0.,0.,.005),("recall50",0.,.5,1.),("recall65",0.,.65,1.)]:
-        t=threshold(cs,pr,rr,far)
+        t=threshold(cs,pr,rr,far,objective='precision' if title in ('recall50','recall65') else 'recall',wilson_min=.8 if title=='strict' else 0.)
         res[title]=None if t is None else dict(threshold=t,cal=measure(cs,Yc,Ec,Gc,Sc,t),dev=measure(ds,Yd,Ed,Gd,Sd,t))
+    # Reproduce the historical product cutoff, not a new calibrated gate.
+    if name=="fusion_v3_reproduced_product":
+        res["historical_product_point2"]=dict(threshold=.2,cal=measure(cs,Yc,Ec,Gc,Sc,.2),dev=measure(ds,Yd,Ed,Gd,Sd,.2))
     emit("VERIFY_RESULT",arm=name,ap=float(average_precision_score(Yd,ds)),policies=res,release_approved=False,**extra)
 def select_cols(family):
     n=len(names);out=list(range(9))

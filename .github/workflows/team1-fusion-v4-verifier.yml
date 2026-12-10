@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/team1-fusion-v4-verifier.yml']
+    paths: ['.github/workflows/team1-fusion-v4-verifier.yml', 'team1_research/verifier_thresholds.py', 'team1_research/fusion_v4_verifier.py']
 permissions:
   contents: read
   actions: read
@@ -37,7 +37,8 @@ jobs:
           set -euo pipefail
           python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 joblib==1.5.1
           python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
-          python -m py_compile team1_research/fusion_v4_verifier.py
+          python -m py_compile team1_research/fusion_v4_verifier.py team1_research/verifier_thresholds.py
+          python -u team1_research/verifier_thresholds.py
           python -u team1_research/fusion_v4_verifier.py | tee "$RUNNER_TEMP/verify.log"
       - name: Report aggregate comparisons only
         if: always()
