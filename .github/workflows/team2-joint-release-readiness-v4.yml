@@ -1,0 +1,38 @@
+name: Team2 joint release readiness research only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-joint-release-readiness-v4.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  joint-preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Joint portable regressions
+        run: |
+          set -euo pipefail
+          python -m pip install cryptography==45.0.7
+          export PYTHONPATH=.:team2_research:team1_research
+          python -m unittest shared_contract.test_speechlab_lena_v0 team1_research.test_quality_ingress_v1 team1_research.test_pronunciation_producer_v1 team2_research.pronunciation_bridge_v1 team2_research.capture_evidence_v1 team1_research.device_clock_measurement_v1 -v
+          for script in lena_recall_secure_v1 lena_connect_grounded_v4 lena_unified_secure_v4; do
+            python -u "team2_research/$script.py" | tee "$RUNNER_TEMP/$script.jsonl"
+            cat "$RUNNER_TEMP/$script.jsonl" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Read-only fixed source evidence check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -u team2_research/joint_release_readiness_v4.py | tee "$RUNNER_TEMP/readiness.json"
+          cat "$RUNNER_TEMP/readiness.json" >> "$GITHUB_STEP_SUMMARY"
