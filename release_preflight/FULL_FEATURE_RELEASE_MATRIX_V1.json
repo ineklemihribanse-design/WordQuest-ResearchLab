@@ -1,0 +1,489 @@
+{
+  "schema": 1,
+  "scope": "Full feature integrated WordQuest AI + Lena + SpeechLab release; planning only, no build or publication authority",
+  "research_base": "06ae26cc07debc5f24b52c79cbbd1ceb546d956e",
+  "production_observed_head": "d1092b5d2ddc77002a14b6a84f3bb5ee84898ceb",
+  "published_baseline": "1.0.252 (266)",
+  "policy": {
+    "no_feature_omission": true,
+    "optional_model_downloads_allowed": true,
+    "paid_owner_api_required": false,
+    "ipa_only_display": true,
+    "existing_data_preserved": true,
+    "owner_approval_and_verified_artifact_required": true,
+    "release_eligible": false
+  },
+  "criteria": [
+    {
+      "id": "I01",
+      "title": "Open conversation",
+      "gate": "Independent expert-scored multi-turn tutor benchmark",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "I02",
+      "title": "Context understanding",
+      "gate": "Independent bilingual intent/context accuracy >=95%",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "I03",
+      "title": "CEFR A1-C2 adaptation",
+      "gate": "Human teacher assessment across all six levels",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "I04",
+      "title": "Unknown fact abstention",
+      "gate": "Independent missing/conflicting facts >=99% correct abstention",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "I05",
+      "title": "Correct explanations and examples",
+      "gate": "Independent teacher acceptance >=95%",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "L01",
+      "title": "Full duplex",
+      "gate": "Real Android simultaneous capture/playback without self-trigger",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "L02",
+      "title": "Barge-in",
+      "gate": "Physical playback stop P95 <=150ms; false interrupts <=2%",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "L03",
+      "title": "First audible reply",
+      "gate": "Real device end-of-turn to audible reply P95 <=1000ms",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "L04",
+      "title": "Echo/double talk",
+      "gate": "Physical room and headset tests; near speech preserved",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "L05",
+      "title": "Turn taking",
+      "gate": "Independent learner pause/resume/endpoint evaluation",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "S01",
+      "title": "Learner ASR",
+      "gate": "Independent learner clean WER <=5%; accent strata",
+      "owner": "team1",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "S02",
+      "title": "Phone error detection",
+      "gate": "Independent expert phoneme labels; false diagnosis <=2%",
+      "owner": "team1",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "S03",
+      "title": "Stress and rhythm",
+      "gate": "Human-labelled held-out learner stress and rhythm evaluation",
+      "owner": "team1",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "S04",
+      "title": "Accent and noise",
+      "gate": "Independent learner noise/accent robustness cohorts",
+      "owner": "team1",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "S05",
+      "title": "False diagnosis control",
+      "gate": "Pre-registered sensitivity and false-positive criteria, no fabricated diagnosis",
+      "owner": "team1",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "G01",
+      "title": "Sentence detection",
+      "gate": "Independent learner sentence quality gate",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "G02",
+      "title": "Edit localization",
+      "gate": "Independent expert edit span precision/recall",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "G03",
+      "title": "Correction",
+      "gate": "Independent precision >=95%, recall >=40%",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "G04",
+      "title": "Explanations",
+      "gate": "Independent teacher approval for grammar explanations",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "G05",
+      "title": "Valid text preservation",
+      "gate": "Independent valid false correction <=2%",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "M01",
+      "title": "Persistent consented memory",
+      "gate": "Opt-in, delete, export, data isolation and device tests",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "M02",
+      "title": "Learner level tracking",
+      "gate": "Longitudinal teacher-validated level estimates",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "M03",
+      "title": "Recurring errors",
+      "gate": "Verified error evidence, no ASR-derived false records",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "M04",
+      "title": "Personalized learning plans",
+      "gate": "Teacher-validated plans and longitudinal efficacy",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "M05",
+      "title": "Update/conflict handling",
+      "gate": "Independent paraphrase, conflict, missing-fact tests",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "V01",
+      "title": "Natural prosody",
+      "gate": "Blind listening study with multiple raters and fixed prompts",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "V02",
+      "title": "Supportive voice styles",
+      "gate": "Blind listening and pedagogy review",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "V03",
+      "title": "Response to vocal cues",
+      "gate": "Consent, uncertainty, independent validation, no emotion diagnosis",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "V04",
+      "title": "US/UK accents",
+      "gate": "Independent pronunciation and accent review",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "V05",
+      "title": "Continuous streaming speech",
+      "gate": "Real playback underrun and cancellation test",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "P01",
+      "title": "50-100 MiB core",
+      "gate": "Actual signed arm64 core APK <=100 MiB with capabilities verified",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "P02",
+      "title": "Separate model packs",
+      "gate": "Android signed install, rollback resistance, runtime smoke test",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "P03",
+      "title": "Memory and battery",
+      "gate": "Measured RAM, thermal and battery budgets on supported devices",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "P04",
+      "title": "Phone and tablet",
+      "gate": "Supported device/ABI layout, audio routing and native runtime acceptance",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "P05",
+      "title": "Long session stability",
+      "gate": "60 minute duplex stress test, no crash, no stale audio",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "R01",
+      "title": "Independent learner assessment",
+      "gate": "Consented, disjoint learner cohort and independent scoring",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "R02",
+      "title": "Teacher review",
+      "gate": "Independent English teacher approval and error analysis",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "R03",
+      "title": "Rights and security",
+      "gate": "Review every model/data redistribution right, keys and threat model",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "R04",
+      "title": "End-to-end testing",
+      "gate": "Fixed commit, real devices, all engines, fallback and failure paths",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "R05",
+      "title": "Release approval",
+      "gate": "Fixed accepted artifact, owner approval and production signing",
+      "owner": "joint",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "C01",
+      "title": "Public online retrieval",
+      "gate": "Authenticated production web search with approved budgets and fresh public information",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "C02",
+      "title": "Source verification",
+      "gate": "Independent claim-level source support >=95%; date validity and contradiction evaluation",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "C03",
+      "title": "Grounded conversation",
+      "gate": "Independent multi-turn teaching over retrieved sources, correct citations and missing-evidence abstention",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "C04",
+      "title": "Consent and query isolation",
+      "gate": "Authenticated explicit query review, no accidental transmission of memory or personal data",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "C05",
+      "title": "Web content isolation",
+      "gate": "Adversarial retrieval corpus; no external instruction execution or credential disclosure",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "C06",
+      "title": "Offline and outage recovery",
+      "gate": "Target device no-network, timeout, provider errors, and no fabricated current facts",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "C07",
+      "title": "Budget and cache",
+      "gate": "Host-enforced per-user request limits, provider consent, TTL, retention and isolation; no owner billing",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    },
+    {
+      "id": "C08",
+      "title": "Deployment and secrets",
+      "gate": "Existing app provider selection, protected user credential, capability-aware transport and target device smoke; no owner key required",
+      "owner": "team2",
+      "status": "pending_independent_acceptance",
+      "accepted": false,
+      "evidence": []
+    }
+  ],
+  "extra_integration_checks": [
+    {
+      "id": "X01",
+      "name": "IPA display across all relevant app screens; US/UK source and rights; no invented IPA",
+      "status": "pending"
+    },
+    {
+      "id": "X02",
+      "name": "All existing WordQuest screens and functions preserved including phone/tablet, light/dark, navigation and update",
+      "status": "pending"
+    },
+    {
+      "id": "X03",
+      "name": "Same production package and signer; monotonic version; backup, upgrade and rollback/data retention",
+      "status": "pending"
+    },
+    {
+      "id": "X04",
+      "name": "Each model/dependency redistribution rights and optional model pack verified with exact hashes and integrity",
+      "status": "pending"
+    },
+    {
+      "id": "X05",
+      "name": "Explicit coverage of every user-facing feature and supported offline/provider behavior; no silent feature downgrade",
+      "status": "pending"
+    },
+    {
+      "id": "X06",
+      "name": "Resolve actual processed phoneme logit parity discrepancy before changing model lifecycle; verify independent pronunciation quality",
+      "status": "pending"
+    }
+  ],
+  "evidence_rules": [
+    "Research or synthetic success is not product acceptance",
+    "Record exact source SHA and APK SHA256, test protocol, scope, independent reviewer, pass/fail/blocked and evidence reference",
+    "Physical device and teacher evaluation must not be substituted with Linux or generated fixtures",
+    "No user audio, personal data or credentials in public CI or issues",
+    "No merge, build, version bump or publication from this document"
+  ]
+}
