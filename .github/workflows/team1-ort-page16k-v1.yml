@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ort-page16k-${{ matrix.ort }}
+  group: ort-page16k-v1
   cancel-in-progress: false
 jobs:
   build:
