@@ -4,6 +4,7 @@ No network, production key, native graph execution, or Android deployment.
 """
 import fcntl,hashlib,json,os,pathlib,shutil,tempfile,zipfile
 from model_pack_contract import verify,require,MAX_PACK,ENGINES,HEX
+from active_pack_integrity import verify_payload
 
 def syncdir(p):
     fd=os.open(p,os.O_RDONLY|os.O_DIRECTORY)
@@ -42,6 +43,7 @@ def activate(archive,store,policy,smoke_test):
             digest=args['expected_manifest_sha']
             if old and m['version']==old['version']:
                 require(old['manifest_sha256']==digest,'version reuse')
+                verify_payload(root/('pack-'+digest),m['files'])
                 return dict(old,status='already_active')
             payload=stage/'payload';payload.mkdir()
             with zipfile.ZipFile(local) as z:
