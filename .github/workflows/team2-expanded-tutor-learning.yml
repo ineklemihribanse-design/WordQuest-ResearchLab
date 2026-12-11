@@ -1,0 +1,90 @@
+name: Team2 expanded matched tutor learning and distillation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-expanded-tutor-learning.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team2-expanded-tutor-learning
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  HF_HUB_DISABLE_XET: '1'
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+jobs:
+  olmicro:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - key: olmicro275
+            arm: authored
+          - key: olmicro810
+            arm: authored
+          - key: olmicro275
+            arm: distilled
+    env:
+      KEY: ${{ matrix.key }}
+      ARM: ${{ matrix.arm }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install fixed official local architecture implementation
+        run: |
+          set -euo pipefail
+          python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install transformers==5.15.0 numpy==1.26.4
+          python -m pip install 'olmicro-transformers-plugin @ git+https://github.com/allenai/olmicro.git@7bb974d2687be22a6d3b8f43d82e1c66dab600b9#subdirectory=plugins/transformers_plugin'
+          if [ "$ARM" = distilled ]; then python -m pip install llama-cpp-python==0.3.16; fi
+          python -m pip check
+          python -m py_compile team2_research/olmicro_teacher_lora_v2.py team2_research/lena_teacher_distill_v1.py team2_research/lena_teacher_lexical_seed_v3.py
+          python -u team2_research/lena_teacher_lexical_seed_v3.py
+      - name: Train and evaluate fixed heldout lexical cohorts
+        run: |
+          set -euo pipefail
+          python -u team2_research/olmicro_teacher_lora_v2.py --key "$KEY" --arm "$ARM" | tee "$RUNNER_TEMP/olmicro.jsonl"
+      - name: Aggregate only
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/olmicro.jsonl" ]; then cat "$RUNNER_TEMP/olmicro.jsonl" >> "$GITHUB_STEP_SUMMARY"; fi
+  qwen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        size: ['0.6B','1.7B']
+    env:
+      SIZE: ${{ matrix.size }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install fixed GGUF baseline dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install numpy==1.26.4 huggingface-hub==0.36.0 llama-cpp-python==0.3.16
+          python -m py_compile team2_research/lena_teacher_distill_v1.py
+      - name: Compare the same heldout lexical tasks
+        run: |
+          set -euo pipefail
+          python -u team2_research/lena_teacher_distill_v1.py --size "$SIZE" | tee "$RUNNER_TEMP/qwen.jsonl"
+      - name: Aggregate only
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/qwen.jsonl" ]; then cat "$RUNNER_TEMP/qwen.jsonl" >> "$GITHUB_STEP_SUMMARY"; fi
