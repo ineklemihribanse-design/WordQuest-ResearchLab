@@ -1,0 +1,8 @@
+[package]
+name = "team2-aec3-pilot"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sonora = "=0.3.0"
