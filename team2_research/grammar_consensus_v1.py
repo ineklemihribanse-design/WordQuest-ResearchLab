@@ -115,7 +115,7 @@ def run(work):
         out=list(a)
         for (i,j,z),_ in sorted(safe,reverse=True,key=lambda v:v[0][0]):out[i:j]=z
         return tuple(out),min((k/n for e,k in safe),default=0.)
-    assert consensus(('she','go'),[('she','goes'),('she','goes','today'),('she','goes','now')],3,2)[0]==('she','goes')
+    assert consensus(('she','go','home'),[('she','goes','home'),('she','goes','home','today'),('she','goes','home','now')],3,2)[0]==('she','goes','home')
     def predict(rows):
         net.eval();out=[]
         with torch.inference_mode():
