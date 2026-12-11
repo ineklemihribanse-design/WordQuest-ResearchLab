@@ -1,4 +1,4 @@
-name: Team1 Common Phone V2 temporal acoustic specialists
+name: Team1 Common Phone V2 corrected 16kHz temporal specialists
 on:
   push:
     branches: [main]
@@ -12,7 +12,7 @@ concurrency:
 jobs:
   train:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 65
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
