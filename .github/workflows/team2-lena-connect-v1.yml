@@ -27,7 +27,9 @@ jobs:
           python -u team2_research/lena_connect_v1.py --mode test | tee "$RUNNER_TEMP/connect.jsonl"
           python -m py_compile team2_research/lena_connect_byok_v2.py
           python -u team2_research/lena_connect_byok_v2.py | tee "$RUNNER_TEMP/byok.jsonl"
-          cat "$RUNNER_TEMP/connect.jsonl" "$RUNNER_TEMP/byok.jsonl" >> "$GITHUB_STEP_SUMMARY"
+          python -m py_compile team2_research/lena_unified_byok_v3.py
+          python -u team2_research/lena_unified_byok_v3.py | tee "$RUNNER_TEMP/unified-byok.jsonl"
+          cat "$RUNNER_TEMP/connect.jsonl" "$RUNNER_TEMP/byok.jsonl" "$RUNNER_TEMP/unified-byok.jsonl" >> "$GITHUB_STEP_SUMMARY"
   public-search:
     needs: contract
     runs-on: ubuntu-24.04
