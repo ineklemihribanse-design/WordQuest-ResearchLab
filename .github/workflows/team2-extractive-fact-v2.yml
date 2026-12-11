@@ -1,0 +1,30 @@
+name: Team2 independent extractive QA research
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-extractive-fact-v2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  extractive-qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - run: |
+          set -euo pipefail
+          python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 transformers==4.51.3 huggingface-hub==0.36.0 safetensors==0.5.3
+          python -u team2_research/teacher_extractive_fact_v2.py | tee "$RUNNER_TEMP/qa.jsonl"
+          cat "$RUNNER_TEMP/qa.jsonl" >> "$GITHUB_STEP_SUMMARY"
