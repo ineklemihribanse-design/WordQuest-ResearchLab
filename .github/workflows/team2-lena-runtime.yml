@@ -1,0 +1,30 @@
+name: Team2 unified Lena runtime acceptance
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-lena-runtime.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Compile portable coordinator, gate and runtime
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/classes"
+          javac -d "$RUNNER_TEMP/classes" team2_research/lena_voice/*.java
+      - name: Test composed cancellation boundary
+        run: |
+          set -euo pipefail
+          java -cp "$RUNNER_TEMP/classes" research.lena.LiveRuntimeTest | tee "$RUNNER_TEMP/runtime.jsonl"
+          cat "$RUNNER_TEMP/runtime.jsonl" >> "$GITHUB_STEP_SUMMARY"
