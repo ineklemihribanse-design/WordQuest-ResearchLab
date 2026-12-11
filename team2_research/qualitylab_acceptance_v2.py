@@ -5,6 +5,7 @@ import json,unittest
 from maturity_acceptance_registry import report as original
 EVIDENCE={
  'I01':('48744553359','Olmicro fresh 34/49 lexical concept proxy; open dialogue unvalidated'),
+ 'I02':('48755631779','Both Qwen models 13/16 authored dialogue probes with context, 4/16 without; no independent bilingual acceptance'),
  'I03':('48744553359','Authored level-tagged lexical tests; independent CEFR review missing'),
  'I05':('48753399309','64/64 stored-rule matches; no teacher approval'),
  'L02':('48747920086','Synthetic near-end P95 380ms; 79.32% timely recall; gate failed'),
@@ -21,14 +22,14 @@ EVIDENCE={
  'P02':('48753399309','Local adapter reload and FP16 storage, 49/49 exact; no mobile model pack'),
  'R04':('48753712822','Portable technical preflight successful; no new APK/device acceptance')}
 CONNECT=[
- ('C01','Public online retrieval','Authenticated production web search with approved budgets and fresh public information','research','48755069613','One Wikipedia live query, three links; Cloudflare skipped'),
+ ('C01','Public online retrieval','Authenticated production web search with approved budgets and fresh public information','research','48759589986','Public Wikipedia query, three links; personal provider transport untested'),
  ('C02','Source verification','Independent claim-level source support >=95%; date validity and contradiction evaluation','open',None,'Unverified excerpts only'),
  ('C03','Grounded conversation','Independent multi-turn teaching over retrieved sources, correct citations and missing-evidence abstention','open',None,'No verified web-grounded teacher'),
- ('C04','Consent and query isolation','Authenticated explicit query review, no accidental transmission of memory or personal data','research','48755069613','Mock tests only; regex not comprehensive privacy protection'),
- ('C05','Web content isolation','Adversarial retrieval corpus; no external instruction execution or credential disclosure','research','48755069613','Excerpt-only isolation test; no general injection guarantee'),
- ('C06','Offline and outage recovery','Target device no-network, timeout, provider errors, and no fabricated current facts','research','48755069613','Local lookup and mock outage passed'),
- ('C07','Budget and cache','Server-enforced user quota, rate limits, cost limits, TTL, retention and isolation','research','48755069613','In-memory session cap and cache tests; no production backend'),
- ('C08','Deployment and secrets','Approved Cloudflare gateway configuration, protected server token, audit and device smoke','open',None,'No deployment or paid provider smoke')]
+ ('C04','Consent and query isolation','Authenticated explicit query review, no accidental transmission of memory or personal data','research','48759589986','Profile-bound provider mock tests; exact query approval; host authentication not tested'),
+ ('C05','Web content isolation','Adversarial retrieval corpus; no external instruction execution or credential disclosure','research','48759589986','Excerpt-only isolation and delayed provider result suppression; no general injection guarantee'),
+ ('C06','Offline and outage recovery','Target device no-network, timeout, provider errors, and no fabricated current facts','research','48759589986','Local lookup and mock outage passed; physical network transitions untested'),
+ ('C07','Budget and cache','Host-enforced per-user request limits, provider consent, TTL, retention and isolation; no owner billing','research','48759589986','Atomic session cap, cache invalidation, and late response tests; host quota enforcement untested'),
+ ('C08','Deployment and secrets','Existing app provider selection, protected user credential, capability-aware transport and target device smoke; no owner key required','research','48759589986','Mock profile-bound provider contract passed; actual app integration and credential protection untested')]
 def report():
     d=original();old=d['criteria']
     for c in old:
