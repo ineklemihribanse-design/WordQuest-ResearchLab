@@ -103,15 +103,6 @@ def run(work):
         return dict(tp=int(tp),fp=int(fp),fn=int(fn),precision=tp/max(1,tp+fp),recall=tp/max(1,pos),valid_false_correction=vc/max(1,valid),candidate_oracle_recall=oracle/max(1,pos),accepted=int(tp+fp))
     # Actual generator mistakes, not handcrafted negative candidates.
     # Independent ranking fit: no gold injected into any candidate pool.
-    from transformers import AutoModel
-    from nextgen_candidate_admission import verified
-    erepo='intfloat/multilingual-e5-small';erev='614241f622f53c4eeff9890bdc4f31cfecc418b3'
-    em=api.model_info(erepo,revision=erev,files_metadata=True)
-    assert em.sha==erev and license_of(em)=='mit' and not em.gated and not em.private
-    ens=[v.rfilename for v in em.siblings if v.rfilename in ('config.json','model.safetensors','tokenizer.json','tokenizer_config.json','special_tokens_map.json','sentencepiece.bpe.model')]
-    epths={n:verified(erepo,em,n,work,512*1024**2) for n in ens}
-    etok=AutoTokenizer.from_pretrained(epths['config.json'].parent,trust_remote_code=False,local_files_only=True)
-    enc=AutoModel.from_pretrained(epths['config.json'].parent,trust_remote_code=False,local_files_only=True,use_safetensors=True).eval()
     def protected(a,b):
         # Only veto high-risk changes to numbers, negation and explicit
         # directional/time anchors; not proof of semantic equivalence.
@@ -138,17 +129,14 @@ def run(work):
                 logits=net(input_ids=x.input_ids[ix],attention_mask=x.attention_mask[ix],labels=labels.masked_fill(~mask,-100)).logits
                 lp=logits.log_softmax(-1).gather(-1,labels.unsqueeze(-1)).squeeze(-1)
                 vals=((lp*mask).sum(-1)/mask.sum(-1).clamp(min=1)).numpy()
-                ctx=etok(['query: '+render(batch[j][0]) for j,v in flat],['passage: '+render(v) for j,v in flat],padding=True,truncation=True,max_length=160,return_tensors='pt')
-                h=enc(**ctx).last_hidden_state;mm=ctx.attention_mask.unsqueeze(-1)
-                emb=torch.nn.functional.normalize((h*mm).sum(1)/mm.sum(1).clamp(min=1),dim=-1).numpy()
                 at=0
                 for j,(a,c) in enumerate(batch):
-                    g=groups[j];ls=vals[at:at+len(g)];es=emb[at:at+len(g)];at+=len(g)
+                    g=groups[j];ls=vals[at:at+len(g)];at+=len(g)
                     candidates=[]
                     for k,v in enumerate(g[1:],1):
                         delta=edits(a,v);other=[q for i,q in enumerate(ls[1:],1) if i!=k]
                         surface=[float(ls[k]),float(ls[0]),float(ls[k]-ls[0]),float(ls[k]-max(other,default=ls[0])),len(a),len(v)-len(a),len(delta),sum(j-i for i,j,z in delta),sum(len(z) for i,j,z in delta),float(difflib.SequenceMatcher(None,a,v,autojunk=False).ratio()),k,len(g),float(protected(a,v))]
-                        candidates.append((v,surface,np.r_[surface,es[k],es[k]-es[0]],protected(a,v)))
+                        candidates.append((v,surface,surface,protected(a,v)))
                     out.append((a,c,candidates))
                 if st and st%240==0:emit(event='editrank_decode_progress',done=st,total=len(rows))
         return out
