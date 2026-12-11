@@ -1,0 +1,61 @@
+name: Team2 Knowledge Recall Adapt and compact model storage
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-knowledge-recall-storage.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team2-knowledge-recall-storage
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  HF_HUB_DISABLE_XET: '1'
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+jobs:
+  knowledge-recall:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Validate authored rule lookup consent and persistence
+        run: |
+          set -euo pipefail
+          python -m py_compile team2_research/lena_knowledge_v2.py team2_research/lena_recall_adapt_v2.py
+          python -u team2_research/lena_knowledge_v2.py | tee "$RUNNER_TEMP/knowledge.jsonl"
+          python -u team2_research/lena_recall_adapt_v2.py | tee "$RUNNER_TEMP/recall.jsonl"
+          cat "$RUNNER_TEMP/knowledge.jsonl" "$RUNNER_TEMP/recall.jsonl" >> "$GITHUB_STEP_SUMMARY"
+  storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install pinned official runtime
+        run: |
+          set -euo pipefail
+          python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install transformers==5.15.0 numpy==1.26.4
+          python -m pip install 'olmicro-transformers-plugin @ git+https://github.com/allenai/olmicro.git@7bb974d2687be22a6d3b8f43d82e1c66dab600b9#subdirectory=plugins/transformers_plugin'
+          python -m pip check
+          python -m py_compile team2_research/olmicro_storage_roundtrip.py
+      - name: Train local adapter then verify restored merged and storage-compressed output
+        run: |
+          set -euo pipefail
+          python -u team2_research/olmicro_storage_roundtrip.py --key olmicro275 --arm authored | tee "$RUNNER_TEMP/storage.jsonl"
+      - name: Aggregate only
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/storage.jsonl" ]; then cat "$RUNNER_TEMP/storage.jsonl" >> "$GITHUB_STEP_SUMMARY"; fi
