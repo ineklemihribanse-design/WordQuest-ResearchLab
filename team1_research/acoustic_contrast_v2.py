@@ -259,20 +259,23 @@ def main():
         emit("DIRECT_STAGE",stage="L2_scale");parts=evo.collect(l,a.cap)
         assert len(parts["fit"])>=600
         emit("DIRECT_STAGE",stage="EpaDB_train");external=epa_bank(root/"epa",{r[0] for rows in parts.values() for r in rows})
-        api=HfApi(token=False);folders={}
+        emit("DIRECT_STAGE",stage="encoder_admission");api=HfApi(token=False);folders={}
         for name,repo,rev in [("wavlm","microsoft/wavlm-base-plus","4c66d4806a428f2e922ccfa1a962776e232d487b"),("hubert","facebook/hubert-base-ls960",None)]:
             info=api.model_info(repo,revision=rev,files_metadata=True)
             license=info.card_data.to_dict().get("license") if info.card_data else None
-            assert not info.private and not info.gated and license in ("apache-2.0","mit")
+            if info.private or info.gated or license not in ("apache-2.0","mit"):
+                emit("DIRECT_SOURCE",encoder=repo,revision=info.sha,license=license,status="blocked_license_or_access")
+                continue
             emit("DIRECT_SOURCE",encoder=repo,revision=info.sha,license=license)
             folders[name]=snapshot_download(repo,revision=info.sha,allow_patterns=["config.json","model.safetensors","pytorch_model.bin"])
+        assert folders,"no encoder passed license and access admission"
         emit("DIRECT_STAGE",stage="concurrent_two_gpu_training")
         ctx=mp.get_context("spawn");jobs=[ctx.Process(target=worker,args=(i,name,folders[name],parts,external,deadline,str(root))) for i,name in enumerate(folders)]
         for job in jobs:job.start()
         for job in jobs:job.join(max(0,deadline+60-time.monotonic()))
         for job in jobs:
             if job.is_alive():job.terminate();job.join()
-        reports=[]
+        reports=[dict(arm=name,status="blocked_license_or_access",release_approved=False) for name in ("wavlm","hubert") if name not in folders]
         for name,job in zip(folders,jobs):
             f=root/("arm_"+name+".json")
             rec=json.loads(f.read_text()) if f.exists() else dict(arm=name,status="failed",exit_code=job.exitcode,release_approved=False)
