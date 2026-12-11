@@ -1,0 +1,67 @@
+name: Team2 contextual Judge and matched compact live voice
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-judge-pocket-matched.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team2-judge-pocket-matched
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  HF_HUB_DISABLE_XET: '1'
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+jobs:
+  judge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned contextual verifier runtime
+        run: |
+          set -euo pipefail
+          python -m py_compile team2_research/lena_judge_context_v2.py
+          python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 pyarrow==18.1.0 huggingface-hub==0.36.0 transformers==4.51.3 safetensors==0.5.3 sentencepiece==0.2.0
+      - name: Train contextual verifier and calibrate on disjoint pairs
+        run: |
+          set -euo pipefail
+          python -u team2_research/lena_judge_context_v2.py | tee "$RUNNER_TEMP/judge.jsonl"
+      - name: Aggregate only
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/judge.jsonl" ]; then cat "$RUNNER_TEMP/judge.jsonl" >> "$GITHUB_STEP_SUMMARY"; fi
+  voice:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned live model runtime
+        run: |
+          set -euo pipefail
+          python -m py_compile team2_research/lena_pocket_matched.py
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 scipy==1.15.3 pyarrow==18.1.0 soundfile==0.13.1 huggingface-hub==0.36.0 sherpa-onnx==2.0.3 scikit-learn==1.6.1 onnxruntime==1.20.1 transformers==4.51.3 llama-cpp-python==0.3.16 pocket-tts==4.0.1
+          python -m pip check
+      - name: Measure same accepted frontend across three voice backends
+        run: |
+          set -euo pipefail
+          python -u team2_research/lena_pocket_matched.py --work "$RUNNER_TEMP/models" | tee "$RUNNER_TEMP/voice.jsonl"
+      - name: Aggregate only
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/voice.jsonl" ]; then cat "$RUNNER_TEMP/voice.jsonl" >> "$GITHUB_STEP_SUMMARY"; fi
