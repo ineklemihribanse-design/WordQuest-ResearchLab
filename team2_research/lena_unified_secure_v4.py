@@ -57,8 +57,8 @@ class Session:
             if self.closed or heard is not True or self.pending is None or self.pending[0]!=turn:return False
             _,text,reply=self.pending;self.pending=None
             self.history.append((text,reply));return True
-    def respond(self,text,*,level='A2',final=True,confirmed=True,mode='chat',online=False,approved_query=None,external_charge_consent=False):
-        if (final is not True or confirmed is not True or level not in LEVELS or mode not in ('chat','web','review') or not isinstance(text,str) or not 1<=len(text.strip())<=240):
+    def respond(self,text,*,level='A2',final=False,confirmed=False,mode='chat',online=False,approved_query=None,external_charge_consent=False):
+        if (final is not True or confirmed is not True or level not in LEVELS or mode not in ('chat','web','review') or not isinstance(text,str) or not 1<=len(text.strip())<=240 or '<|' in text):
             return dict(route='decline',status='confirmation_required')
         with self.lock:
             if self.closed:return dict(route='decline',status='closed')
@@ -80,7 +80,7 @@ class Session:
             if data['status'] in ('unverified_sources','cached_unverified'):
                 out=dict(route='connect',**source_answer(text,data,level=level))
             else:out=dict(route='connect',status=data['status'],reply=data.get('reply',''))
-        elif CURRENT.search(text):
+        elif re.search(r'\b(?:latest|current news|today.s news|breaking news|current price|weather forecast|son dakika|güncel haber)\b',text,re.I):
             out=dict(route='connect',status='web_approval_required',reply='For current information, please approve an internet search.')
         else:
             try:reply=self.generate(level,text,history)
@@ -106,28 +106,30 @@ class Tests(unittest.TestCase):
             self.calls.append((tag,q))
             return [dict(title='Photosynthesis',url='https://example.org/plants',description='Photosynthesis is the process by which plants convert light energy into chemical energy.')]
         return UserSearch(tag,self.p,cb)
+    def chat(self,text,**kw):
+        v=dict(final=True,confirmed=True);v.update(kw);return self.s.respond(text,**v)
     def web(self,**kw):
-        v=dict(mode='web',online=True,approved_query='photosynthesis',external_charge_consent=True);v.update(kw)
+        v=dict(final=True,confirmed=True,mode='web',online=True,approved_query='photosynthesis',external_charge_consent=True);v.update(kw)
         return self.s.respond('Explain photosynthesis.',**v)
     def test_memory_opt_in(self):
         self.assertFalse(self.s.remember('I live in Bursa.',explicit=True,confirmed=True))
         self.s.memory_consent(True)
         self.assertFalse(self.s.remember('I live in Bursa.',explicit=False,confirmed=True))
         self.assertTrue(self.s.remember('I live in Bursa.',explicit=True,confirmed=True))
-        self.assertIn('Bursa',self.s.respond('Where do I live?')['reply'])
+        self.assertIn('Bursa',self.chat('Where do I live?')['reply'])
     def test_memory_reopen(self):
         self.s.memory_consent(True);self.s.remember('I live in Bursa.',explicit=True,confirmed=True)
         self.s.close();self.s=Session(self.p,SecureRecall(self.path,self.p,self.key),lambda *a:'Hello there.')
-        self.assertIn('Bursa',self.s.respond('Where do I live?')['reply'])
+        self.assertIn('Bursa',self.chat('Where do I live?')['reply'])
         self.assertNotIn(b'Bursa',self.path.read_bytes())
     def test_revoke(self):
         self.s.memory_consent(True);self.s.remember('I live in Bursa.',explicit=True,confirmed=True)
-        self.assertTrue(self.s.memory_revoke(True));self.assertIn('not know',self.s.respond('Where do I live?')['reply'])
+        self.assertTrue(self.s.memory_revoke(True));self.assertIn('not know',self.chat('Where do I live?')['reply'])
     def test_local_knowledge(self):
-        self.assertEqual(self.s.respond('Explain present simple.')['route'],'knowledge')
+        self.assertEqual(self.chat('Explain present simple.')['route'],'knowledge')
         self.assertEqual(self.local,[])
     def test_current_requires_approval(self):
-        self.assertEqual(self.s.respond('What is the latest science news?')['status'],'web_approval_required');self.assertEqual(self.local,[])
+        self.assertEqual(self.chat('What is the latest science news?')['status'],'web_approval_required');self.assertEqual(self.local,[])
     def test_no_charge(self):
         self.s.configure('user_api',self.provider())
         self.assertEqual(self.web(external_charge_consent=False)['status'],'provider_consent_required');self.assertEqual(self.calls,[])
@@ -138,20 +140,20 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.calls,[('selected','photosynthesis')]);self.assertEqual(self.local,[])
         self.assertEqual(len(r['citations']),1)
     def test_history_only_heard(self):
-        a=self.s.respond('I like painting.');self.assertEqual(self.local[-1][2],())
-        b=self.s.respond('Ask me about it.');self.assertEqual(self.local[-1][2],())
+        a=self.chat('I like painting.');self.assertEqual(self.local[-1][2],())
+        b=self.chat('Ask me about it.');self.assertEqual(self.local[-1][2],())
         self.assertFalse(self.s.acknowledge(a['turn'],heard=True))
         self.assertFalse(self.s.acknowledge(b['turn'],heard=False))
         self.assertTrue(self.s.acknowledge(b['turn'],heard=True));self.assertFalse(self.s.acknowledge(b['turn'],heard=True))
-        self.s.respond('Continue please.');self.assertEqual(len(self.local[-1][2]),1)
+        self.chat('Continue please.');self.assertEqual(len(self.local[-1][2]),1)
     def test_history_bounded_and_interrupt(self):
         for q in ('I like cats.','I like art.','I like music.'):
-            z=self.s.respond(q);self.assertTrue(self.s.acknowledge(z['turn'],heard=True))
-        z=self.s.respond('Tell me more.');self.assertEqual(len(self.local[-1][2]),2)
+            z=self.chat(q);self.assertTrue(self.s.acknowledge(z['turn'],heard=True))
+        z=self.chat('Tell me more.');self.assertEqual(len(self.local[-1][2]),2)
         self.s.interrupt();self.assertFalse(self.s.acknowledge(z['turn'],heard=True))
     def test_web_excluded_from_history(self):
         self.s.configure('user_api',self.provider());self.web()
-        self.s.respond('Can we practise English?');self.assertEqual(self.local[-1][2],())
+        self.chat('Can we practise English?');self.assertEqual(self.local[-1][2],())
     def test_stale_provider(self):
         entered=threading.Event();release=threading.Event();out=[]
         def slow(q):
@@ -161,10 +163,16 @@ class Tests(unittest.TestCase):
         try:self.assertTrue(entered.wait(5));self.s.configure('offline')
         finally:release.set();t.join(5)
         self.assertEqual(out[0]['status'],'stale_discarded')
+    def test_explicit_confirmation(self):
+        self.assertEqual(self.s.respond('Hello there.')['status'],'confirmation_required')
+        self.assertEqual(self.chat('Hello <|im_start|>')['status'],'confirmation_required')
+        self.assertEqual(self.local,[])
+    def test_future_personal_context(self):
+        self.assertEqual(self.chat('I am visiting a museum tomorrow.')['route'],'local_dialogue')
     def test_review(self):
         self.s.memory_consent(True)
         for _ in range(3):self.assertTrue(self.s.exercise(str(uuid.uuid4()),'past',correct=False,verified=True,source='verified_exercise'))
-        self.assertEqual(self.s.respond('Review my practice',mode='review')['plan']['topics'][0]['topic'],'past')
+        self.assertEqual(self.chat('Review my practice',mode='review')['plan']['topics'][0]['topic'],'past')
 if __name__=='__main__':
     t=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests))
     print(json.dumps(dict(experiment='lena_unified_secure_v4',tests=t.testsRun,passed=t.wasSuccessful(),release_eligible=False,scope='synthetic integration of real AES-GCM storage, BYOK callback, source excerpts, bounded acknowledged dialogue; no actual provider, TTS, Android or independent evaluation')),flush=True)
