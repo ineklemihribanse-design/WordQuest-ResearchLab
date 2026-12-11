@@ -115,19 +115,24 @@ def train(rows):
         X=[];y=[]
         for i in f:
             for a,z in r[i][8]:X.append(z);y.append(bool(T[i] and a==Y[i]))
-        assert len(set(y))==2
-        m=HistGradientBoostingClassifier(max_iter=120,max_leaf_nodes=24,l2_regularization=5,random_state=762).fit(np.stack(X),np.array(y),sample_weight=np.where(y,3.,1.))
-        del X,y
         learned=np.full(len(r),-np.inf);la=np.full(len(r),-2)
-        for batch in np.array_split(np.r_[c,d],max(1,math.ceil((len(c)+len(d))/512))):
-            feats=[z for i in batch for a,z in r[i][8]]
-            if not feats:continue
-            p=m.predict_proba(np.stack(feats))[:,1];start=0
-            for i in batch:
-                opts=r[i][8];n=len(opts)
-                if n:
-                    j=int(np.argmax(p[start:start+n]));learned[i]=p[start+j];la[i]=opts[j][0]
-                start+=n
+        emit("PRESERVE_FIT_SUPPORT",kind=kind,candidates=len(y),positive=sum(y),negative=len(y)-sum(y))
+        # A candidate-free or single-class cohort is evidence of a ceiling,
+        # not a successful classifier. Keep all negatives and report null gate.
+        if len(set(y))==2:
+            m=HistGradientBoostingClassifier(max_iter=120,max_leaf_nodes=24,l2_regularization=5,random_state=762).fit(np.stack(X),np.array(y),sample_weight=np.where(y,3.,1.))
+            for batch in np.array_split(np.r_[c,d],max(1,math.ceil((len(c)+len(d))/512))):
+                feats=[z for i in batch for a,z in r[i][8]]
+                if not feats:continue
+                p=m.predict_proba(np.stack(feats))[:,1];start=0
+                for i in batch:
+                    opts=r[i][8];n=len(opts)
+                    if n:
+                        j=int(np.argmax(p[start:start+n]));learned[i]=p[start+j];la[i]=opts[j][0]
+                    start+=n
+        else:
+            emit("PRESERVE_UNTRAINABLE",kind=kind,reason="single_class_or_no_candidate",release_approved=False)
+        del X,y
         arms=[(mode,np.where(P[:,j],Q[:,j],-np.inf),A[:,j]) for j,mode in enumerate(MODES)]
         agree=P[:,0]&P[:,1]&(A[:,0]==A[:,1])
         arms.append(("raw_aec_agreement",np.where(agree,np.minimum(Q[:,0],Q[:,1]),-np.inf),A[:,0]))
