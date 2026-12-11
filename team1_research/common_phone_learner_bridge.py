@@ -299,7 +299,7 @@ def evaluate(group,mode,t):
         if sc(best)<t:continue
         c["alerts"]+=1;c["false_clean"]+=int(clean)
         c["true"]+=int(known and best[0]==h)
-    return dict(c,precision=c["true"]/max(1,c["alerts"]),recall=c["true"]/max(1,c["known_errors"]),clean_far=c["false_clean"]/max(1,c["clean"]))
+    return dict({**{k:0 for k in ("clean","known_errors","covered","alerts","false_clean","true")},**c},precision=c["true"]/max(1,c["alerts"]),recall=c["true"]/max(1,c["known_errors"]),clean_far=c["false_clean"]/max(1,c["clean"]))
 out=[]
 for mode in ("ctc","specialist","geometric","product"):
     trials=[(float(t),evaluate("cal",mode,t)) for t in np.linspace(.01,.999,200)]
