@@ -37,7 +37,7 @@ def run(rows):
     assert not(set(S[f])&set(S[c]) or set(S[f])&set(S[d]) or set(S[c])&set(S[d]))
     valid=np.array([r[3] is not None and r[4] is not None for r in rows])
     ix=np.flatnonzero(valid);ff=f[valid[f]];assert min(event[ff].sum(),event[c].sum(),event[d].sum())>=20
-    X=np.zeros((len(rows),132))
+    X=np.zeros((len(rows),133))
     for i in ix: X[i]=features(rows[i][3],rows[i][4],int(E[i]))
     pred=np.full(len(rows),-1); base=np.full(len(rows),-np.inf)
     for i in ix:
@@ -59,7 +59,7 @@ def run(rows):
     print('CONDITIONED_TERMINAL',json.dumps(dict(fit_rows=len(ff),cal_rows=len(c),dev_rows=len(d),missing_dev=int((~valid[d]).sum()),scope='reused noncommercial L2 speakers; substitutions only; all arms exploratory; no independent acceptance',release_eligible=False)),flush=True)
 
 class Tests(unittest.TestCase):
-    def test_dim(self): self.assertEqual(features(np.ones(39)/39,np.zeros(51),0).shape,(132,))
+    def test_dim(self): self.assertEqual(features(np.ones(39)/39,np.zeros(51),0).shape,(133,))
     def test_invalid(self):
         with self.assertRaises(ValueError): features(np.zeros(38),np.zeros(51),0)
     def test_wrong_identity(self):
