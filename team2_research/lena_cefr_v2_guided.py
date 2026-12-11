@@ -38,7 +38,7 @@ def run(work):
     names=[s.rfilename for s in m.siblings if s.rfilename.endswith("-Q8_0.gguf")];assert len(names)==1
     p=verify_file(api,repo,m,names[0],work,"model")
     llm=Llama(model_path=str(p),n_ctx=1536,n_threads=2,n_threads_batch=2,n_gpu_layers=0,verbose=False)
-    grammar=LlamaGrammar.from_string('root ::= [A-Za-z] [A-Za-z0-9 .,!?;:\\x27()\\-]{0,239}',verbose=False)
+    grammar=LlamaGrammar.from_string('root ::= [A-Za-z] tail{0,239}\ntail ::= [A-Za-z0-9 .,!?;:()] | "-" | "\x27"',verbose=False)
     for mode in ("level_policy","guided"):
         for level,(limit,slimit) in LEVELS.items():
             lens=[];sent=[];lat=[];concept=budget=valid_count=0
