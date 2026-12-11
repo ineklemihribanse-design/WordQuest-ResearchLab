@@ -1,0 +1,30 @@
+name: Team1 read-only Android release preflight
+on:
+  push:
+    branches: [main]
+    paths: ['release_preflight/check_android.py', '.github/workflows/team1-android-release-preflight.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  static-preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Inspect research source and synthetic APK archive regressions
+        run: |
+          set -euo pipefail
+          mkdir -p audit
+          python release_preflight/check_android.py | tee audit/preflight.log
+          cat audit/preflight.log >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-preflight-aggregate
+          path: audit/preflight.log
+          retention-days: 14
