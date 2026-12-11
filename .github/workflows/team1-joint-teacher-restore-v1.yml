@@ -1,0 +1,57 @@
+name: Joint SpeechLab Lena restored teacher research
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-joint-teacher-restore-v1.yml', 'team1_research/joint_teacher_restore_v1.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  restore-teacher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Retrieve original Team2 checkpoint from verified run
+        uses: actions/download-artifact@v4
+        with:
+          name: team2-teacher-adapter-v1
+          run-id: 48857126875
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/teacher-restore
+      - name: Install original pinned runtime
+        run: |
+          set -euo pipefail
+          python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install transformers==5.15.0 numpy==1.26.4
+          python -m pip install 'olmicro-transformers-plugin @ git+https://github.com/allenai/olmicro.git@7bb974d2687be22a6d3b8f43d82e1c66dab600b9#subdirectory=plugins/transformers_plugin'
+          python -m pip check
+          python -m py_compile team1_research/joint_teacher_restore_v1.py
+      - name: Restore actual learned weights and run mixed-turn joint safety evaluation
+        run: |
+          set -euo pipefail
+          export TRAININGLAB_RESTORE="$RUNNER_TEMP/teacher-restore"
+          test -f "$TRAININGLAB_RESTORE/adapter.safetensors"
+          test -f "$TRAININGLAB_RESTORE/manifest.json"
+          export PYTHONPATH=.:team2_research:team1_research
+          mkdir -p audit
+          python -u team1_research/joint_teacher_restore_v1.py | tee audit/teacher.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: joint-teacher-aggregate
+          path: audit/teacher.jsonl
+          if-no-files-found: warn
+          retention-days: 14
