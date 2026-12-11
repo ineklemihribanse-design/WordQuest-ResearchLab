@@ -56,10 +56,7 @@ def activate(archive,store,policy,smoke_test):
                         out.flush();os.fsync(out.fileno())
                     require(n==info['bytes'] and h.hexdigest()==info['sha256'],'staged hash mismatch')
             require(smoke_test(payload,m) is True,'engine smoke test failed')
-            for name,info in m['files'].items():
-                p=payload/name
-                with p.open('rb') as f:require(p.stat().st_size==info['bytes'] and hashlib.file_digest(f,'sha256').hexdigest()==info['sha256'],'smoke test modified payload')
-            require({str(p.relative_to(payload)) for p in payload.rglob('*') if p.is_file()}==set(m['files']),'smoke test changed inventory')
+            verify_payload(payload,m['files'])
             for p in sorted((p for p in payload.rglob('*') if p.is_dir()),key=lambda p:len(p.parts),reverse=True):syncdir(p)
             syncdir(payload)
             dest=root/('pack-'+digest)
