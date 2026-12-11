@@ -1,4 +1,4 @@
-name: Team1 Acoustic Contrast V2 dual GPU
+name: Team1 Acoustic Contrast V2 encoder-isolated retry
 on:
   workflow_dispatch:
   push:
@@ -184,7 +184,7 @@ jobs:
               for arm in r["reports"]:
                   assert not arm["release_approved"]
                   print("DIRECT_QUEUE_RESULT",json.dumps(arm,allow_nan=False),flush=True)
-              completed=len(r["reports"])
+              completed=sum(arm["status"]=="completed" for arm in r["reports"])
               results.append({"package":label,"status":"completed" if completed else "no_completed_arm","completed":completed})
               print("DIAGNOSTIC_QUEUE_PACKAGE_END",json.dumps(results[-1]),flush=True)
           print("DIAGNOSTIC_QUEUE_TERMINAL",json.dumps(results),flush=True)
