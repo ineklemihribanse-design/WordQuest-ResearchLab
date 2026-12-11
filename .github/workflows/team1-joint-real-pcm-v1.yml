@@ -1,0 +1,50 @@
+name: Joint real PCM model pipeline research
+on:
+  push:
+    branches: [main]
+    paths: ['release_preflight/joint_real_pcm_v1.py', '.github/workflows/team1-joint-real-pcm-v1.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  joint-pcm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Read pinned shared contracts without merging
+        run: |
+          set -euo pipefail
+          commit=d2a5f76bbd60b528f336afaa3686b9b70d91fe7e
+          mkdir -p "$RUNNER_TEMP/contracts"
+          for f in joint_pcm_contract_v1.py joint_turn_guard_v1.py; do
+            git show "$commit:release_preflight/$f" > "$RUNNER_TEMP/contracts/$f"
+          done
+          test "$(git hash-object "$RUNNER_TEMP/contracts/joint_pcm_contract_v1.py")" = 7ef80d5b0894ffb8c22835459666e155bd9cdbda
+          test "$(git hash-object "$RUNNER_TEMP/contracts/joint_turn_guard_v1.py")" = 2f64105fc7c996925283bca750dc07cd72ab1938
+          python "$RUNNER_TEMP/contracts/joint_pcm_contract_v1.py"
+          python "$RUNNER_TEMP/contracts/joint_turn_guard_v1.py"
+      - name: Install pinned CPU model runtime
+        run: python -m pip install numpy==1.26.4 onnxruntime==1.23.0 huggingface_hub==0.36.0 transformers==4.56.2 soundfile==0.13.1 sherpa-onnx==2.0.3
+      - name: Actual public audio inference and fail-closed shared routing
+        run: |
+          set -euo pipefail
+          mkdir -p audit
+          python -u release_preflight/joint_real_pcm_v1.py --contract "$RUNNER_TEMP/contracts" | tee audit/joint-pcm.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: joint-real-pcm-aggregate
+          path: audit/joint-pcm.log
+          if-no-files-found: warn
+          retention-days: 14
