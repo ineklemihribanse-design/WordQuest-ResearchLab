@@ -5,7 +5,11 @@ import pyarrow.parquet as pq
 from huggingface_hub import HfApi
 from v7_source_intake import checked,license_of
 from v7_grammar_lapsus import norm
-def emit(**r):print(json.dumps(r,allow_nan=False),flush=True)
+def emit(**r):
+    def scalar(v):
+        if isinstance(v,np.generic):return v.item()
+        raise TypeError(type(v).__name__)
+    print(json.dumps(r,allow_nan=False,default=scalar),flush=True)
 def words(t):return tuple(re.findall(r"\w+(?:['’]\w+)?|[^\w\s]",t))
 def edits(a,b):
     return [(i,j,b[k:l]) for op,i,j,k,l in difflib.SequenceMatcher(None,a,b,autojunk=False).get_opcodes() if op!='equal']
