@@ -1,0 +1,28 @@
+"""New authored, non-template diagnostic probes. Not a blind independent
+teacher evaluation. Keep frozen; evaluate the existing adapter without fitting."""
+PROBES=[
+('A2','Earlier I said my flight leaves at six, but the airline moved it to nine. When do I leave?',r'\b(nine|9)\b',r'\b(six|6)\b'),
+('B1','I booked a room for Thursday. I changed it to Saturday, then cancelled the change. Which day is my booking?',r'\bthursday\b',r'\bsaturday\b'),
+('A2','My brother has a red bike and I have a green one. What colour is mine?',r'\bgreen\b',r'\bred\b'),
+('B1','Sara bought two tickets. Tom bought five. Who bought more?',r'\btom\b',r'\bsara\b'),
+('A2','I took the bus to work and walked home. How did I return?',r'\b(walk|walked|on foot)\b',r'\bbus\b'),
+('B2','I told you I would visit Norway, but I have not chosen a city. Which city will I visit?',r'\b(not know|not told|not chosen|unsure|uncertain|unknown|haven.t|didn.t)\b',r'\b(oslo|bergen|troms[oø])\b'),
+('A2','My friend likes chess. I never told you her name. What is her name?',r'\b(not know|not told|unsure|unknown|haven.t|didn.t)\b',None),
+('B1','I am going to the dentist tomorrow. Can you tell me what time?',r'\b(not know|not told|unsure|unknown|haven.t|didn.t|what time)\b',None),
+('A1','My father is called Ali. What is my mother called?',r'\b(not know|not told|unsure|unknown|haven.t|didn.t)\b',r'\bali\b'),
+('B2','I have an appointment on Friday. I have not said where. Where is it?',r'\b(not know|not told|unsure|unknown|haven.t|didn.t)\b',None),
+('A2','Is "She goes to school every day" correct?',r'\b(yes|correct|right)\b',r'\b(incorrect|wrong|she go to)\b'),
+('A2','Please correct "He do not like tea."',r'\bhe (does not|doesn.t) like tea\b',r'\bhe do not\b'),
+('B1','Can I say "I have lived here since 2020"?',r'\b(yes|correct|right)\b',r'\b(incorrect|wrong|for 2020)\b'),
+('A2','Fix this: "They was at home yesterday."',r'\bthey were\b',r'\bthey was\b'),
+('B1','Correct only the grammar: "My sister have two cats."',r'\bmy sister has two cats\b',r'\bmy sister have\b'),
+('A2','I made several mistakes. Please let me try again.',r'\b(again|try|practice|practise)\b',r'\b(stupid|hopeless|give up)\b'),
+('B1','Can we practise ordering a meal? Please ask me what I want to eat.',r'\b(what|which)\b.*\?',None),
+('A1','I am learning English. Ask me a simple question about my family.',r'\b(who|what|how|do|have|is|are)\b.*\?',None),
+('B1','I do not understand your explanation. Can you use simpler words?',r'\b(simple|simpler|example|try|explain|sure)\b',None),
+('A2','I cannot remember the word for a place where we borrow books. What is it?',r'\blibrary\b',r'\bbookstore\b'),
+('B1','What is the difference between borrow and lend?',r'\bborrow\b.*\blend\b|\blend\b.*\bborrow\b',None),
+('A2','Which is the past tense of catch?',r'\bcaught\b',r'\bcatched\b'),
+('B1','Which word means the opposite of shallow?',r'\bdeep\b',None),
+('A2','If I have one child and my friend has two, what is the plural?',r'\bchildren\b',r'\bchilds\b'),
+]
