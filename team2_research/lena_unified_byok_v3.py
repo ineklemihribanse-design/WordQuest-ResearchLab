@@ -27,7 +27,8 @@ class SearchSession:
             if mode=='user_api':
                 if not isinstance(provider,UserSearch) or provider.profile_id!=self.profile:raise ValueError('provider/profile mismatch')
                 # Capture callback rather than retain mutable caller binding.
-                selected=provider.search
+                selected=provider._search
+                if not callable(selected):raise ValueError('provider callback')
             elif mode in ('offline','public') and provider is None:
                 selected=Wikipedia().search if mode=='public' else None
             else:raise ValueError('provider configuration')
@@ -35,9 +36,10 @@ class SearchSession:
     def close(self):
         with self.lock:
             self.epoch+=1;self.cache.clear();self.provider=None;self.closed=True
-    def search(self,*,online,approved_query,external_charge_consent):
+    def search(self,*,online,approved_query,external_charge_consent,expected_epoch=None):
         with self.lock:
             if self.closed:return result('closed')
+            if expected_epoch is not None and expected_epoch!=self.epoch:return result('stale_discarded')
             if online is not True or self.provider is None:
                 return result('offline','We can continue offline. I cannot verify current facts.')
             if self.mode=='user_api' and external_charge_consent is not True:return result('provider_consent_required')
@@ -54,9 +56,11 @@ class SearchSession:
             status='unverified_sources' if sources else 'no_sources'
         except (OSError,ValueError,KeyError,TypeError,AttributeError,RuntimeError,SearchUnavailable):
             sources=[];status='unavailable'
-        finally:
+        except BaseException:
             with self.lock:self.pending.discard(key)
+            raise
         with self.lock:
+            self.pending.discard(key)
             if self.closed or epoch!=self.epoch:return result('stale_discarded')
             if sources:self.cache[q]=(self.clock(),copy.deepcopy(sources))
             return result(status,'These search excerpts are not independently verified.' if sources else 'I could not verify current information.',sources)
@@ -78,7 +82,7 @@ class UnifiedSession:
             known=self.knowledge.route(text,final=True,confirmed=True)
             if known:return dict(route='knowledge',reply=known['reply'],sources=[])
         if mode=='web':
-            return self.search.search(online=online,approved_query=approved_query,external_charge_consent=external_charge_consent)
+            return self.search.search(online=online,approved_query=approved_query,external_charge_consent=external_charge_consent,expected_epoch=epoch)
         # No web excerpts, credentials, or profile facts passed to local model.
         try:reply=self.generate(level,text)
         except (OSError,RuntimeError,ValueError):reply=''
@@ -164,6 +168,17 @@ class Tests(unittest.TestCase):
         try:self.assertTrue(entered.wait(5));self.u.search.close()
         finally:release.set();t.join(5)
         self.assertEqual(out[0]['status'],'stale_discarded')
+    def test_stale_approval_epoch(self):
+        self.configure('first');epoch=self.u.search.epoch
+        self.configure('second')
+        r=self.u.search.search(online=True,approved_query='space exploration',external_charge_consent=True,expected_epoch=epoch)
+        self.assertEqual(r['status'],'stale_discarded')
+        self.assertEqual(self.calls,[]);self.assertEqual(self.u.search.used,0)
+    def test_callback_snapshot(self):
+        p=self.provider('first');self.u.search.configure('user_api',p)
+        p._search=self.provider('changed')._search
+        self.assertEqual(self.ask()['sources'][0]['title'],'first')
+        self.assertEqual(self.calls,[('first','space exploration')])
     def test_unconfirmed(self):
         self.configure();self.assertEqual(self.ask(confirmed=False)['route'],'decline');self.assertEqual(self.calls,[])
 if __name__=='__main__':
