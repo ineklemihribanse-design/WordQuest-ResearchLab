@@ -1,0 +1,46 @@
+name: Joint Speech Preservation Lab V1
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-speech-preservation-v1.yml', 'team1_research/speech_preservation_v1.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  joint-audio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Build Team2 AEC3 and load Team1 runtime
+        run: |
+          set -euo pipefail
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 huggingface_hub==0.36.0 transformers==4.51.3 soundfile==0.13.1 praat-parselmouth==0.4.6 webrtcvad-wheels==2.0.14.post1
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          rustup run stable cargo build --release --manifest-path team2_research/aec3_pilot/Cargo.toml
+          python -m py_compile team1_research/speech_preservation_v1.py
+          PYTHONPATH=.:team1_research python -c 'import speech_preservation_v1'
+      - name: Train and evaluate paired speech preservation at two echo strengths
+        run: |
+          set -euo pipefail
+          python -m unittest -v shared_contract.test_speechlab_lena_v0 team2_research.pronunciation_bridge_v1 team1_research.test_pronunciation_producer_v1 team1_research.test_quality_ingress_v1
+          export AEC3_BIN="$PWD/team2_research/aec3_pilot/target/release/team2-aec3-pilot"
+          test -x "$AEC3_BIN"
+          mkdir -p audit
+          PYTHONPATH=.:team1_research python -u team1_research/speech_preservation_v1.py --work "$RUNNER_TEMP/joint-audio" --cap 12 | tee audit/preservation.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: speech-preservation-aggregate
+          path: audit/preservation.log
+          if-no-files-found: warn
+          retention-days: 14
