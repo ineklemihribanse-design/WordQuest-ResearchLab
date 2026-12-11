@@ -1,0 +1,86 @@
+name: SpeechLab isolated ORT 16KiB compatibility candidates
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-ort-page16k-v1.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ort-page16k-${{ matrix.ort }}
+  cancel-in-progress: false
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        ort: ['1.23.0', '1.29.0']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+      - name: Isolate research sources and remove generated assets
+        env:
+          ORT_VERSION: ${{ matrix.ort }}
+        run: |
+          set -euo pipefail
+          cp -a android-lab "$RUNNER_TEMP/source-only"
+          cd "$RUNNER_TEMP/source-only"
+          rm -rf app/src/main/assets app/build build app/libs
+          mkdir -p app/libs
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('app/build.gradle')
+          s=p.read_text();old="applicationId 'com.wordquest.speechlab.research'"
+          assert s.count(old)==1
+          import os
+          assert s.count('onnxruntime-android:1.20.0')==1
+          p.write_text(s.replace(old,"applicationId 'com.wordquest.speechlab.research.preflight'").replace('onnxruntime-android:1.20.0','onnxruntime-android:'+os.environ['ORT_VERSION']))
+          p=Path('app/src/main/AndroidManifest.xml');s=p.read_text()
+          assert 'SpeechLab &amp; Lena Lab' in s
+          p.write_text(s.replace('SpeechLab &amp; Lena Lab','SpeechLab Device Preflight'))
+          PY
+          curl --fail --location --retry 3 https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.2/sherpa-onnx-static-link-onnxruntime-1.13.2.aar -o app/libs/sherpa-onnx-static.aar
+          echo '9b2a290b8c7f31bd0aba35abb4628e87fe8d0eb71796a98aa12f3acd089ceaed  app/libs/sherpa-onnx-static.aar' | sha256sum -c -
+          python verify_sherpa_aar.py app/libs/sherpa-onnx-static.aar
+      - name: Compile and assemble independent debug APK
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/source-only"
+          gradle --no-daemon --stacktrace :app:assembleDebug
+      - name: Verify actual APK identity, signer, ABI and page alignment
+        run: |
+          set -euo pipefail
+          mkdir -p audit
+          apk="$RUNNER_TEMP/source-only/app/build/outputs/apk/debug/app-debug.apk"
+          bt="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/35.0.0"
+          python -u android-lab/verify_sherpa_aar.py "$RUNNER_TEMP/source-only/app/libs/sherpa-onnx-static.aar" --apk "$apk"
+          python -u release_preflight/audit_source_only_apk.py "$apk" "$bt" | tee audit/apk-audit.log
+          printf '%s\n' "$GITHUB_SHA" > audit/SOURCE_COMMIT.txt
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          d=json.loads(next(x.removeprefix('SOURCE_ONLY_APK ') for x in Path('audit/apk-audit.log').read_text().splitlines() if x.startswith('SOURCE_ONLY_APK ')))
+          assert d['elf_16k_aligned'] and d['zip_16k_aligned'], '16KiB compatibility not met'
+          PY
+          cat audit/apk-audit.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain audit only, not unreviewed distributable binary
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ort-${{ matrix.ort }}-apk-audit
+          path: audit/
+          if-no-files-found: warn
+          retention-days: 14
