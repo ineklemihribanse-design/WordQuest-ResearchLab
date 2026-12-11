@@ -1,0 +1,44 @@
+name: Team1 MSWC real word contrast training
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-mswc-word-contrast.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team1-mswc-word-contrast
+  cancel-in-progress: false
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Verify source and download fixed official CC BY microset
+        run: |
+          set -euo pipefail
+          python -m pip install huggingface_hub==0.36.0 soundfile==0.13.1 numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2
+          python -m py_compile team1_research/mswc_word_contrast.py
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 600 --max-filesize 850000000 https://mswc.mlcommons-storage.org/mswc_microset.tar.gz -o "$RUNNER_TEMP/microset.tar.gz"
+          echo "4b091336f1a22147653c43259ce534ab53c2a21f57a83c9f7a02866e16b40f2e  $RUNNER_TEMP/microset.tar.gz" | sha256sum -c -
+      - name: Train on real lexical contrasts with speaker-disjoint holdouts
+        run: |
+          export ARCHIVE="$RUNNER_TEMP/microset.tar.gz"
+          python -u team1_research/mswc_word_contrast.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mswc-word-contrast-aggregate
+          path: audit/mswc-training.json
+          if-no-files-found: warn
+          retention-days: 14
