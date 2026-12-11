@@ -1,0 +1,63 @@
+name: Team2 unified dialogue and acceptance evidence
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-unified-dialogue-quality.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team2-unified-dialogue-quality
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  HF_HUB_DISABLE_XET: '1'
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+jobs:
+  unified-quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Test unified routing and strict evidence registry
+        run: |
+          set -euo pipefail
+          python -m py_compile team2_research/lena_unified_v1.py team2_research/qualitylab_acceptance_v2.py
+          python -u team2_research/lena_unified_v1.py | tee "$RUNNER_TEMP/unified.jsonl"
+          python -u team2_research/qualitylab_acceptance_v2.py | tee "$RUNNER_TEMP/quality.jsonl"
+          head -n 1 "$RUNNER_TEMP/quality.jsonl" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/unified.jsonl" >> "$GITHUB_STEP_SUMMARY"
+  dialogue:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        size: ['0.6B','1.7B']
+    env:
+      SIZE: ${{ matrix.size }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install matched native inference runtime
+        run: |
+          set -euo pipefail
+          python -m pip install numpy==1.26.4 scipy==1.15.3 huggingface-hub==0.36.0 llama-cpp-python==0.3.16
+          python -m py_compile team2_research/lena_teacher_dialogue_v3.py
+      - name: Evaluate dialogue context and missing-fact abstention
+        run: |
+          set -euo pipefail
+          python -u team2_research/lena_teacher_dialogue_v3.py --size "$SIZE" | tee "$RUNNER_TEMP/dialogue.jsonl"
+          cat "$RUNNER_TEMP/dialogue.jsonl" >> "$GITHUB_STEP_SUMMARY"
