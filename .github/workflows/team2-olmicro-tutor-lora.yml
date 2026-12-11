@@ -1,0 +1,52 @@
+name: Team2 Olmicro two-model lexical tutor LoRA pilot
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-olmicro-tutor-lora.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team2-olmicro-tutor-lora
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  HF_HUB_DISABLE_XET: '1'
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+jobs:
+  adaptation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        key: [olmicro275, olmicro450]
+    env:
+      KEY: ${{ matrix.key }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install pinned official architecture plugin without model repo Python
+        run: |
+          set -euo pipefail
+          python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install transformers==5.15.0 numpy==1.26.4
+          python -m pip install 'olmicro-transformers-plugin @ git+https://github.com/allenai/olmicro.git@7bb974d2687be22a6d3b8f43d82e1c66dab600b9#subdirectory=plugins/transformers_plugin'
+          python -m pip check
+          python -m py_compile team2_research/olmicro_teacher_lora.py team2_research/lena_teacher_lexical_seed_v2.py
+          python -u team2_research/lena_teacher_lexical_seed_v2.py
+      - name: Compare base model and response-only LoRA on heldout words
+        run: |
+          set -euo pipefail
+          python -u team2_research/olmicro_teacher_lora.py --key "$KEY" | tee "$RUNNER_TEMP/olmicro.jsonl"
+      - name: Aggregate only
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/olmicro.jsonl" ]; then cat "$RUNNER_TEMP/olmicro.jsonl" >> "$GITHUB_STEP_SUMMARY"; fi
