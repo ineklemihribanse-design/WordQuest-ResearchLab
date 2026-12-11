@@ -1,0 +1,37 @@
+name: Team2 evidence constrained fact research
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-teacher-fact-evidence-v1.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: team2-teacher-fact-evidence-v1
+  cancel-in-progress: false
+env:
+  HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+  HF_HUB_DISABLE_TELEMETRY: '1'
+  HF_HUB_DISABLE_XET: '1'
+  OMP_NUM_THREADS: '2'
+  OPENBLAS_NUM_THREADS: '1'
+jobs:
+  teacher-quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ['0.6B', '1.7B']
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - run: |
+          set -euo pipefail
+          python -m pip install numpy==1.26.4 scipy==1.15.3 huggingface-hub==0.36.0 llama-cpp-python==0.3.16 cryptography==45.0.7
+          python -u team2_research/teacher_fact_evidence_v1.py --size '${{ matrix.size }}' | tee "$RUNNER_TEMP/dialogue.jsonl"
+          cat "$RUNNER_TEMP/dialogue.jsonl" >> "$GITHUB_STEP_SUMMARY"
