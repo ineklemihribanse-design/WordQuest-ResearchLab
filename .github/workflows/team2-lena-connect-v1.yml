@@ -1,0 +1,70 @@
+name: Team2 Lena Connect research and public search smoke
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team2-lena-connect-v1.yml']
+  workflow_dispatch:
+    inputs:
+      paid_cloudflare_smoke:
+        description: 'Authorize one potentially billed Cloudflare web search'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: team2-lena-connect-v1
+  cancel-in-progress: false
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Validate local fallback consent cache and source handling
+        run: |
+          set -euo pipefail
+          python -m py_compile team2_research/lena_connect_v1.py
+          python -u team2_research/lena_connect_v1.py --mode test | tee "$RUNNER_TEMP/connect.jsonl"
+          cat "$RUNNER_TEMP/connect.jsonl" >> "$GITHUB_STEP_SUMMARY"
+  public-search:
+    needs: contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: One public Wikipedia search, no credentials or learner data
+        run: |
+          set -euo pipefail
+          python -u team2_research/lena_connect_v1.py --mode wikipedia | tee "$RUNNER_TEMP/public.jsonl"
+          cat "$RUNNER_TEMP/public.jsonl" >> "$GITHUB_STEP_SUMMARY"
+  cloudflare:
+    if: github.event_name == 'workflow_dispatch' && inputs.paid_cloudflare_smoke == true
+    needs: contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Explicitly authorized single gateway request
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_WEB_SEARCH_TOKEN: ${{ secrets.CF_WEB_SEARCH_TOKEN }}
+          CF_GATEWAY_ID: ${{ vars.CF_GATEWAY_ID || 'default' }}
+        run: |
+          set -euo pipefail
+          python -u team2_research/lena_connect_v1.py --mode cloudflare | tee "$RUNNER_TEMP/cf.jsonl"
+          cat "$RUNNER_TEMP/cf.jsonl" >> "$GITHUB_STEP_SUMMARY"
