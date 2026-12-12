@@ -1,0 +1,164 @@
+{
+  "candidate": "150a37dfb1472b00c3c5621fc6233c8d83d69857",
+  "branch": "integration/v252-lena-voice-20261212",
+  "production": "d1092b5d2ddc77002a14b6a84f3bb5ee84898ceb",
+  "ahead": 61,
+  "behind": 0,
+  "files": [
+    {
+      "path": "android-current/app/src/main/AndroidManifest.xml",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/AiSession.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/ArenaScreen.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/ConversationAudio.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/ConversationScreen.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/ConversationVoicePolicy.kt",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/HomeScreen.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/LenaIsolatedVoiceTeacherActivity.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/LenaRouteEpoch.kt",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/LiveTeacherScreen.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/MainActivity.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/PracticeHubScreen.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/TeacherCredentialBridgeProvider.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/TeacherVoicePreferencesCodec.kt",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/VocabularyNeonHome.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/WordIpa.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/WordPronunciation.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/WordQuestSettings.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/Wq185FolderManager.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/Wq210LenaRouter.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/WqArenaRouteEpoch.kt",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/WqFolderWordPronunciation.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/WqLenaVoiceDraft.kt",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/WqNavigationHistory.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/WqSpeechLabPractice.kt",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/YdsCenterScreen.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/main/java/wordquest/speech/acousticlab/RecordingGate.java",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/main/java/wordquest/speech/acousticlab/SpeechLabSession.java",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/test/java/com/kelimebulmacasi/a1/ConversationVoicePolicyTest.kt",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/test/java/com/kelimebulmacasi/a1/TeacherVoicePreferencesCodecTest.kt",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/test/java/com/kelimebulmacasi/a1/Wq210LenaRouterTest.kt",
+      "status": "modified"
+    },
+    {
+      "path": "android-current/app/src/test/java/com/kelimebulmacasi/a1/WqArenaRouteEpochTest.kt",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/test/java/com/kelimebulmacasi/a1/WqLenaVoiceDraftTest.kt",
+      "status": "added"
+    },
+    {
+      "path": "android-current/app/src/test/java/com/kelimebulmacasi/a1/WqNavigationHistoryTest.kt",
+      "status": "modified"
+    },
+    {
+      "path": "docs/WORKING_HANDOFF.md",
+      "status": "modified"
+    }
+  ],
+  "scope": "source freeze proposal, not actual frozen branch or approved build",
+  "build_script_commit": "58fa481303ae0125904f15256ec016621d406ccf",
+  "build_script_executed": false,
+  "version_code": 266,
+  "version_name": "1.0.252",
+  "offline_package": "com.kelimebulmacasi.a1.practice.fresh",
+  "release_approved": false,
+  "blocking": [
+    "Application team A4/A5 final acceptance and freeze acknowledgment",
+    "Explicit owner-authorized Android build; no Gradle/SDK or physical device access here",
+    "Confirm both actual installed package IDs/version codes/signers; new authorized version",
+    "Real signed APK + same-signer in-place upgrade and phone/tablet scenarios",
+    "Five genuine WQD1-gzip reconstruction tests and redacted evidence",
+    "Explicit publication approval"
+  ]
+}
