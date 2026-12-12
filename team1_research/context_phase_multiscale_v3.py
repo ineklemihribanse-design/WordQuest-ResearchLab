@@ -108,7 +108,8 @@ class ContextV3(nn.Module):
             local=self.local(h.transpose(1,2)).transpose(1,2).masked_fill(mask[...,None],0.)
             # Restrict attention to +/- 6 phones, retaining distant evidence through BiGRU.
             ix=torch.arange(L,device=x.device);near=(ix[:,None]-ix[None,:]).abs()>6
-            a,_=self.attn(h,h,h,key_padding_mask=mask,attn_mask=near,need_weights=False)
+            blocked=near[None,:,:].expand(B,-1,-1)&~mask[:,:,None]
+            a,_=self.attn(h,h,h,key_padding_mask=mask,attn_mask=blocked.repeat_interleave(4,dim=0),need_weights=False)
             a=torch.nan_to_num(a).masked_fill(mask[...,None],0.)
             q=self.norm(q+self.mix(torch.cat((local,a),-1)))
         return self.control.vote(q)
@@ -159,6 +160,7 @@ def smoke():
         L=base_loss(z[g&v],y[g&v]);L.backward();assert torch.isfinite(L) and model.control.ctx.weight_ih_l0.grad is not None
         if mode!="matched_bigru":assert model.phase_gru.weight_ih_l0.grad is not None
         if mode=="multiscale":assert model.attn.in_proj_weight.grad is not None
+        assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
         model.eval()
         with torch.inference_mode():
             z1=model(x,e,v,length)[0,:2]
