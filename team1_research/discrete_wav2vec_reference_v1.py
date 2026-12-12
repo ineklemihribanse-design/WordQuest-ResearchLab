@@ -106,16 +106,17 @@ def train(rows):
         z=np.stack([token_stats(a,rs[i][1],cond,glob) for a,i in zip(c,ix)])
         return ix,q,z,np.stack([r[2] for r in rs])
     parts={k:arrays(k) for k in ("fit","cal","dev")}
-    fi,b,z,y=parts["fit"]
+    fi,fit_base,fit_discrete,fit_votes=parts["fit"]
     for arm in ("hubert_pooled","discrete_only","joint"):
         def features(b,z):
             return b if arm=="hubert_pooled" else np.c_[b[:,:39],z] if arm=="discrete_only" else np.c_[b,z]
         m=HistGradientBoostingClassifier(max_iter=120,max_leaf_nodes=15,l2_regularization=5,random_state=762)
-        target=np.rint(y[fi,0]*5)/5;X=features(b,z);n=len(fi)
+        target=np.rint(fit_votes[fi,0]*5)/5;X=features(fit_base,fit_discrete);n=len(fi)
+        assert len(X)==len(target)==n
         m.fit(np.r_[X,X],np.r_[np.ones(n),np.zeros(n)],sample_weight=np.r_[target,1-target])
         scores={};labels={}
         for k in ("cal","dev"):
-            ix,b,z,y=parts[k];q=np.full(len(y),-np.inf);q[ix]=m.predict_proba(features(b,z))[:,1];scores[k]=q;labels[k]=y
+            ix,eval_base,eval_discrete,eval_votes=parts[k];q=np.full(len(eval_votes),-np.inf);q[ix]=m.predict_proba(features(eval_base,eval_discrete))[:,1];scores[k]=q;labels[k]=eval_votes
         strict,front=choose(labels["cal"],scores["cal"])
         for name,t in (("strict",strict),("frontier",front)):
             for k in ("cal","dev"):
@@ -131,6 +132,25 @@ class Tests(unittest.TestCase):
         p,g=reference_prob([[0,0,1],[2,2,2]],[1,2],3)
         self.assertTrue(np.allclose(p.sum(1),1));self.assertGreater(p[1,0],p[1,2])
         self.assertEqual(token_stats([0,1],1,p,g).shape,(7,))
+    def test_all_arms_unequal_partitions(self):
+        import contextlib,io
+        rng=np.random.default_rng(762);rows={}
+        for part,speakers,n in (("fit",24,24),("cal",4,23),("dev",5,21)):
+            rs=[]
+            for sp in range(speakers):
+                for i in range(n):
+                    y=np.array([.6,.2,.2] if i%6==0 else [0,0,1],dtype="f")
+                    e=i%39
+                    base=np.r_[np.eye(39)[e],rng.normal(size=41)]
+                    frame=rng.normal(size=(8,48)).astype("f")
+                    rs.append((part+str(sp),e,y,(base,frame)))
+            rows[part]=rs
+        buf=io.StringIO()
+        with contextlib.redirect_stdout(buf):train(rows)
+        reports=[json.loads(line.split(" ",1)[1]) for line in buf.getvalue().splitlines() if line.startswith("DISCRETE_RESULT ")]
+        self.assertEqual(len(reports),12)
+        self.assertEqual({r["arm"] for r in reports},{"hubert_pooled","discrete_only","joint"})
+        for r in reports:self.assertEqual(r["metrics"]["slots"],len(rows[r["split"]]))
     def test_invalid(self):
         with self.assertRaises(ValueError):sample_frames(np.zeros((3,2)),[0,-1,1])
 
