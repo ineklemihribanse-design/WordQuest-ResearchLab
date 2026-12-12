@@ -1,0 +1,236 @@
+{
+  "source_commit": "9354b675b02253d452a91cad9f9b6991babeceba",
+  "source_blob": "db8b8f825e3bae2c23fa1ad7588f403d50879f05",
+  "model_family": "Kokoro",
+  "count": 28,
+  "voice_model_revision": "f7b96bb6bef5c5da4d3aa4f4e0498fbbf62dc78b",
+  "voice_blob_sha256": "1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29",
+  "voices": [
+    {
+      "index": 0,
+      "sid": 6,
+      "name": "Nicole",
+      "accent": "US",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 1,
+      "sid": 21,
+      "name": "Emma",
+      "accent": "UK",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 2,
+      "sid": 0,
+      "name": "Alloy",
+      "accent": "US",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 3,
+      "sid": 1,
+      "name": "Aoede",
+      "accent": "US",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 4,
+      "sid": 2,
+      "name": "Bella",
+      "accent": "US",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 5,
+      "sid": 3,
+      "name": "Heart",
+      "accent": "US",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 6,
+      "sid": 4,
+      "name": "Jessica",
+      "accent": "US",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 7,
+      "sid": 5,
+      "name": "Kore",
+      "accent": "US",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 8,
+      "sid": 7,
+      "name": "Nova",
+      "accent": "US",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 9,
+      "sid": 8,
+      "name": "River",
+      "accent": "US",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 10,
+      "sid": 9,
+      "name": "Sarah",
+      "accent": "US",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 11,
+      "sid": 10,
+      "name": "Sky",
+      "accent": "US",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 12,
+      "sid": 11,
+      "name": "Adam",
+      "accent": "US",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 13,
+      "sid": 12,
+      "name": "Echo",
+      "accent": "US",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 14,
+      "sid": 13,
+      "name": "Eric",
+      "accent": "US",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 15,
+      "sid": 14,
+      "name": "Fenrir",
+      "accent": "US",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 16,
+      "sid": 15,
+      "name": "Liam",
+      "accent": "US",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 17,
+      "sid": 16,
+      "name": "Michael",
+      "accent": "US",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 18,
+      "sid": 17,
+      "name": "Onyx",
+      "accent": "US",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 19,
+      "sid": 18,
+      "name": "Puck",
+      "accent": "US",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 20,
+      "sid": 19,
+      "name": "Santa",
+      "accent": "US",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 21,
+      "sid": 20,
+      "name": "Alice",
+      "accent": "UK",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 22,
+      "sid": 22,
+      "name": "Isabella",
+      "accent": "UK",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 23,
+      "sid": 23,
+      "name": "Lily",
+      "accent": "UK",
+      "gender_label": "female",
+      "runtime_verified": false
+    },
+    {
+      "index": 24,
+      "sid": 24,
+      "name": "Daniel",
+      "accent": "UK",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 25,
+      "sid": 25,
+      "name": "Fable",
+      "accent": "UK",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 26,
+      "sid": 26,
+      "name": "George",
+      "accent": "UK",
+      "gender_label": "male",
+      "runtime_verified": false
+    },
+    {
+      "index": 27,
+      "sid": 27,
+      "name": "Lewis",
+      "accent": "UK",
+      "gender_label": "male",
+      "runtime_verified": false
+    }
+  ],
+  "notes": "Exact stable indices from existing SpeechLab source, not independent confirmation of upstream speaker identities. Preserve legacy Nicole=0 Emma=1; verify all 28 speakers against actual native engine and listen before release.",
+  "release_approved": false
+}
