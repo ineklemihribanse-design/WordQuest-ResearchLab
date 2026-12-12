@@ -1,0 +1,184 @@
+{
+  "candidate": "e2a5da006b42f04c0485e4cc046096c224e2201f",
+  "manifest_blob": "d1183be623e3e95d5a4286b200c39f45339eec41",
+  "ipa_blob": "6f8a5f77e03021df7b28a912a87cdf5d67a1ccf1",
+  "audio_words": 9023,
+  "ipa_words": 9023,
+  "missing_ipa": 0,
+  "missing_audio_manifest": 0,
+  "invalid_ids": 0,
+  "unique_ids": 9023,
+  "invalid_ipa": 0,
+  "non_normalized": 0,
+  "distinct_accent_transcription": 4870,
+  "legacy_turkish_entries": 5,
+  "declared_profiles": {
+    "en-us": "eSpeak en-us",
+    "en-gb": "eSpeak en-gb"
+  },
+  "declared_clips_per_region": 9023,
+  "sampled": [
+    {
+      "word": "water",
+      "ipa_us": "ˈwɔːɾɚ",
+      "ipa_uk": "ˈwɔːtə",
+      "distinct_blob": true,
+      "clips": [
+        {
+          "region": "en-us",
+          "blob": "46da5dee253bdea4f48aedefe6ccc32ac5969282",
+          "encoded_chars": 9292,
+          "ogg_magic": true
+        },
+        {
+          "region": "en-gb",
+          "blob": "745e8e4c833c83a3bbf8840ba3096ad609133b59",
+          "encoded_chars": 9200,
+          "ogg_magic": true
+        }
+      ]
+    },
+    {
+      "word": "schedule",
+      "ipa_us": "ˈskɛdʒuːl",
+      "ipa_uk": "ˈʃɛdjuːl",
+      "distinct_blob": true,
+      "clips": [
+        {
+          "region": "en-us",
+          "blob": "06b00e5dd5bc2b5a3589273757cfe9c54795ef32",
+          "encoded_chars": 11452,
+          "ogg_magic": true
+        },
+        {
+          "region": "en-gb",
+          "blob": "abf0ee7e31397e8d7f11d22d428d5814058cef72",
+          "encoded_chars": 10428,
+          "ogg_magic": true
+        }
+      ]
+    },
+    {
+      "word": "ship",
+      "ipa_us": "ʃˈɪp",
+      "ipa_uk": "ʃˈɪp",
+      "distinct_blob": true,
+      "clips": [
+        {
+          "region": "en-us",
+          "blob": "9ca49367bff61c9c83d3945e242a4fd6557564ae",
+          "encoded_chars": 8620,
+          "ogg_magic": true
+        },
+        {
+          "region": "en-gb",
+          "blob": "aca1c39466e792d595733a2682b2513b6a631c37",
+          "encoded_chars": 8312,
+          "ogg_magic": true
+        }
+      ]
+    },
+    {
+      "word": "sheep",
+      "ipa_us": "ʃˈiːp",
+      "ipa_uk": "ʃˈiːp",
+      "distinct_blob": true,
+      "clips": [
+        {
+          "region": "en-us",
+          "blob": "6045ed3b3bc4cbd35904bd86efbf6aef8a7cf432",
+          "encoded_chars": 8748,
+          "ogg_magic": true
+        },
+        {
+          "region": "en-gb",
+          "blob": "a04739aae815985a271a3bd695ed48218f84cbb5",
+          "encoded_chars": 8596,
+          "ogg_magic": true
+        }
+      ]
+    },
+    {
+      "word": "three",
+      "ipa_us": "θɹˈiː",
+      "ipa_uk": "θɹˈiː",
+      "distinct_blob": true,
+      "clips": [
+        {
+          "region": "en-us",
+          "blob": "25204e1c2be29e8421158844c4e393e6b9d4f0e6",
+          "encoded_chars": 8464,
+          "ogg_magic": true
+        },
+        {
+          "region": "en-gb",
+          "blob": "49ac9240ee9301d3b1046e23cd273615c479b40f",
+          "encoded_chars": 8172,
+          "ogg_magic": true
+        }
+      ]
+    },
+    {
+      "word": "tree",
+      "ipa_us": "tɹˈiː",
+      "ipa_uk": "tɹˈiː",
+      "distinct_blob": true,
+      "clips": [
+        {
+          "region": "en-us",
+          "blob": "c295def429fe0fa32ae596b57045ea705b5e412a",
+          "encoded_chars": 8716,
+          "ogg_magic": true
+        },
+        {
+          "region": "en-gb",
+          "blob": "9e477aa303d318075902c565cc7c77d770c26fd2",
+          "encoded_chars": 8448,
+          "ogg_magic": true
+        }
+      ]
+    },
+    {
+      "word": "bad",
+      "ipa_us": "bˈæd",
+      "ipa_uk": "bˈad",
+      "distinct_blob": true,
+      "clips": [
+        {
+          "region": "en-us",
+          "blob": "bb72604b68044744a211582a1e7a0a43fdb42f33",
+          "encoded_chars": 8680,
+          "ogg_magic": true
+        },
+        {
+          "region": "en-gb",
+          "blob": "441ecfd8efef3b21fd3bf76aacfb4a7c4c9236cf",
+          "encoded_chars": 7836,
+          "ogg_magic": true
+        }
+      ]
+    },
+    {
+      "word": "bed",
+      "ipa_us": "bˈɛd",
+      "ipa_uk": "bˈɛd",
+      "distinct_blob": true,
+      "clips": [
+        {
+          "region": "en-us",
+          "blob": "ce4dd0681ae943c89c0057fad74d93b39ef38353",
+          "encoded_chars": 8488,
+          "ogg_magic": true
+        },
+        {
+          "region": "en-gb",
+          "blob": "edd40c8d50141101c3456dff6586e23e0eec1450",
+          "encoded_chars": 8592,
+          "ogg_magic": true
+        }
+      ]
+    }
+  ],
+  "scope": "Direct GitHub source inspection, not compiled APK, acoustic validity, decoded OGG playback, or independent device acceptance. Only sampled files checked; no raw audio copied.",
+  "release_approved": false
+}
