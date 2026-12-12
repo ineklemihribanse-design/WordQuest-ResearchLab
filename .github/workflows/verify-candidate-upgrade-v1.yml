@@ -1,0 +1,20 @@
+name: Verify signed candidate upgrade policy
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-candidate-upgrade-v1.yml', 'release_preflight/verify_candidate_upgrade_v1.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  policy-selftest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          python3 release_preflight/verify_apk_pronunciation_assets_v1.py --selftest
+          python3 release_preflight/verify_candidate_upgrade_v1.py --selftest
