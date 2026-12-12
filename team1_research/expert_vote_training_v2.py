@@ -203,6 +203,8 @@ def choose(y,q):
         j=max(v,key=lambda i:(tp[i],tp[i]/n[i]));return float(q[ix[end[j]]])
     return pick(strict),pick(front)
 def train(rows,device,epochs):
+    from diagnosis_tail_rank_v1 import mine, objective
+    def error_logit(z):return z[:,0]-torch.logsumexp(z[:,1:],dim=1)
     parts={}
     for k,rs in rows.items():
         valid=np.array([r[4] is not None for r in rs]);ix=np.flatnonzero(valid)
@@ -212,10 +214,15 @@ def train(rows,device,epochs):
     def tensor(x):return torch.from_numpy(np.clip((x-mu)/sd,-12,12).astype("f")).to(device)
     xx=tensor(fx);votes=torch.from_numpy(fy[fi]).to(device);avg=torch.from_numpy(fa[fi].astype("f")).to(device)
     reports=[]
-    for arm in ("average_hard","five_vote_soft","five_vote_tail"):
+    for arm in ("average_hard","five_vote_soft","five_vote_tail","global_hard_negative_rank"):
         torch.manual_seed(762);model=Head(xx.shape[1]).to(device);opt=torch.optim.AdamW(model.parameters(),lr=.001,weight_decay=.02)
         target=votes if arm!="average_hard" else F.one_hot(torch.where(avg<.5,0,torch.where(avg<2,1,2)).long(),3).float()
         for ep in range(epochs):
+            if arm=='global_hard_negative_rank':
+                model.eval()
+                with torch.inference_mode():
+                    fit_logits=torch.cat([error_logit(model(z)) for z in xx.split(512)])
+                hard_ids=mine(fit_logits,votes)
             model.train();total=0.
             for batch in torch.randperm(len(xx),device=device).split(512):
                 logits=model(xx[batch]);y=target[batch];loss=-(y*logits.log_softmax(-1)).sum(-1)
@@ -224,6 +231,10 @@ def train(rows,device,epochs):
                     p=logits.softmax(-1)[:,0];clean=y[:,0]==0;err=y[:,0]>=.6
                     if clean.any():L=L+.5*p[clean].topk(max(1,int(clean.sum().item()*.05))).values.mean()
                     if err.any() and clean.any():L=L+.3*F.softplus(p[clean].topk(max(1,int(clean.sum().item()*.05))).values[None,:]-p[err][:,None]+.2).mean()
+                if arm=="global_hard_negative_rank":
+                    hard_batch=hard_ids[torch.randperm(len(hard_ids),device=device)[:64]]
+                    hard=error_logit(model(xx[hard_batch])) if len(hard_batch) else None
+                    L=objective(error_logit(logits),votes[batch],hard)
                 opt.zero_grad(set_to_none=True);L.backward();opt.step();total+=float(L.detach())*len(batch)
             if ep in (0,epochs-1) or (ep+1)%5==0:emit("EXPERT_EPOCH",arm=arm,epoch=ep+1,epochs=epochs,loss=total/len(xx),device=str(device))
         model.eval();pred={}
