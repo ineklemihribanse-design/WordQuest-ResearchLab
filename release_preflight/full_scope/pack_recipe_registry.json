@@ -1,0 +1,54 @@
+{
+  "source_commit": "e230714c6df2764b17f8311593cfdcb213668959",
+  "assets": {
+    "baseline": {
+      "recipe": "android-lab/prepare_model.py",
+      "blob": "53d06f347ba1b7702bd72c35ed6bfadcbe3754fe",
+      "output": "android-lab/app/src/main/assets/baseline",
+      "release_approved": false
+    },
+    "silero": {
+      "recipe": "android-lab/prepare_vad.py",
+      "blob": "7c08955d92e6c6763873cec5e1addf928d6bd600",
+      "output": "android-lab/app/src/main/assets/silero",
+      "release_approved": false
+    },
+    "smartturn": {
+      "recipe": "android-lab/prepare_turn.py",
+      "blob": "18e4373c792d5bdd5064477eacb3011382da90db",
+      "output": "android-lab/app/src/main/assets/smartturn",
+      "release_approved": false
+    },
+    "dnsmos": {
+      "recipe": "android-lab/prepare_quality.py",
+      "blob": "99d85d451faac2c7cce23bf0f639f70420a67f43",
+      "output": "android-lab/app/src/main/assets/dnsmos",
+      "release_approved": false
+    },
+    "lena": {
+      "recipe": "android-lab/prepare_lena.py",
+      "blob": "51324b7e9e9b932d6764b8568515fe1d91578da6",
+      "output": "android-lab/app/src/main/assets/lena",
+      "release_approved": false
+    },
+    "moonshine": {
+      "recipe": "android-lab/prepare_moonshine.py",
+      "blob": "0b52c89ed0a89624c6b0de08798a2ec7f93af1f3",
+      "output": "android-lab/app/src/main/assets/moonshine",
+      "release_approved": false
+    },
+    "stress-mobile": {
+      "recipe": "android-lab/prepare_stress_mobile.py",
+      "blob": "668e27806fbf9c1fe619ca341b9fe919ec8d9226",
+      "output": "android-lab/app/src/main/assets/stress-mobile",
+      "release_approved": false
+    },
+    "language-mobile": {
+      "recipe": "android-lab/prepare_language_mobile.py",
+      "blob": "42f3a1f349aa006552805cb06618e67ca51ef0e4",
+      "output": "android-lab/app/src/main/assets/language-mobile",
+      "release_approved": false
+    }
+  },
+  "notes": "Actual checked Git source recipes; not model bytes. Separate research checkout and Python environment required. No production APK or redistribution."
+}
