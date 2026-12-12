@@ -1,0 +1,88 @@
+{
+  "user_scope": "ALL engines, voice packs and features developed by both teams; no silent omissions. Full-feature scope supersedes model-free release target. Existing private QA candidate may be tested but is not the full release.",
+  "observed_source": "815459aaf6dd8e412ce3163ba4e1d6b2ae1a81b8",
+  "team_reported_version_candidate": "ce12f6a2b509b23deb16e1659c6a67216808bb55",
+  "matrix": "research/full-feature-release-20261212:release_preflight/FULL_FEATURE_RELEASE_MATRIX_V1.json",
+  "model_packs": [
+    {
+      "name": "HuBERT phoneme",
+      "recipe": "android-lab/prepare_model.py",
+      "evidence": "research roundtrip only",
+      "in_main_candidate": false,
+      "android_runtime_accepted": false,
+      "redistribution_approved": false
+    },
+    {
+      "name": "Silero VAD",
+      "recipe": "android-lab/prepare_vad.py",
+      "evidence": "research roundtrip only",
+      "in_main_candidate": false,
+      "android_runtime_accepted": false,
+      "redistribution_approved": false
+    },
+    {
+      "name": "Smart Turn",
+      "recipe": "android-lab/prepare_turn.py",
+      "evidence": "research roundtrip only",
+      "in_main_candidate": false,
+      "android_runtime_accepted": false,
+      "redistribution_approved": false
+    },
+    {
+      "name": "DNSMOS",
+      "recipe": "android-lab/prepare_quality.py",
+      "evidence": "research roundtrip only; rights unresolved",
+      "in_main_candidate": false,
+      "android_runtime_accepted": false,
+      "redistribution_approved": false
+    },
+    {
+      "name": "Kokoro US/UK",
+      "recipe": "android-lab/prepare_lena.py",
+      "evidence": "research roundtrip only; voice/lexicon rights and Android runtime review",
+      "in_main_candidate": false,
+      "android_runtime_accepted": false,
+      "redistribution_approved": false
+    },
+    {
+      "name": "Moonshine ASR",
+      "recipe": "android-lab/prepare_moonshine.py",
+      "evidence": "research roundtrip only",
+      "in_main_candidate": false,
+      "android_runtime_accepted": false,
+      "redistribution_approved": false
+    },
+    {
+      "name": "StressLab trained",
+      "recipe": "release_preflight/portable_trained_pack_v1.py --asset stress-mobile",
+      "evidence": "aggregate report only, reproduce weights",
+      "in_main_candidate": false,
+      "android_runtime_accepted": false,
+      "redistribution_approved": false
+    },
+    {
+      "name": "Language/intent trained",
+      "recipe": "release_preflight/portable_trained_pack_v1.py --asset language-mobile",
+      "evidence": "aggregate report only, reproduce weights",
+      "in_main_candidate": false,
+      "android_runtime_accepted": false,
+      "redistribution_approved": false
+    }
+  ],
+  "additional_inventory_required": [
+    "Whisper and existing SpeechLab native ORT/Sherpa bridges",
+    "39 phoneme heads, AlignmentLab, AcousticLab, ContextLab V1-V4, FusionLab, DecisionLab, SUB/DEL/INS exact edit",
+    "StressIntonation, Fluency, AudioLab",
+    "LiveLab, UnderstandLab, TeacherLab, VoiceLab, local conversational/retrieval models",
+    "All existing WordQuest app modules and offline 9023 x 2 word recordings"
+  ],
+  "acceptance": [
+    "Pin source/model/voice revisions and checksums; locate actual retrievable bytes or reproducible lawful build recipes, not just logs.",
+    "Review each model and voice/data redistribution license. No release of restricted or unverified weights; substitute licensed equivalents only after explicit disclosure.",
+    "Integrate actual native runtime, ABI and private model-pack installation, status and offline fallback; no unbounded simultaneous RAM use; optional verified local packs allowed per prior matrix, not feature omissions.",
+    "Wire every engine to real app entry point with explicit experimental/uncertain status; never show unvalidated exact errors as fact. Preserve current working app behavior.",
+    "Independent per-engine inference and integrated device tests; build actual APK, verify package/signer and data upgrade, five real delta checks, owner publication approval."
+  ],
+  "release_approved": false,
+  "apk_built": false
+}
