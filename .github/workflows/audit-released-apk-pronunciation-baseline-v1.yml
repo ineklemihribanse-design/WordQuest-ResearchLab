@@ -1,0 +1,73 @@
+name: Read-only released APK pronunciation baseline
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-released-apk-pronunciation-baseline-v1.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  published-baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Retrieve exact existing public release; no build or publication
+        run: |
+          set -euo pipefail
+          mkdir -p audit
+          python3 - <<'PY'
+          import json,hashlib,os,urllib.request,urllib.parse
+          from pathlib import Path
+          repo="ineklemihribanse-design/WordQuestAI-Updates"
+          tag="v1.0.252"
+          url="https://api.github.com/repos/"+repo+"/releases/tags/"+tag
+          req=urllib.request.Request(url,headers={"Accept":"application/vnd.github+json","User-Agent":"WordQuest-read-only-release-audit"})
+          with urllib.request.urlopen(req,timeout=45) as r:
+              raw=r.read(4_000_001);assert len(raw)<=4_000_000
+          meta=json.loads(raw);assert meta["tag_name"]==tag and not meta["draft"]
+          assets=[a for a in meta["assets"] if a["name"].lower().endswith(".apk") and a["size"]==394981808]
+          assert len(assets)==1,"published baseline asset missing or ambiguous"
+          a=assets[0];url=a["browser_download_url"];u=urllib.parse.urlparse(url)
+          assert u.scheme=="https" and u.netloc=="github.com" and u.path.startswith("/"+repo+"/releases/download/"+tag+"/")
+          path=Path(os.environ["RUNNER_TEMP"])/"baseline.apk";h=hashlib.sha256();n=0
+          with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"WordQuest-read-only-release-audit"}),timeout=90) as r,path.open("wb") as f:
+              while True:
+                  b=r.read(1024*1024)
+                  if not b:break
+                  n+=len(b);assert n<=a["size"];h.update(b);f.write(b)
+          assert n==a["size"]
+          digest=a.get("digest")
+          if digest:assert digest=="sha256:"+h.hexdigest()
+          result=dict(tag=tag,asset=a["name"],bytes=n,sha256=h.hexdigest(),publisher_digest_verified=bool(digest),scope="published baseline only; not the new candidate")
+          Path("audit/source.json").write_text(json.dumps(result,indent=2));print("BASELINE_APK_SOURCE",json.dumps(result))
+          PY
+      - name: Inspect all existing pronunciation assets
+        run: |
+          set -euo pipefail
+          python3 release_preflight/verify_apk_pronunciation_assets_v1.py --selftest
+          python3 release_preflight/verify_apk_pronunciation_assets_v1.py --apk "$RUNNER_TEMP/baseline.apk" | tee audit/pronunciation.json
+      - name: Verify existing package signature and version
+        run: |
+          set -euo pipefail
+          root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$root"
+          signer=$(find "$root/build-tools" -type f -name apksigner | sort -V | tail -1)
+          test -n "$signer"
+          "$signer" verify --verbose --print-certs "$RUNNER_TEMP/baseline.apk" | tee audit/signature.txt
+          aapt=$(find "$root/build-tools" -type f -name aapt | sort -V | tail -1)
+          test -n "$aapt"
+          "$aapt" dump badging "$RUNNER_TEMP/baseline.apk" | head -1 > audit/package.txt
+          cat audit/package.txt
+          grep -F "name='com.kelimebulmacasi.a1.practice.fresh'" audit/package.txt
+          grep -F "versionCode='266'" audit/package.txt
+          grep -F "versionName='1.0.252'" audit/package.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: published-pronunciation-baseline-audit
+          path: audit/
+          if-no-files-found: warn
+          retention-days: 14
