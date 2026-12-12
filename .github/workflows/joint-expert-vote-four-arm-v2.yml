@@ -5,9 +5,6 @@ on:
     paths: ['.github/workflows/joint-expert-vote-four-arm-v2.yml']
 permissions:
   contents: read
-concurrency:
-  group: team1-kaggle-gpu-bridge
-  cancel-in-progress: false
 jobs:
   preflight:
     runs-on: ubuntu-24.04
@@ -27,10 +24,15 @@ jobs:
         run: |
           set -euo pipefail
           python team1_research/diagnosis_tail_rank_v1.py
+          test "$(git hash-object team1_research/test_expert_vote_acceptance_audit_v1.py)" = 44edd20554f2412bf5549998857faed9f2ee4747
+          test "$(git hash-object team1_research/expert_vote_acceptance_audit_v1.py)" = 1018c9928340fa9b158ecd99e530664eec48b167
           python team1_research/test_expert_vote_acceptance_audit_v1.py
           python team1_research/test_expert_vote_four_arm_smoke.py
   bridge:
     needs: preflight
+    concurrency:
+      group: team1-kaggle-gpu-bridge
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 210
     steps:
