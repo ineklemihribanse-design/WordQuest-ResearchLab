@@ -1,0 +1,264 @@
+{
+  "source_commit": "9354b675b02253d452a91cad9f9b6991babeceba",
+  "run_id": 47371708587,
+  "job_id": 145176024120,
+  "scope": "Historical successful standalone CPU smoke and APK byte audit, not full app or device",
+  "private_draft_url": "https://github.com/ineklemihribanse-design/WordQuestAI/releases/tag/untagged-2655ec7f96f4676020a8",
+  "apk_name": "SpeechLab-Lena-1.7-ALL-VOICES-TEST.apk",
+  "apk_bytes": 592771319,
+  "package": "wordquest.speech.acousticlab.voices",
+  "signer_sha256": "3ffb1d6e1831282fd215c7de1a674444f43c2eddbe99af337234aa6d405003e9",
+  "model_manifest_count": 361,
+  "model_manifest_bytes": 384088732,
+  "model_bytes": 325560556,
+  "model_sha256": "b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11",
+  "q4_bytes": 175116796,
+  "q4_sha256": "f151e16df4b8fa10650c03eb8908a3a0dddc8936171be23adce72f5ef059fb0e",
+  "runtime": {
+    "sherpa_version": "2.0.3",
+    "sherpa_aar_sha256": "4c766e2e74c9d33d595338c21fe3b305c73ba45d47e96a235675c33142a2ec50",
+    "sherpa_original_ort_symbol": "OrtGetApiBase@@VERS_1.28.2",
+    "java_ort_version": "1.22.0",
+    "abi": "arm64-v8a",
+    "notes": "Historical workflow renamed Sherpa native ORT SONAME and JNI dependency. Original AAR digest recorded; patched AAR and actual native file hashes not yet recovered. 16KB and other ABI not proven."
+  },
+  "voices": [
+    {
+      "id": 0,
+      "name": "Alloy",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.54625,
+      "rtf": 1.109035338399353
+    },
+    {
+      "id": 1,
+      "name": "Aoede",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.1342083333333333,
+      "rtf": 1.1670880437897162
+    },
+    {
+      "id": 2,
+      "name": "Bella",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.0237083333333334,
+      "rtf": 1.325411179942199
+    },
+    {
+      "id": 3,
+      "name": "Heart",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.0495416666666666,
+      "rtf": 1.2147944521815117
+    },
+    {
+      "id": 4,
+      "name": "Jessica",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.3075416666666666,
+      "rtf": 1.036679259679423
+    },
+    {
+      "id": 5,
+      "name": "Kore",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.0721666666666667,
+      "rtf": 1.1989546802424973
+    },
+    {
+      "id": 6,
+      "name": "Nicole",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.4085416666666666,
+      "rtf": 1.167210982754034
+    },
+    {
+      "id": 7,
+      "name": "Nova",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.561,
+      "rtf": 1.101877482383092
+    },
+    {
+      "id": 8,
+      "name": "River",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.41125,
+      "rtf": 1.039920307528789
+    },
+    {
+      "id": 9,
+      "name": "Sarah",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.1167083333333334,
+      "rtf": 1.378590126935556
+    },
+    {
+      "id": 10,
+      "name": "Sky",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.3719166666666667,
+      "rtf": 1.109432625888354
+    },
+    {
+      "id": 11,
+      "name": "Adam",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.2125833333333333,
+      "rtf": 1.1906110156002994
+    },
+    {
+      "id": 12,
+      "name": "Echo",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.6075833333333334,
+      "rtf": 1.056836278886533
+    },
+    {
+      "id": 13,
+      "name": "Eric",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.1709583333333333,
+      "rtf": 1.080007323915594
+    },
+    {
+      "id": 14,
+      "name": "Fenrir",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.04425,
+      "rtf": 1.1754922892027873
+    },
+    {
+      "id": 15,
+      "name": "Liam",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.4387083333333333,
+      "rtf": 1.0202884066147329
+    },
+    {
+      "id": 16,
+      "name": "Michael",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.2680416666666667,
+      "rtf": 1.196309715900512
+    },
+    {
+      "id": 17,
+      "name": "Onyx",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.3410416666666667,
+      "rtf": 1.105171338698151
+    },
+    {
+      "id": 18,
+      "name": "Puck",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.0541666666666667,
+      "rtf": 1.2199004196047545
+    },
+    {
+      "id": 19,
+      "name": "Santa",
+      "accent": "US",
+      "ok": true,
+      "seconds": 1.2889583333333334,
+      "rtf": 0.9667205128172036
+    },
+    {
+      "id": 20,
+      "name": "Alice",
+      "accent": "UK",
+      "ok": true,
+      "seconds": 1.6032083333333333,
+      "rtf": 0.9872411969748082
+    },
+    {
+      "id": 21,
+      "name": "Emma",
+      "accent": "UK",
+      "ok": true,
+      "seconds": 1.366875,
+      "rtf": 1.1578500118884283
+    },
+    {
+      "id": 22,
+      "name": "Isabella",
+      "accent": "UK",
+      "ok": true,
+      "seconds": 1.39875,
+      "rtf": 1.1063137193923183
+    },
+    {
+      "id": 23,
+      "name": "Lily",
+      "accent": "UK",
+      "ok": true,
+      "seconds": 1.778125,
+      "rtf": 0.9534624826713527
+    },
+    {
+      "id": 24,
+      "name": "Daniel",
+      "accent": "UK",
+      "ok": true,
+      "seconds": 1.4938333333333333,
+      "rtf": 0.9994173403994209
+    },
+    {
+      "id": 25,
+      "name": "Fable",
+      "accent": "UK",
+      "ok": true,
+      "seconds": 1.6319583333333334,
+      "rtf": 0.9036928963668414
+    },
+    {
+      "id": 26,
+      "name": "George",
+      "accent": "UK",
+      "ok": true,
+      "seconds": 1.5280833333333332,
+      "rtf": 1.0360213192997816
+    },
+    {
+      "id": 27,
+      "name": "Lewis",
+      "accent": "UK",
+      "ok": true,
+      "seconds": 1.3329583333333332,
+      "rtf": 1.1852415154262106
+    }
+  ],
+  "rights": {
+    "kokoro": "Upstream model Apache-2.0 https://huggingface.co/hexgrad/Kokoro-82M; exact repack and all included files require review.",
+    "sherpa": "Upstream Apache-2.0 https://github.com/k2-fsa/sherpa-onnx",
+    "espeak": "GPL-3.0-or-later https://github.com/espeak-ng/espeak-ng ; review exact bundled source/data and linkage/redistribution obligations before release.",
+    "q4": "Unresolved exact weight/data license. No release approval.",
+    "pinned_model_page_access": "Public exact revision pages inaccessible in current web check; do not assume full redistribution rights."
+  },
+  "limitations": [
+    "Historical model manifest full lines not present in CI logs; retrieve actual trusted APK from private draft plus SHA256.txt, verify signer and hash independently, extract manifest and payloads with audited procedure.",
+    "28 generated clips passed numeric checks; human accent/intelligibility/quality and actual Android execution remain unverified.",
+    "Old APK is separate application ID and debug signer, never install as WordQuest update."
+  ],
+  "release_approved": false
+}
