@@ -1,0 +1,39 @@
+{
+  "candidate": "18fee7099bbafa21098eee7fa8afe840925b5c17",
+  "base": "d1092b5d2ddc77002a14b6a84f3bb5ee84898ceb",
+  "source_blobs": {
+    "WqSpeechLabPractice.kt": "a9c15670fb6ecf86374254b105f9ee9335ab723b",
+    "ConversationScreen.kt": "4a022e427d8c1819ca0af511edd88ff3dfbbd7c7",
+    "LiveTeacherScreen.kt": "f10148fe02ce1995127150599435d245ca0be316",
+    "ConversationAudio.kt": "bff81ef37a984acae6e85291518a53200ccf920f",
+    "WordPronunciation.kt": "148ae7068210d190e4f2ccd9641cdbe3413148ad",
+    "PracticeHubScreen.kt": "140bbff597f30448ed47b825dcc1631660396078"
+  },
+  "checks": {
+    "exit_wait": true,
+    "exit_cancel": true,
+    "exit_ui_guard": true,
+    "dialog_delegates": true,
+    "global_lease": true,
+    "lena_mic_guard": true,
+    "live_mic_guard": true,
+    "conversation_audio_guard": true,
+    "word_audio_guard": true,
+    "finish_timestamp": true,
+    "late_finish_rejected": true,
+    "late_sample_cap_rejected": true,
+    "replay_oom_message": true,
+    "replay_null_message": true,
+    "lease_release_in_finally": true,
+    "practice_entry_preserved": true
+  },
+  "passed": 16,
+  "total": 16,
+  "findings": {
+    "B4_01": "Source mitigation present: explicit closing wait and four main-process entry-point guards. Not a universal cross-process audio lock; real device rapid exit/reopen test required.",
+    "B4_02": "Source mitigation present: finish timestamp compared with deadline and sample-cap timestamp. Conservative rejection near boundary still possible; device timing untested.",
+    "B4_03": "Source mitigation present: explicit OOM and missing recording message. Actual memory-pressure behavior untested."
+  },
+  "scope": "Actual Git source readback and string predicates, not Kotlin compile/Android/device test",
+  "release_approved": false
+}
