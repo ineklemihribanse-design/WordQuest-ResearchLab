@@ -1,0 +1,39 @@
+name: Team1 prompt free beam and natural edit posterior
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-prompt-free-beam-edit-v2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  natural-edit-verifier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 transformers==4.56.2 huggingface_hub==0.36.0 soundfile==0.13.1 praat-parselmouth==0.4.6
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+      - name: Verify exact prefix beam and train natural edit verifier
+        run: |
+          set -euo pipefail
+          mkdir -p audit
+          python -m py_compile team1_research/prompt_free_beam_edit_v2.py
+          python -u team1_research/prompt_free_beam_edit_v2.py --work "$RUNNER_TEMP/l2" --cap 0 | tee audit/beam.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prompt-free-beam-aggregate
+          path: audit/beam.log
+          if-no-files-found: warn
+          retention-days: 14
