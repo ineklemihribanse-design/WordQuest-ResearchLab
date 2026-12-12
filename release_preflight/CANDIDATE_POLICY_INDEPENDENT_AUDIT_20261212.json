@@ -1,0 +1,31 @@
+{
+  "candidate": "c183243531310c869241378408ba9918e8f0ad67",
+  "baseline": "d1092b5d2ddc77002a14b6a84f3bb5ee84898ceb",
+  "scope": "Independent local Kotlin/JVM execution of four exact candidate policy blobs; not Gradle, Android, API, or device integration",
+  "compiler": "kotlinc-jvm 1.9.0 JRE21",
+  "blobs": {
+    "BritishLocalePolicy.kt": "41a491d568cc4c569d66520c693e38afb4a0061f",
+    "ConversationVoicePolicy.kt": "d3c68a82d2b7942d6b66d96e9b4bf06444b76116",
+    "LenaRouteEpoch.kt": "1d685431e48c79d2f852695d21aff54af7983b7f",
+    "WqNavigationHistory.kt": "9eb9b9666ede65062ce294fc15b0e61231bbc8f7"
+  },
+  "assertions": {
+    "regional_voice": 18,
+    "network_consent": 8,
+    "manual_selection": 6,
+    "stale_init": 301,
+    "epoch": 200,
+    "back_navigation": 6480,
+    "restored_route": 6,
+    "initial_invite": 2,
+    "arena_invite": 21
+  },
+  "total_passed": 7042,
+  "failed": 0,
+  "release_approved": false,
+  "limitations": [
+    "Back-navigation combinatorial helper assertions, not 6480 independent screen tests",
+    "No real API calls, actual microphone/TTS or persisted profile upgrade verified",
+    "No build, version change, merge or publication"
+  ]
+}
