@@ -1,0 +1,73 @@
+{
+  "legacy_source": "19456a7dc65169d792926fc90c1adf9428c974af",
+  "core_staged_commit": "fbf2c3f18234d291b38ed45a9d72522bd2791aee",
+  "whisper": {
+    "source": "csukuangfj/sherpa-onnx-whisper-base.en",
+    "revision": "82b7b722c6c5a1a0da4b448bcd07de13be0a3601",
+    "files": [
+      {
+        "name": "base.en-encoder.int8.onnx",
+        "bytes": 29120400,
+        "sha256": "c0b7c167681cd4477aa3f21eff56ed676dbb8ac086ef38aca3788aa8fba0488e"
+      },
+      {
+        "name": "base.en-decoder.int8.onnx",
+        "bytes": 130669814,
+        "sha256": "b6af17af3312f98aeefdf02a3869db4b50e1efdd32c054498705b2c61184c837"
+      },
+      {
+        "name": "base.en-tokens.txt",
+        "bytes": 835554,
+        "sha256": "306cd27f03c1a714eca7108e03d66b7dc042abe8c258b44c199a7ed9838dd930"
+      }
+    ],
+    "total_bytes": 160625768,
+    "staged_sources": [
+      {
+        "name": "WhisperAssets.java",
+        "blob": "eb681418a808403a94288b0830c7f459169d462f",
+        "commit": "216a646da19e8312002c70f23d4b8280a2504ff2"
+      },
+      {
+        "name": "NativeWhisperEngine.java",
+        "blob": "b57c6037a3050fe2b38db79a111ddb898e56bf92",
+        "commit": "71dcfb53d9fe3cd8520ef70ba73e709aaedc62e5"
+      }
+    ],
+    "rights_verified": false,
+    "downloaded": false,
+    "android_tested": false
+  },
+  "phone_contracts": {
+    "legacy_v2": {
+      "source_blob": "33d3b092fc9e8707f9f5825e52479e09def1c395",
+      "raw_channels": 44,
+      "blank": 41,
+      "separator_count": 2,
+      "stride": 320,
+      "receptive_field": 400,
+      "warning": "NativePhoneInference.java accepts 44 or 127 channels only; not the newer HuBERT-43 contract. Q4 model exact runtime channels/vocab not independently measured in this pass."
+    },
+    "hubert_baseline": {
+      "source": "android-lab/prepare_model.py",
+      "channels": 43,
+      "blank": 40,
+      "warning": "Known research variant. Use own exact manifest/layout/normalization, never share raw class IDs with V2 or Q4. Validate frame clock and explicit non-phone tokens."
+    }
+  },
+  "severity": {
+    "runtime": "SeverityRuntimeV2.java",
+    "head": "PortableSeverePhoneHead.java",
+    "width": 76,
+    "requires_exact_acoustic_hash_and_vocab_hash": true,
+    "weights_status": "not recovered; locate actual training artifacts or reproduce",
+    "diagnosis_approved": false
+  },
+  "pending": [
+    "NativePhoneInference model-specific adapters",
+    "AcousticFrameClock, SpeechRuntimeV2, SeverityRuntimeV2, SeverePhoneFeaturesV2 and portable head weights",
+    "39 phoneme specialist models and remaining research engines; no false exact diagnosis"
+  ],
+  "test_run_this_turn": false,
+  "release_approved": false
+}
