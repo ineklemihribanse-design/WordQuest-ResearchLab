@@ -1,0 +1,83 @@
+{
+  "candidate": "63ee40b73ad4d066816646b4e6193fe90cb9e43a",
+  "base": "d1092b5d2ddc77002a14b6a84f3bb5ee84898ceb",
+  "scope": "Static checks on exact fetched Git blobs; not compilation or device execution",
+  "files": {
+    "manifest": {
+      "path": "android-current/app/src/main/AndroidManifest.xml",
+      "blob": "aaaad9d8eb31cd1be45fc1f0e53601e07fba88e9"
+    },
+    "host": {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/WqSpeechLabPractice.kt",
+      "blob": "bc2b267570e26496c0fba3b7ff6d3317ad7bc6aa"
+    },
+    "practice": {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/PracticeHubScreen.kt",
+      "blob": "140bbff597f30448ed47b825dcc1631660396078"
+    },
+    "gate": {
+      "path": "android-current/app/src/main/java/wordquest/speech/acousticlab/RecordingGate.java",
+      "blob": "a0f634c1e2796b03cb09f52592dd34e8dfa3e484"
+    },
+    "session": {
+      "path": "android-current/app/src/main/java/wordquest/speech/acousticlab/SpeechLabSession.java",
+      "blob": "7f6aa892bc6c26b3b8635acf860b023f7add6d6e"
+    },
+    "lena": {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/ConversationScreen.kt",
+      "blob": "3002c47465fc06344f2e177f3506cd5e9b104d61"
+    },
+    "pron": {
+      "path": "android-current/app/src/main/java/com/kelimebulmacasi/a1/WordPronunciation.kt",
+      "blob": "d326c5f09e11b4a654de690b28d796652e46d33c"
+    }
+  },
+  "checks": {
+    "session_blob": true,
+    "gate_blob": true,
+    "runtime_permission": true,
+    "optional_mic": true,
+    "profile_keyed_host": true,
+    "profile_keyed_practice": true,
+    "profile_keyed_lena": true,
+    "explicit_permission_no_auto_start": true,
+    "permission_worker_recheck": true,
+    "bounded_sample_buffer": true,
+    "actual_sample_rate": true,
+    "nonblocking": true,
+    "wall_deadline": true,
+    "cancel_pause": true,
+    "dispose_close": true,
+    "capture_release": true,
+    "playback_release": true,
+    "capture_zero": true,
+    "playback_zero": true,
+    "shared_lease": true,
+    "generation_guard": true,
+    "reference_stop_before_replay": true,
+    "neutral_label": true,
+    "no_host_network_or_storage": true
+  },
+  "passed": 24,
+  "total": 24,
+  "findings": [
+    {
+      "id": "B4-01",
+      "severity": "review",
+      "detail": "Hardware lease is private to WqSpeechLabHost. On dialog dismissal/back, cancellation is asynchronous and parent Lena TTS/STT or daily practice may start before AudioRecord/AudioTrack worker releases hardware. Recommend keeping exit blocked until release, or exposing shared observable closing guard to parent routes. Physical race not verified."
+    },
+    {
+      "id": "B4-02",
+      "severity": "review",
+      "detail": "Capture loop stops at deadline, then failed is evaluated from session.status(). A finish arriving after wall deadline but before status read can permit a partial timed-out recording. Snapshot termination reason or check elapsed time when deciding failed. Not observed on device."
+    },
+    {
+      "id": "B4-03",
+      "severity": "review",
+      "detail": "Replay catches OutOfMemoryError while obtaining session.playback(token) and silently returns without explanatory UI. Return explicit retry/low-memory message; test on low RAM."
+    }
+  ],
+  "android_build": false,
+  "device_test": false,
+  "release_approved": false
+}
