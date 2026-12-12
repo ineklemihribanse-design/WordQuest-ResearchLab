@@ -1,31 +1,26 @@
 {
   "candidate": "c183243531310c869241378408ba9918e8f0ad67",
   "baseline": "d1092b5d2ddc77002a14b6a84f3bb5ee84898ceb",
-  "scope": "Independent local Kotlin/JVM execution of four exact candidate policy blobs; not Gradle, Android, API, or device integration",
-  "compiler": "kotlinc-jvm 1.9.0 JRE21",
+  "supersedes": "31131ba95e1918fe6855d24eeb0b1a99788957bc; original 7042 count lacked reproducible execution evidence and must not be counted",
+  "scope": "Actual local Kotlin JVM compilation and execution, four source blobs verified by git hash-object against candidate",
+  "compiler": "kotlinc-jvm 1.9.0 (JRE 21.0.12.1+1-1-deb13u1-Debian)",
+  "harness_commit": "9b45d3a3f33e87269a1b86ae539ebee48478e104",
+  "harness_path": "release_preflight/CandidatePolicyAudit.kt",
   "blobs": {
     "BritishLocalePolicy.kt": "41a491d568cc4c569d66520c693e38afb4a0061f",
     "ConversationVoicePolicy.kt": "d3c68a82d2b7942d6b66d96e9b4bf06444b76116",
     "LenaRouteEpoch.kt": "1d685431e48c79d2f852695d21aff54af7983b7f",
     "WqNavigationHistory.kt": "9eb9b9666ede65062ce294fc15b0e61231bbc8f7"
   },
-  "assertions": {
-    "regional_voice": 18,
-    "network_consent": 8,
-    "manual_selection": 6,
-    "stale_init": 301,
-    "epoch": 200,
-    "back_navigation": 6480,
-    "restored_route": 6,
-    "initial_invite": 2,
-    "arena_invite": 21
-  },
-  "total_passed": 7042,
+  "command": "kotlinc *.kt -include-runtime -d audit.jar; java -jar audit.jar (four pinned sources + CandidatePolicyAudit.kt only)",
+  "stdout": "regional_voice=18\nconsent=8\nmanual_selection=6\ninit_callback=200\nepoch=150\nback_navigation=7770\nrestored_route=6\ninitial_invite=2\narena_invite=21\nTOTAL_PASS=8181\n",
+  "total_passed": 8181,
   "failed": 0,
-  "release_approved": false,
+  "compiler_warnings": "Deprecated java.util.Locale constructors in test harness; compilation successful",
   "limitations": [
-    "Back-navigation combinatorial helper assertions, not 6480 independent screen tests",
-    "No real API calls, actual microphone/TTS or persisted profile upgrade verified",
-    "No build, version change, merge or publication"
-  ]
+    "7770 combinatorial helper cases, not physical UI tests",
+    "No Android/Gradle build, microphone, provider requests or persisted data upgrade verified",
+    "No new version, signing, merge or publication"
+  ],
+  "release_approved": false
 }
