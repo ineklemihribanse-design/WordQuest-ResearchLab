@@ -1,0 +1,172 @@
+name: Team1 full official human expert vote training
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/team1-expert-vote-training-v1.yml']
+permissions:
+  contents: read
+concurrency:
+  group: team1-kaggle-gpu-bridge
+  cancel-in-progress: false
+jobs:
+  bridge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install official CLI without exposing credentials
+        run: |
+          python -m pip install kaggle==2.2.5 kagglesdk==0.1.39 python-dateutil==2.9.0.post0 six==1.17.0
+          python -m pip check
+          python -c 'import six; import dateutil; import kagglesdk; print("KAGGLE_DEPENDENCIES_OK")'
+      - name: Compile the exact experiment source before GPU allocation
+        run: python -m py_compile team1_research/expert_vote_training_v1.py
+      - name: Check free quota and submit private bounded expert-vote training
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_CONFIG_DIR: ${{ runner.temp }}/kaggle-config
+        run: |
+          set -euo pipefail
+          test -n "$KAGGLE_API_TOKEN" || { echo 'KAGGLE_API_TOKEN secret missing'; exit 1; }
+          python -u - <<'PY'
+          import csv, io, json, os, pathlib, re, subprocess, tempfile, time
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"speechlab-kaggle"
+          root.mkdir()
+          config=pathlib.Path(os.environ["KAGGLE_CONFIG_DIR"])
+          config.mkdir(mode=0o700,parents=True,exist_ok=True)
+          token=os.environ["KAGGLE_API_TOKEN"].strip()
+          # Accept only the raw token. Never print credential or response body.
+          if not token or any(ch.isspace() for ch in token) or token.startswith("export") or "=" in token:
+              raise RuntimeError("KAGGLE_SECRET_FORMAT: supply raw token value only")
+          os.environ["KAGGLE_API_TOKEN"]=token
+          def cli(*args,optional=False):
+              p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=120)
+              if p.returncode:
+                  err=(p.stderr+" "+p.stdout).lower()
+                  categories=[]
+                  for pattern,label in ((r"\\b401\\b|unauthenticated|unauthorized|invalid.{0,20}token|authentication failed","AUTH"),(r"\\b403\\b|permission denied|forbidden","FORBIDDEN"),(r"\\b429\\b|rate limit","RATE_LIMIT"),(r"filenotfounderror|no such file or directory","CONFIG_OR_FILE"),(r"modulenotfounderror|importerror","DEPENDENCY"),(r"certificate|sslerror","TLS"),(r"timeout|connectionerror|connection refused|temporary failure","NETWORK"),(r"unrecognized arguments|invalid choice","CLI_ARGUMENT"),(r"quota exceeded|insufficient quota","QUOTA_EXHAUSTED")):
+                      if re.search(pattern,err):categories.append(label)
+                  missing=re.search(r"no module named [\x27\x22]([a-z0-9_.]{1,100})[\x27\x22]",err)
+                  if missing:print("KAGGLE_MISSING_MODULE",missing.group(1),flush=True)
+                  print("KAGGLE_COMMAND_FAILED", " ".join(args[:2]), "exit",p.returncode,"category",",".join(categories) or "UNCLASSIFIED",flush=True)
+                  if optional:return None
+                  raise RuntimeError("Kaggle command failed; see safe diagnostic category above")
+              return p.stdout
+          cli("--version")
+          print("KAGGLE_CLI_STARTUP_OK",flush=True)
+          cli("kernels","list","--mine","--page-size","5")
+          print("KAGGLE_AUTHENTICATED_LIST_OK",flush=True)
+          def check_budget(required):
+              quota=cli("quota","-v")
+              remaining=None
+              for row in csv.DictReader(io.StringIO(quota.strip())):
+                  row={str(k).strip().lower():str(v).strip() for k,v in row.items()}
+                  if row.get("resource","").upper()=="GPU":
+                      match=re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)h?",row.get("remaining",""))
+                      if match:remaining=float(match.group(1))
+              if remaining is None:raise RuntimeError("GPU quota unparseable; no GPU allocation")
+              print("KAGGLE_GPU_REMAINING_HOURS",remaining,flush=True)
+              if remaining<required:
+                  print("QUEUE_BUDGET_BLOCKED",required,flush=True)
+                  return False
+              return True
+          template=root/"template";template.mkdir()
+          cli("kernels","init","-p",str(template))
+          meta=json.loads((template/"kernel-metadata.json").read_text())
+          owner=str(meta.get("id","")).split("/")[0]
+          if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}",owner):
+              raise RuntimeError("Kaggle CLI did not provide account slug; configure username before retry")
+          suffix=os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]
+          def submit(label,code,timeout):
+              slug="speechlab-"+label+"-"+suffix
+              folder=root/label;folder.mkdir()
+              ref=owner+"/"+slug
+              m={"id":ref,"title":slug,"code_file":"run.py","language":"python","kernel_type":"script","is_private":True,"enable_gpu":True,"enable_internet":True,"machine_shape":"NvidiaTeslaT4","dataset_sources":[],"competition_sources":[],"kernel_sources":[],"model_sources":[]}
+              (folder/"kernel-metadata.json").write_text(json.dumps(m))
+              (folder/"run.py").write_text(code)
+              # The token stays in this GitHub runner, never in uploaded code.
+              cli("kernels","push","-p",str(folder),"--accelerator","NvidiaTeslaT4","--timeout",str(timeout))
+              print("KAGGLE_SUBMITTED",label,flush=True)
+              return ref
+          def wait(ref,label,seconds):
+              deadline=time.monotonic()+seconds
+              while time.monotonic()<deadline:
+                  s=cli("kernels","status",ref).lower()
+                  m=re.search(r"(?:status|kernelworkerstatus)[.\s:'\"]+(complete|error|cancelled|canceled|running|queued|pending|failed|cancelacknowledged)\b",s)
+                  state=m.group(1) if m else None
+                  if state is None:
+                      for candidate in ("complete","error","cancelled","canceled","running","queued","pending","failed"):
+                          if re.search(r"\b"+candidate+r"\b",s):state=candidate;break
+                  print("KAGGLE_STATUS",label,state or "unknown",flush=True)
+                  if state=="complete":return
+                  if state in ("error","cancelled","canceled","failed","cancelacknowledged"):raise RuntimeError(label+" ended unsuccessfully")
+                  time.sleep(30)
+              raise TimeoutError(label+" polling budget exhausted; do not automatically resubmit")
+          # Private, bounded, quota-checked job. Embed exact checked-out source.
+          if not check_budget(7.0):raise RuntimeError("Insufficient free GPU quota; CPU fallback")
+          source=pathlib.Path("team1_research/expert_vote_training_v1.py").read_text()
+          compile(source,"expert_vote_training_v1.py","exec")
+          code="import sys,subprocess,pathlib\n"
+          code+="subprocess.check_call([sys.executable,'-m','pip','install','-q','transformers==4.56.2','huggingface_hub==0.36.0','soundfile==0.13.1','safetensors'])\n"
+          code+="sys.argv=['run.py','--work','/kaggle/temp/slr101','--out','/kaggle/working','--epochs','30','--require-gpu']\n"
+          code+=source
+          ref=submit("expert-vote-v1",code,10800)
+          wait(ref,"expert-vote-v1",11400)
+          dest=root/"result";dest.mkdir()
+          cli("kernels","output",ref,"-p",str(dest),"--file-pattern","expert_training_summary.json")
+          fs=list(dest.rglob("expert_training_summary.json"));assert len(fs)==1
+          r=json.loads(fs[0].read_text());assert r["status"]=="completed" and r["device"].startswith("cuda") and not r["release_approved"]
+          assert len(r["reports"])==3 and all(v["status"]=="completed" and not v["release_approved"] for v in r["reports"])
+          for row in r["reports"]:print("EXPERT_GPU_RESULT",json.dumps(row,allow_nan=False),flush=True)
+          pathlib.Path("audit").mkdir(exist_ok=True)
+          pathlib.Path("audit/expert_training_summary.json").write_text(json.dumps(r,allow_nan=False))
+          print("EXPERT_GPU_TERMINAL",json.dumps(dict(device=r["device"],arms=len(r["reports"]),release_approved=False)),flush=True)
+          PY
+      - name: Remove local authentication material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/kaggle-config" "$RUNNER_TEMP/speechlab-kaggle"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: expert-vote-gpu-summary
+          path: audit/expert_training_summary.json
+          if-no-files-found: warn
+          retention-days: 14
+  cpu-fallback:
+    needs: bridge
+    if: ${{ always() && needs.bridge.result == 'failure' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU research runtime
+        run: |
+          python -m pip install numpy==1.26.4 scipy==1.15.3 scikit-learn==1.7.2 transformers==4.56.2 huggingface_hub==0.36.0 soundfile==0.13.1
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+      - name: Train full official corpus on CPU fallback
+        run: |
+          set -euo pipefail
+          mkdir -p audit
+          python -u team1_research/expert_vote_training_v1.py --work "$RUNNER_TEMP/slr101" --out audit --epochs 30 | tee audit/training.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: expert-vote-cpu-summary
+          path: audit/
+          if-no-files-found: warn
+          retention-days: 14
